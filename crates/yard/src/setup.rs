@@ -11,7 +11,7 @@ use std::process::Command;
 use yard_core::paths;
 
 const STARTER: &str = r#"# Switchyard config. Reference:
-# https://github.com/NathanielInman/switchyard/blob/main/docs/design.md#config-reference
+# https://github.com/Lamproom/switchyard/blob/main/docs/design.md#config-reference
 
 # Folders whose children may hold a .yard.toml. A trailing /* means each child.
 scan = ["~/code/*"]
@@ -83,7 +83,7 @@ pub fn run(args: &[String]) -> Result<i32> {
 use bar_anchor::setup::{self as units, KillMode, Start, Unit, SESSION};
 
 #[cfg(target_os = "linux")]
-const DOCS: &str = "https://github.com/NathanielInman/switchyard";
+const DOCS: &str = "https://github.com/Lamproom/switchyard";
 #[cfg(target_os = "linux")]
 const DAEMON_UNIT: &str = "switchyard.service";
 #[cfg(target_os = "linux")]
@@ -353,9 +353,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn writes_the_same_units() {
-        let daemon = "[Unit]\nDescription=Switchyard daemon: runs and watches your tasks\nDocumentation=https://github.com/NathanielInman/switchyard\nPartOf=graphical-session.target\nAfter=graphical-session.target\n\n[Service]\nExecStart=/home/u/.local/bin/yard daemon\n# Tasks run in their own units; only the daemon stops here.\nKillMode=process\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=graphical-session.target\n";
+        let daemon = "[Unit]\nDescription=Switchyard daemon: runs and watches your tasks\nDocumentation=https://github.com/Lamproom/switchyard\nPartOf=graphical-session.target\nAfter=graphical-session.target\n\n[Service]\nExecStart=/home/u/.local/bin/yard daemon\n# Tasks run in their own units; only the daemon stops here.\nKillMode=process\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=graphical-session.target\n";
         assert_eq!(units::render(&daemon_unit(Path::new("/home/u/.local/bin/yard"))), daemon);
-        let board = "[Unit]\nDescription=Switchyard board: the panel your bar opens\nDocumentation=https://github.com/NathanielInman/switchyard\nPartOf=graphical-session.target\nAfter=graphical-session.target switchyard.service\nWants=switchyard.service\nRequisite=graphical-session.target\n\n[Service]\nExecStart=/home/u/.local/bin/yard-board\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=graphical-session.target\n";
+        let board = "[Unit]\nDescription=Switchyard board: the panel your bar opens\nDocumentation=https://github.com/Lamproom/switchyard\nPartOf=graphical-session.target\nAfter=graphical-session.target switchyard.service\nWants=switchyard.service\nRequisite=graphical-session.target\n\n[Service]\nExecStart=/home/u/.local/bin/yard-board\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=graphical-session.target\n";
         assert_eq!(units::render(&board_unit(Path::new("/home/u/.local/bin/yard-board"))), board);
     }
 }

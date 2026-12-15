@@ -16,8 +16,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/NathanielInman/switchyard/actions/workflows/ci.yml"><img src="https://github.com/NathanielInman/switchyard/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/NathanielInman/switchyard/releases/latest"><img src="https://img.shields.io/github/v/release/NathanielInman/switchyard?color=88c0d0&amp;label=release" alt="Latest release"></a>
+  <a href="https://github.com/Lamproom/switchyard/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/switchyard/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Lamproom/switchyard/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/switchyard?color=88c0d0&amp;label=release" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-a3be8c" alt="Linux, macOS and Windows">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-ebcb8b" alt="MIT license"></a>
 </p>
@@ -41,14 +41,14 @@
   </tr>
   <tr>
     <td><b>Install</b></td>
-    <td colspan="2" align="center"><code>curl -fsSL https://raw.githubusercontent.com/NathanielInman/switchyard/main/install.sh | sh</code></td>
-    <td><code>irm https://raw.githubusercontent.com/NathanielInman/switchyard/main/install.ps1 | iex</code></td>
+    <td colspan="2" align="center"><code>curl -fsSL https://raw.githubusercontent.com/Lamproom/switchyard/main/install.sh | sh</code></td>
+    <td><code>irm https://raw.githubusercontent.com/Lamproom/switchyard/main/install.ps1 | iex</code></td>
   </tr>
   <tr>
     <td><b>Or with</b></td>
     <td>AUR <code>switchyard</code> (<a href="packaging/aur">PKGBUILD</a>)</td>
-    <td><code>brew tap nathanielinman/switchyard https://github.com/NathanielInman/switchyard</code><br><code>brew install switchyard</code></td>
-    <td><code>scoop bucket add switchyard https://github.com/NathanielInman/switchyard</code><br><code>scoop install switchyard</code></td>
+    <td><code>brew tap lamproom/switchyard https://github.com/Lamproom/switchyard</code><br><code>brew install switchyard</code></td>
+    <td><code>scoop bucket add switchyard https://github.com/Lamproom/switchyard</code><br><code>scoop install switchyard</code></td>
   </tr>
   <tr>
     <td><b>The board</b></td>
@@ -182,7 +182,7 @@ sudo apt install libgtk-4-1 libgtk4-layer-shell0 libnotify-bin
 **From source** (any platform with Rust):
 
 ```sh
-git clone https://github.com/NathanielInman/switchyard
+git clone https://github.com/Lamproom/switchyard
 cd switchyard
 ./install.sh            # builds, installs to ~/.local/bin, runs `yard setup`
 ```

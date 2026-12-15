@@ -1,11 +1,11 @@
 {
   "version": "0.4.0",
   "description": "A dispatch board for the scripts you keep writing",
-  "homepage": "https://github.com/NathanielInman/switchyard",
+  "homepage": "https://github.com/Lamproom/switchyard",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/NathanielInman/switchyard/releases/download/v0.4.0/switchyard-x86_64-pc-windows-msvc.zip",
+      "url": "https://github.com/Lamproom/switchyard/releases/download/v0.4.0/switchyard-x86_64-pc-windows-msvc.zip",
       "hash": "c0e2ed2b5b7a4dce5851e7f5f9f42a3566ccead75dbd430022f9c46d786447e2"
     }
   },
@@ -18,7 +18,7 @@
   "autoupdate": {
     "architecture": {
       "64bit": {
-        "url": "https://github.com/NathanielInman/switchyard/releases/download/v$version/switchyard-x86_64-pc-windows-msvc.zip"
+        "url": "https://github.com/Lamproom/switchyard/releases/download/v$version/switchyard-x86_64-pc-windows-msvc.zip"
       }
     }
   }

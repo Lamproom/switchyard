@@ -3,7 +3,7 @@
 # hero), so a change here reaches that README on its next build.
 
 name = "Switchyard"
-repo = "https://github.com/NathanielInman/switchyard"
+repo = "https://github.com/Lamproom/switchyard"
 language = "Rust"
 # Its module in packages/waybar/.config/waybar/config.jsonc.
 module = "custom/switchyard"
@@ -23,7 +23,7 @@ stow = "switchyard"
 # Install from a clean Arch machine, run in order.
 install = [
   "sudo pacman -S --needed gtk4 gtk4-layer-shell libnotify",
-  "git clone https://github.com/NathanielInman/switchyard.git ~/Sites/switchyard",
+  "git clone https://github.com/Lamproom/switchyard.git ~/Sites/switchyard",
   "~/Sites/switchyard/install.sh   # installs yard and yard-board, runs yard setup",
 ]
 # Run after installing (and stowing) to check the setup.

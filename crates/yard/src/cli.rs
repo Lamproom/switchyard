@@ -946,9 +946,8 @@ fn read(p: &Path) -> String {
 }
 
 pub fn scaffold(dir: &Path, id: &str) -> String {
-    let mut out = String::from(
-        "# Switchyard tasks for this repo. Reference: https://github.com/NathanielInman/switchyard/blob/main/docs/design.md\n\n",
-    );
+    let mut out =
+        String::from("# Switchyard tasks for this repo. Reference: https://github.com/Lamproom/switchyard/blob/main/docs/design.md\n\n");
     let godot = dir.join("project.godot");
     if godot.exists() {
         let proj = read(&godot);

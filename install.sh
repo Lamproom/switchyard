@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs Switchyard on Linux or macOS.
 #
-#   curl -fsSL https://raw.githubusercontent.com/NathanielInman/switchyard/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/Lamproom/switchyard/main/install.sh | sh
 #
 # Downloads the latest release for this machine into ~/.local/bin and runs
 # `yard setup`, which starts Switchyard at login. From a checkout of the repo
@@ -14,7 +14,7 @@
 #   --no-setup       install the binaries only
 set -eu
 
-REPO="NathanielInman/switchyard"
+REPO="Lamproom/switchyard"
 dir="${YARD_INSTALL_DIR:-$HOME/.local/bin}"
 version="latest"
 source=""

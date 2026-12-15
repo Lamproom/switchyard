@@ -7,7 +7,7 @@ Switchyard runs a repo's builds, launches and deploys from a board on the
 user's desktop. Tasks live in a `.yard.toml` beside the code; the `yard` CLI
 talks to the daemon that runs them. The full key reference is the manifest
 section of
-https://github.com/NathanielInman/switchyard/blob/main/docs/design.md#manifest-reference
+https://github.com/Lamproom/switchyard/blob/main/docs/design.md#manifest-reference
 (or `docs/design.md` in a Switchyard checkout). Read it before using a key
 that is not in the example below.
 

@@ -1,6 +1,6 @@
 [Unit]
 Description=Switchyard daemon: runs and watches your tasks
-Documentation=https://github.com/NathanielInman/switchyard
+Documentation=https://github.com/Lamproom/switchyard
 PartOf=graphical-session.target
 After=graphical-session.target
 

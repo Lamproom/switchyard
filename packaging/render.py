@@ -9,7 +9,7 @@ import json
 import pathlib
 import sys
 
-REPO = "NathanielInman/switchyard"
+REPO = "Lamproom/switchyard"
 DESC = "A dispatch board for the scripts you keep writing"
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 

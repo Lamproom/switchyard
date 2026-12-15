@@ -1,6 +1,6 @@
 [Unit]
 Description=Switchyard board: the panel your bar opens
-Documentation=https://github.com/NathanielInman/switchyard
+Documentation=https://github.com/Lamproom/switchyard
 PartOf=graphical-session.target
 After=graphical-session.target switchyard.service
 Wants=switchyard.service

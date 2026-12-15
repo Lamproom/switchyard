@@ -2,7 +2,7 @@ pkgbase = switchyard
 	pkgdesc = A dispatch board for the scripts you keep writing
 	pkgver = 0.4.0
 	pkgrel = 1
-	url = https://github.com/NathanielInman/switchyard
+	url = https://github.com/Lamproom/switchyard
 	arch = x86_64
 	arch = aarch64
 	license = MIT
@@ -13,7 +13,7 @@ pkgbase = switchyard
 	depends = glibc
 	optdepends = libnotify: failure notifications
 	optdepends = git: repo badges on the board
-	source = switchyard-0.4.0.tar.gz::https://github.com/NathanielInman/switchyard/archive/v0.4.0.tar.gz
+	source = switchyard-0.4.0.tar.gz::https://github.com/Lamproom/switchyard/archive/v0.4.0.tar.gz
 	sha256sums = 762af84127a7d5f88b5ff26d7d2874e6395d4304db99652baee377f7e58169e1
 
 pkgname = switchyard

@@ -1,13 +1,13 @@
 # Installs Switchyard on Windows.
 #
-#   irm https://raw.githubusercontent.com/NathanielInman/switchyard/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/Lamproom/switchyard/main/install.ps1 | iex
 #
 # Downloads the latest release into %LOCALAPPDATA%\Programs\switchyard, adds
 # it to your PATH and runs `yard setup`, which starts the tray app at login.
 # Set $env:YARD_VERSION = "v0.2.0" first to pick a release.
 
 $ErrorActionPreference = "Stop"
-$repo = "NathanielInman/switchyard"
+$repo = "Lamproom/switchyard"
 $dir = if ($env:YARD_INSTALL_DIR) { $env:YARD_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\switchyard" }
 # The one Windows build there is; Windows on ARM runs it emulated.
 $target = "x86_64-pc-windows-msvc"
