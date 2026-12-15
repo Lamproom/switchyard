@@ -1,8 +1,10 @@
 <p align="center">
-  <img src="docs/assets/mark.svg" width="34" alt="">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/switchyard-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/switchyard-light.svg">
+    <img alt="Switchyard" src="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/switchyard-dark.svg" height="64">
+  </picture>
 </p>
-
-<h1 align="center">Switchyard</h1>
 
 <p align="center">
   <img src="docs/assets/hero.svg" width="100%" alt="A floating waybar of frosted pills whose Switchyard signal is amber with a 2: two builds are going. A click springs the board out of it: Projects, Deploys, Desk, History, Inspection and Shelf tabs, the main line with its memory gauge, and eight tiles. storefront finishes on the main line and android takes its place, then ledger-api fails and the signal turns red. A click on its tile opens the log on the TypeScript error, which acknowledges the failure: the signal is amber again. The error is copied with its context and the board closes.">
@@ -19,7 +21,7 @@
   <a href="https://github.com/Lamproom/switchyard/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/switchyard/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/Lamproom/switchyard/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/switchyard?color=88c0d0&amp;label=release" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-a3be8c" alt="Linux, macOS and Windows">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-ebcb8b" alt="MIT license"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
 
 <table>
