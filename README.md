@@ -46,7 +46,7 @@
   </tr>
   <tr>
     <td><b>Or with</b></td>
-    <td>AUR <code>switchyard</code> (<a href="packaging/aur">PKGBUILD</a>)</td>
+    <td>AUR <code>lamproom-switchyard</code> (<a href="packaging/aur">PKGBUILD</a>)</td>
     <td><code>brew tap lamproom/switchyard https://github.com/Lamproom/switchyard</code><br><code>brew install switchyard</code></td>
     <td><code>scoop bucket add switchyard https://github.com/Lamproom/switchyard</code><br><code>scoop install switchyard</code></td>
   </tr>

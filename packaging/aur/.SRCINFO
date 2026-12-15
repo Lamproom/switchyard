@@ -1,4 +1,4 @@
-pkgbase = switchyard
+pkgbase = lamproom-switchyard
 	pkgdesc = A dispatch board for the scripts you keep writing
 	pkgver = 0.4.0
 	pkgrel = 1
@@ -16,4 +16,4 @@ pkgbase = switchyard
 	source = switchyard-0.4.0.tar.gz::https://github.com/Lamproom/switchyard/archive/v0.4.0.tar.gz
 	sha256sums = 762af84127a7d5f88b5ff26d7d2874e6395d4304db99652baee377f7e58169e1
 
-pkgname = switchyard
+pkgname = lamproom-switchyard
