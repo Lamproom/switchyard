@@ -363,12 +363,93 @@ impl Paths {
                 let inside = yard_core::manifest::also_inside(a)?;
                 // A worktree kept elsewhere (under the repo, in /tmp) has no
                 // siblings: the folder is then where it is from the main checkout.
-                let here = r.root.join(a);
-                let here = if here.exists() { here } else { main_root(&r.root).map(|m| m.join(a)).filter(|m| m.exists()).unwrap_or(here) };
+                let here = also_here(&r.root, a);
                 Some(Also { path: a.clone(), here, name: slug(inside.trim_start_matches('/').replace('/', "__").as_str()), inside })
             })
             .collect()
     }
+}
+
+/// Where a folder of `[remote].also` is on this machine: beside the repo, or
+/// for a worktree kept away from its siblings, beside its main checkout.
+fn also_here(root: &Path, also: &str) -> PathBuf {
+    let here = root.join(also);
+    if here.exists() {
+        return here;
+    }
+    main_root(root).map(|m| m.join(also)).filter(|m| m.exists()).unwrap_or(here)
+}
+
+/// `path` with `.` and `..` worked out by name, as the container sees it.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Top folders a job may name by absolute path on a place too: the image has
+/// its own.
+const SYSTEM_DIRS: &[&str] = &["usr", "bin", "sbin", "lib", "lib32", "lib64", "libexec", "etc", "dev", "proc", "sys"];
+
+/// Why a job's command would not work on a place, if it names a path that
+/// does not go there: an absolute path into a folder of this machine (a
+/// binary or data copied to /tmp, or the repo itself by its path here, which
+/// is `/src` there), or a relative one that climbs out of the repo anywhere
+/// but into an `also` folder. A program or argument is read whole, and the
+/// value of `--flag=path`; a script (`sh -c '...'`) is read for absolute
+/// paths only. A path whose top folder this machine lacks (`/^re/` in awk)
+/// is no path.
+pub fn stranded(argv: &[String], dir: &Path, root: &Path, also: &[String]) -> Option<String> {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| lexical(p));
+    let (dir, root) = (real(dir), real(root));
+    let alsos: Vec<PathBuf> = also.iter().flat_map(|a| [lexical(&root.join(a)), real(&also_here(&root, a))]).collect();
+    let check = |c: &str, script: bool| -> Option<String> {
+        if let Some(rest) = c.strip_prefix('/') {
+            let top = rest.split('/').next().unwrap_or_default();
+            if top.is_empty() || SYSTEM_DIRS.contains(&top) || !Path::new("/").join(top).is_dir() {
+                return None;
+            }
+            let p = lexical(Path::new(c));
+            if let Ok(inside) = p.strip_prefix(&root) {
+                let rel = inside.to_string_lossy();
+                return Some(format!(
+                    "{c} names the repo by its path on this machine, where a place has it at /src: give it relative to the repo{}",
+                    if rel.is_empty() { String::new() } else { format!(" ({rel})") }
+                ));
+            }
+            return Some(format!("{c} is on this machine only"));
+        }
+        if script || !(c == ".." || c.starts_with("../")) {
+            return None;
+        }
+        let p = lexical(&dir.join(c));
+        if p.starts_with(&root) || alsos.iter().any(|a| p.starts_with(a)) {
+            return None;
+        }
+        Some(format!("{c} leads out of the repo, to {}, which is on this machine only", p.display()))
+    };
+    for a in argv {
+        if a.contains(char::is_whitespace) {
+            let split = |ch: char| ch.is_whitespace() || ";|&()<>'\"`=,".contains(ch);
+            if let Some(why) = a.split(split).find_map(|t| check(t, true)) {
+                return Some(why);
+            }
+            continue;
+        }
+        let value = a.strip_prefix('-').and_then(|f| f.split_once('=')).map(|(_, v)| v);
+        if let Some(why) = check(a, false).or_else(|| value.and_then(|v| check(v, false))) {
+            return Some(why);
+        }
+    }
+    None
 }
 
 /// The files of a folder of `[remote].also`, relative to it: as git sees its
@@ -1249,6 +1330,36 @@ mod tests {
         let r = RemoteSpec { root: wt, also: vec!["../db/database".into()], ..Default::default() };
         let also = Paths::new(&r, 4).also(&r);
         assert_eq!(std::fs::canonicalize(&also[0].here).unwrap(), std::fs::canonicalize(d.join("db/database")).unwrap());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_command_naming_paths_a_place_lacks_is_stranded() {
+        let d = std::env::temp_dir().join(format!("yard-stranded-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("game/src")).unwrap();
+        std::fs::create_dir_all(d.join("db/database")).unwrap();
+        let root = d.join("game");
+        let also = vec!["../db/database".to_string()];
+        let v = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let st = |args: &[&str], dir: &Path| stranded(&v(args), dir, &root, &also);
+        // What goes along: the tree, its also folders, the image's own folders.
+        assert_eq!(st(&["cargo", "test", "--", "--test-threads", "4"], &root), None);
+        assert_eq!(st(&["target/release/game", "--content", "../db/database", "--out", "out/x"], &root), None);
+        assert_eq!(st(&["../game/run.sh", "--content=../../db/database/maps"], &root.join("src")), None);
+        assert_eq!(st(&["/usr/bin/env", "sh", "-c", "make > /dev/null 2>&1; awk '/^x/' f"], &root), None);
+        assert_eq!(st(&["sh", "-c", "../db/database/x; cd .. && ls"], &root), None);
+        // What does not: a copy in /tmp, the repo by its path here, a sibling.
+        let tmp = std::env::temp_dir().join("game-a54b9a39").display().to_string();
+        assert!(st(&[&tmp, "bot"], &root).unwrap().starts_with(&format!("{tmp} is on this machine only")));
+        let flag = format!("--content={tmp}");
+        assert!(st(&["game", &flag], &root).unwrap().contains("on this machine only"));
+        let script = format!("game bot --out sweep-out/a > {tmp}/log");
+        assert!(st(&["sh", "-c", &script], &root).unwrap().contains("on this machine only"));
+        let inside = root.join("src").display().to_string();
+        let real = std::fs::canonicalize(&root).unwrap().join("src").display().to_string();
+        let why = st(&[&real], &root).or_else(|| st(&[&inside], &root)).unwrap();
+        assert!(why.contains("at /src: give it relative to the repo (src)"), "{why}");
+        assert!(st(&["game", "--content", "../other/db"], &root).unwrap().contains("leads out of the repo"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

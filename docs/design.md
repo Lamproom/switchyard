@@ -792,6 +792,18 @@ place, runs here as before, so `lowprio` needs no change. `yard exec --on
 that cannot be used is a problem on the board, and an exec from its repo
 fails with exit 125 and the reason (`--here` still runs it).
 
+An exec that may go to a place also fails at once, exit 125, when its
+command names a path the place would not have: an absolute path into one of
+this machine's folders (a binary or data copied to /tmp, or the repo by its
+path here, which is `/src` there), or a relative one that climbs out of the
+repo anywhere but into an `also` folder. The program and each argument are
+read whole, and the value of `--flag=path`; an argument with spaces (a
+`sh -c` script) is read for absolute paths only. The image's own folders
+(`/usr`, `/bin`, `/lib`, `/etc`, `/dev`, `/proc`, `/sys`) and a path whose
+top folder this machine lacks (`/^re/` in awk) pass. Such a job either died
+on the place or, worse, ran and left its output there. `--here` still runs
+it.
+
 ### A run on a place
 
 The run is driven by the same runner unit as a build here (`yard __build`),

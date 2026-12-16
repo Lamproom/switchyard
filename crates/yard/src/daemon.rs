@@ -2229,6 +2229,16 @@ impl Daemon {
             Ok(p) => p,
             Err(e) => return Reply::err(e),
         };
+        // A command that names what stays on this machine fails on a place,
+        // or worse, runs and leaves its output there: say so before it waits.
+        if let Some(p) = place.as_ref().filter(|p| p.lanes.iter().any(|l| l != HERE)) {
+            if let Some(why) = crate::remote::stranded(&argv, &dir, &p.root, &p.remote.also) {
+                return Reply::err(format!(
+                    "{why}. A place gets only the repo and its [remote] also folders, and sends back only its outputs: \
+                     move it into the repo, or run it here with --here (LOWPRIO_HERE=1 for lowprio)"
+                ));
+            }
+        }
         let repo = from.repo;
         let taken = |id: &str| self.tasks.iter().any(|t| t.id == id) || self.rt.get(id).is_some_and(|r| r.phase.active());
         let copy = (1..).find(|n| !taken(&manifest::exec_id(&argv, &repo, *n))).unwrap_or(1);

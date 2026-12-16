@@ -155,7 +155,10 @@ cap is raised already (with an explicit `--mem`, raise that instead). `exit N ..
 in it hit the <cap> memory cap` means a helper was killed and the command failed on its own:
 read its log for the real failure; the next cap is raised too. `yard places` shows each job's
 cap against its use and peak.
-`--on <place>` picks one place. The tree leaves out what git ignores, so a
+A command that names a path a place lacks (a binary or data copied to /tmp, the repo by its
+absolute path, `../elsewhere` outside `[remote].also`) fails at once with exit 125 and the path:
+move the file into the repo or an `also` folder, give repo paths relative to it, or run it with
+`--here`. `--on <place>` picks one place. The tree leaves out what git ignores, so a
 build cache starts cold on a place unless `[remote].caches` names it: each
 listed folder is kept on every place between runs and shared by the repo's
 clone and worktrees (cargo's `target` is safe to share; check a tool's
