@@ -406,10 +406,13 @@ const SYSTEM_DIRS: &[&str] = &["usr", "bin", "sbin", "lib", "lib32", "lib64", "l
 /// but into an `also` folder. A program or argument is read whole, and the
 /// value of `--flag=path`; a script (`sh -c '...'`) is read for absolute
 /// paths only. A path whose top folder this machine lacks (`/^re/` in awk)
-/// is no path.
-pub fn stranded(argv: &[String], dir: &Path, root: &Path, also: &[String]) -> Option<String> {
+/// is no path. A path inside one of `mapped`, the local folders of the
+/// volumes the job asks for, passes: the job finds that data on the place's
+/// volume, and a tool may map such a path onto it (`YARD_VOLUME_<NAME>`).
+pub fn stranded(argv: &[String], dir: &Path, root: &Path, also: &[String], mapped: &[PathBuf]) -> Option<String> {
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| lexical(p));
     let (dir, root) = (real(dir), real(root));
+    let mapped: Vec<PathBuf> = mapped.iter().flat_map(|m| [lexical(m), real(m)]).collect();
     let alsos: Vec<PathBuf> = also.iter().flat_map(|a| [lexical(&root.join(a)), real(&also_here(&root, a))]).collect();
     let check = |c: &str, script: bool| -> Option<String> {
         if let Some(rest) = c.strip_prefix('/') {
@@ -418,6 +421,9 @@ pub fn stranded(argv: &[String], dir: &Path, root: &Path, also: &[String]) -> Op
                 return None;
             }
             let p = lexical(Path::new(c));
+            if mapped.iter().any(|m| p.starts_with(m)) {
+                return None;
+            }
             if let Ok(inside) = p.strip_prefix(&root) {
                 let rel = inside.to_string_lossy();
                 return Some(format!(
@@ -1341,7 +1347,7 @@ mod tests {
         let root = d.join("game");
         let also = vec!["../db/database".to_string()];
         let v = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-        let st = |args: &[&str], dir: &Path| stranded(&v(args), dir, &root, &also);
+        let st = |args: &[&str], dir: &Path| stranded(&v(args), dir, &root, &also, &[]);
         // What goes along: the tree, its also folders, the image's own folders.
         assert_eq!(st(&["cargo", "test", "--", "--test-threads", "4"], &root), None);
         assert_eq!(st(&["target/release/game", "--content", "../db/database", "--out", "out/x"], &root), None);
@@ -1360,6 +1366,10 @@ mod tests {
         let why = st(&[&real], &root).or_else(|| st(&[&inside], &root)).unwrap();
         assert!(why.contains("at /src: give it relative to the repo (src)"), "{why}");
         assert!(st(&["game", "--content", "../other/db"], &root).unwrap().contains("leads out of the repo"));
+        // A volume's folder here passes: the job maps it onto the volume.
+        let rig = d.join("rime/enemies/rig/a.blend").display().to_string();
+        assert!(st(&["blender", "--", &rig], &root).is_some());
+        assert_eq!(stranded(&v(&["blender", "--", &rig]), &root, &root, &also, &[d.join("rime/enemies")]), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

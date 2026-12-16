@@ -2232,9 +2232,11 @@ impl Daemon {
         // A command that names what stays on this machine fails on a place,
         // or worse, runs and leaves its output there: say so before it waits.
         if let Some(p) = place.as_ref().filter(|p| p.lanes.iter().any(|l| l != HERE)) {
-            if let Some(why) = crate::remote::stranded(&argv, &dir, &p.root, &p.remote.also) {
+            let mapped: Vec<PathBuf> =
+                p.remote.volumes.iter().filter_map(|v| self.cfg.here.volumes.get(v)).map(|l| paths::expand(l)).collect();
+            if let Some(why) = crate::remote::stranded(&argv, &dir, &p.root, &p.remote.also, &mapped) {
                 return Reply::err(format!(
-                    "{why}. A place gets only the repo and its [remote] also folders, and sends back only its outputs: \
+                    "{why}. A place gets only the repo, its [remote] also folders and volumes, and sends back only its outputs: \
                      move it into the repo, or run it here with --here (LOWPRIO_HERE=1 for lowprio)"
                 ));
             }

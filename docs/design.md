@@ -800,7 +800,9 @@ repo anywhere but into an `also` folder. The program and each argument are
 read whole, and the value of `--flag=path`; an argument with spaces (a
 `sh -c` script) is read for absolute paths only. The image's own folders
 (`/usr`, `/bin`, `/lib`, `/etc`, `/dev`, `/proc`, `/sys`) and a path whose
-top folder this machine lacks (`/^re/` in awk) pass. Such a job either died
+top folder this machine lacks (`/^re/` in awk) pass, and so does a path
+inside the `[here]` folder of a volume the job asks for, which a tool can map
+onto `YARD_VOLUME_<NAME>`. Such a job either died
 on the place or, worse, ran and left its output there. `--here` still runs
 it.
 
