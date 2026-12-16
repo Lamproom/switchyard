@@ -16,6 +16,9 @@
 # What one repo needs on top (cross compilers for C code, such as
 # CC_aarch64_apple_darwin and CFLAGS_aarch64_apple_darwin) goes in
 # .githooks/env, which this sources, so the hook itself stays a verbatim copy.
+# PREPUSH_WINE_TESTS=1 there also runs the Windows tests under wine after
+# Windows clippy passes off Windows: clippy compiles them but never runs them,
+# so a test that assumes `/`-rooted paths only fails in CI.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 if [[ -f .githooks/env ]]; then
@@ -64,5 +67,17 @@ for p in $platforms; do
   if ! ${run[@]+"${run[@]}"} cargo clippy --workspace --all-targets --locked ${target:+--target "$target"} -- -D warnings; then
     echo "error: the $p build is broken; fix it before pushing" >&2
     exit 1
+  fi
+  if [[ $p == windows && -n $target && ${PREPUSH_WINE_TESTS:-} == 1 ]]; then
+    if ! command -v wine >/dev/null; then
+      echo "pre-push: skipped windows tests; install wine to run them" >&2
+      continue
+    fi
+    echo "pre-push: tests for windows under wine" >&2
+    if ! CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine WINEDEBUG=-all \
+      ${run[@]+"${run[@]}"} cargo test --workspace --locked --target "$target"; then
+      echo "error: the windows tests fail; fix them before pushing" >&2
+      exit 1
+    fi
   fi
 done

@@ -1,0 +1,3 @@
+# Sourced by .githooks/pre-push. The Windows tests run under wine before a
+# push: clippy compiles them for Windows but never runs them.
+PREPUSH_WINE_TESTS=1
