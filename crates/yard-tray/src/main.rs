@@ -6,6 +6,7 @@
 //! opens the board straight away.
 
 mod app;
+mod depotview;
 mod draw;
 mod hist;
 mod insp;

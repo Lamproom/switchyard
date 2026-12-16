@@ -1,6 +1,8 @@
 //! The main line strip, as the GTK board draws it: a header with the line's
 //! memory and how long until it clears, then the train (the default) or the
 //! timeline. The two-way switch in the header (or ctrl+l) flips between them.
+//! With places configured, the train is depots and the timeline one track
+//! per place (`depotview`).
 
 use crate::draw::{self, mono, BORDER, CAUTION, DIM, FG, FROST, GO, STOP, TILE, TILE_HOVER};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Rect, Sense, Shape, Stroke, StrokeKind};
@@ -42,8 +44,12 @@ pub fn show(ui: &mut egui::Ui, s: &Snapshot, now: f64, detail: &mut bool, pulse:
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
             header(ui, s, &plan, detail, pulse, tint);
-            open = if *detail {
+            open = if *detail && !plan.tracks.is_empty() {
+                crate::depotview::tracks(ui, &plan)
+            } else if *detail {
                 timeline(ui, &plan)
+            } else if !plan.depots.is_empty() {
+                crate::depotview::depots(ui, &plan)
             } else if plan.idle() {
                 None
             } else {
