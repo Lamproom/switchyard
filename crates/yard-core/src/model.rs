@@ -1,6 +1,6 @@
 //! What the daemon tells its clients: the snapshot of every task.
 
-use crate::config::{BoardConfig, TabConfig};
+use crate::config::{BoardConfig, OpenOn, TabConfig};
 use crate::errors::ErrorHit;
 use crate::manifest::Confirm;
 use crate::Problem;
@@ -476,6 +476,13 @@ pub struct BoardView {
     pub bar_namespace: String,
     pub max_height: f64,
     pub gap: i32,
+    /// An unknown value from a newer daemon reads as the Overview.
+    #[serde(deserialize_with = "open_on_or_default")]
+    pub open_on: OpenOn,
+}
+
+fn open_on_or_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<OpenOn, D::Error> {
+    Ok(OpenOn::deserialize(d).unwrap_or_default())
 }
 
 impl Default for BoardView {
@@ -486,7 +493,14 @@ impl Default for BoardView {
 
 impl From<&BoardConfig> for BoardView {
     fn from(c: &BoardConfig) -> Self {
-        BoardView { width: c.width, font: c.font.clone(), bar_namespace: c.bar_namespace.clone(), max_height: c.max_height, gap: c.gap }
+        BoardView {
+            width: c.width,
+            font: c.font.clone(),
+            bar_namespace: c.bar_namespace.clone(),
+            max_height: c.max_height,
+            gap: c.gap,
+            open_on: c.open_on,
+        }
     }
 }
 
@@ -660,6 +674,15 @@ pub fn duration(secs: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_board_reads_an_open_on_it_does_not_know_as_the_overview() {
+        use super::{BoardView, OpenOn};
+        let v: BoardView = serde_json::from_str(r#"{"open_on":"someday"}"#).unwrap();
+        assert_eq!(v.open_on, OpenOn::Overview);
+        let v: BoardView = serde_json::from_str(r#"{"open_on":"last"}"#).unwrap();
+        assert_eq!(v.open_on, OpenOn::Last);
+        assert_eq!(serde_json::from_str::<BoardView>("{}").unwrap().open_on, OpenOn::Overview);
+    }
 
     #[test]
     fn targets_draw_by_what_the_place_has() {

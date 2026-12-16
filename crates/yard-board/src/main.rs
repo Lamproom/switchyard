@@ -24,6 +24,8 @@ mod linux;
 #[cfg(target_os = "linux")]
 mod logview;
 #[cfg(target_os = "linux")]
+mod overviewview;
+#[cfg(target_os = "linux")]
 mod tile;
 #[cfg(target_os = "linux")]
 fn main() -> gtk::glib::ExitCode {

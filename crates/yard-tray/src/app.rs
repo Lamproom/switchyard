@@ -32,6 +32,7 @@ pub enum Msg {
 
 #[derive(Clone, PartialEq)]
 enum Mode {
+    Overview,
     Grid,
     Log(String),
     Shelf,
@@ -43,6 +44,7 @@ enum Mode {
 /// What each position in the tab row opens.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum TabKind {
+    Overview,
     Grid(usize),
     History,
     Inspection,
@@ -161,6 +163,8 @@ pub struct App {
     hints: Vec<(char, String)>,
     /// The main line shows its timeline rather than the train.
     line_detail: bool,
+    /// The open log came from the Overview, so leaving it goes back there.
+    log_from_overview: bool,
     /// Has had the focus since it was shown.
     was_focused: bool,
     focused: bool,
@@ -283,7 +287,7 @@ impl App {
             place: None,
             win_size: vec2(WIDTH, 200.0),
             anchor: None,
-            mode: Mode::Grid,
+            mode: Mode::Overview,
             tab: 0,
             filter: String::new(),
             focus_filter: false,
@@ -309,6 +313,7 @@ impl App {
             order: vec![],
             hints: vec![],
             line_detail: false,
+            log_from_overview: false,
             was_focused: false,
             focused: false,
             #[cfg(any(windows, target_os = "macos"))]
@@ -405,8 +410,12 @@ impl App {
                 self.log_guard.arm(Instant::now());
             }
             None => {
-                if let Mode::Log(_) = self.mode {
-                    self.set_mode(Mode::Grid);
+                // Each time it opens anew, unless `[board] open_on = "last"`.
+                let overview = self.snap.as_ref().is_none_or(|s| s.board.open_on == yard_core::config::OpenOn::Overview);
+                if !self.visible && overview {
+                    self.set_mode(Mode::Overview);
+                } else if let Mode::Log(_) = self.mode {
+                    self.set_mode(self.after_log());
                 }
             }
         }
@@ -572,11 +581,12 @@ impl App {
         }
     }
 
-    /// Tabs by position: the configured tabs, History, Inspection when it
-    /// is configured, then Shelf.
+    /// Tabs by position: Overview, the configured tabs, History, Inspection
+    /// when it is configured, then Shelf.
     fn tab_kinds(&self) -> Vec<TabKind> {
         let Some(s) = self.snap.as_ref() else { return vec![] };
-        let mut v: Vec<TabKind> = (0..s.tabs.len()).map(TabKind::Grid).collect();
+        let mut v = vec![TabKind::Overview];
+        v.extend((0..s.tabs.len()).map(TabKind::Grid));
         v.push(TabKind::History);
         if s.inspection.is_some() {
             v.push(TabKind::Inspection);
@@ -587,6 +597,7 @@ impl App {
 
     fn current_tab(&self) -> TabKind {
         match self.mode {
+            Mode::Overview => TabKind::Overview,
             Mode::Shelf => TabKind::Shelf,
             Mode::History | Mode::Strip(_) => TabKind::History,
             Mode::Inspection => TabKind::Inspection,
@@ -632,7 +643,9 @@ impl App {
         self.menu = None;
         self.let_go();
         self.selected = None;
-        if kind == TabKind::History {
+        if kind == TabKind::Overview {
+            self.set_mode(Mode::Overview);
+        } else if kind == TabKind::History {
             self.set_mode(Mode::History);
             self.history_rev = self.snap.as_ref().map(|s| s.history_rev).unwrap_or(0);
             self.fetch_history();
@@ -678,6 +691,7 @@ impl App {
 
     fn page(&self) -> Page {
         match self.mode {
+            Mode::Overview => Page::Overview,
             Mode::Grid => Page::Grid,
             Mode::Log(_) => Page::Log,
             Mode::Shelf => Page::Shelf,
@@ -760,7 +774,21 @@ impl App {
             scroll_by: 0.0,
             polled: Instant::now(),
         });
+        match self.mode {
+            Mode::Overview => self.log_from_overview = true,
+            Mode::Log(_) => {}
+            _ => self.log_from_overview = false,
+        }
         self.set_mode(Mode::Log(id.to_string()));
+    }
+
+    /// Where leaving a log goes: the Overview it was opened from, else the grid.
+    fn after_log(&self) -> Mode {
+        if self.log_from_overview {
+            Mode::Overview
+        } else {
+            Mode::Grid
+        }
     }
 
     fn poll_log(&mut self) {
@@ -799,7 +827,7 @@ impl App {
                     return;
                 }
                 self.send(Request::Ack { phase: AckPhase::All, id: Some(id.clone()) });
-                self.set_mode(Mode::Grid);
+                self.set_mode(self.after_log());
                 self.run_with(&id, RunArgs::default(), v.confirm);
             }
             'f' => {
@@ -814,7 +842,7 @@ impl App {
                 if !self.send(Request::Ack { phase: AckPhase::All, id: Some(id) }) {
                     return;
                 }
-                self.set_mode(Mode::Grid);
+                self.set_mode(self.after_log());
             }
             't' => {
                 let open = Request::Open { what: OpenWhat::Log, id: Some(id.clone()), file: None, line: None, tool: None, dir: None };
@@ -823,7 +851,7 @@ impl App {
                     self.hide();
                 }
             }
-            '\u{1b}' => self.set_mode(Mode::Grid),
+            '\u{1b}' => self.set_mode(self.after_log()),
             _ => {}
         }
     }
@@ -1109,7 +1137,7 @@ impl App {
                 None if filter_focused => Focus::Filter,
                 None => Focus::Page,
             };
-            let ctx = Ctx { page: self.page(), focus, line: self.line_visible(), log_ready: self.log_guard.ready(Instant::now()) };
+            let ctx = Ctx { page: self.page(), focus, line: self.line_switch(), log_ready: self.log_guard.ready(Instant::now()) };
             let act = keys::act(ctx, translate(*key, modifiers.shift), mods, fresh);
             if std::env::var_os("SWITCHYARD_DEBUG").is_some() {
                 eprintln!("key {key:?} fresh {fresh} {:?} {:?} -> {act:?}", ctx.page, ctx.focus);
@@ -1338,7 +1366,7 @@ impl App {
 
     fn header(&mut self, ui: &mut egui::Ui) {
         let tools = self.shelf.as_ref().map(|d| d.tools.len()).unwrap_or(0);
-        let entries = self.snap.as_ref().map(|s| grid::tab_labels(s, tools)).unwrap_or_default();
+        let entries = self.snap.as_ref().map(|s| grid::tab_labels(s, tools, self.now())).unwrap_or_default();
         let active = self.tab_kinds().iter().position(|k| *k == self.current_tab()).unwrap_or(0);
         let reveal = self.tab_shown.replace(active) != Some(active);
         let mut picked = None;
@@ -1411,13 +1439,37 @@ impl App {
     fn mainline(&mut self, ui: &mut egui::Ui) {
         let Some(s) = self.snap.as_ref() else { return };
         let pulse = 0.55 + 0.45 * ((self.now() * std::f64::consts::TAU / 1.4).sin() as f32 * 0.5 + 0.5);
-        if let Some(id) = crate::lineview::show(ui, s, self.now(), &mut self.line_detail, pulse) {
+        let full = self.mode == Mode::Overview;
+        if let Some(id) = crate::lineview::show(ui, s, self.now(), &mut self.line_detail, pulse, full) {
             self.read_log(&id);
         }
     }
 
     fn line_visible(&self) -> bool {
         self.snap.as_ref().is_some_and(|s| yard_core::line::visible(&s.mainline, self.now()))
+    }
+
+    /// The main line's train/timeline switch is on screen (ctrl+l works).
+    /// The Overview shows both, with no switch.
+    fn line_switch(&self) -> bool {
+        self.line_visible() && self.mode != Mode::Overview
+    }
+
+    fn overview(&mut self, ui: &mut egui::Ui, max_h: f32) {
+        let Some(s) = self.snap.as_ref() else { return };
+        let (hints, act) = crate::overview::view(ui, s, self.now(), max_h);
+        self.hints = hints;
+        use crate::overview::Action;
+        match act {
+            Some(Action::Log(id)) => self.read_log(&id),
+            Some(Action::Run(id)) => self.activate(&id, None),
+            Some(Action::Menu(id)) => self.open_menu(&id),
+            Some(Action::Approve(id)) => {
+                self.ctx.copy_text(format!("yard approve {id}"));
+                self.toast("Copied: run it in a terminal to approve the schedule", false);
+            }
+            None => {}
+        }
     }
 
     fn grid(&mut self, ui: &mut egui::Ui, max_h: f32) {
@@ -1755,7 +1807,7 @@ impl App {
         let text = match (&self.menu, &self.log, self.page()) {
             (Some(m), ..) => keys::menu_footer(m.kind()),
             (None, Some(l), Page::Log) => format!("{}   t tail in a terminal", l.tail.path().display()),
-            (None, _, page) => keys::footer(page, self.line_visible()),
+            (None, _, page) => keys::footer(page, self.line_switch()),
         };
         p.text(pos2(rect.left() + 4.0, rect.center().y + 2.0), Align2::LEFT_CENTER, text, mono(11.0), DIM);
     }
@@ -2039,6 +2091,12 @@ impl eframe::App for App {
                         self.mainline(ui);
                     });
                     match self.mode.clone() {
+                        Mode::Overview => {
+                            ui.scope(|ui| {
+                                ui.multiply_opacity(dim);
+                                self.overview(ui, max_h);
+                            });
+                        }
                         Mode::Grid => {
                             ui.scope(|ui| {
                                 ui.multiply_opacity(dim);

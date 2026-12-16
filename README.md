@@ -145,6 +145,7 @@ cargo build && examples/demo/run-demo.sh
 
 | | |
 |---|---|
+| **Overview** | The board opens on it: the main line whole (its cars or places and the hour's timeline), every red task, missed run and unapproved schedule with one click to its log or a rerun, the next scheduled runs, and your pinned tasks with their letters. `[board] open_on = "last"` opens on the tab you left instead. |
 | **History** | Every run is recorded with its step times, retries, queue wait, peak memory and commit, and folded into episodes by day: "broken for 18m, fixed by 3f2a1c", "9 ok, 23% slower in next build". Open a task's strip to see every run as a bar against its usual time, and any past run's own log. `yard history` prints the same in a terminal. |
 | **Schedules** | `schedule = "03:00"` (or `hourly`, `mon-fri 09:00`, `every 15m`, five cron fields) runs a task on its own, with the same log, lamp and History as a click. `catch_up = true` runs a slot missed while you were logged out once you are back; any other slot that passes without a run marks its tile and the bar overdue. A schedule in a repo's own manifest waits for one `yard approve <id>`, and for another when its commands change; your overlays and scripts need none. `yard run <id> --at 18:00` (or `tomorrow 08:00`, `in 30m`) books a single run instead. `yard adopt cron` turns your crontab into scheduled tasks and tells you which lines to remove. |
 | **Watched timers** | On Linux, list systemd timers you did not write as `[[timer]]` entries in the config and each gets a read-only tile: last result with its journal as the log, next run, History, and a red lamp when its service fails. Running a user timer's tile starts it now. Switchyard never edits the units. |
@@ -341,11 +342,11 @@ Switchyard tasks to a repo.
 
 | Key | In the grid | In a log |
 |---|---|---|
-| letter | run that tile | |
+| letter | run that tile (on the Overview, that pinned task) | |
 | <kbd>Shift</kbd> + letter | its variants | |
 | <kbd>/</kbd> | filter | |
 | arrows, <kbd>Enter</kbd> | move, run the selected tile | scroll |
-| <kbd>Tab</kbd>, <kbd>1</kbd>-<kbd>9</kbd> | switch tabs | switch tabs |
+| <kbd>Tab</kbd>, <kbd>1</kbd>-<kbd>9</kbd> | switch tabs (<kbd>1</kbd> is the Overview) | switch tabs |
 | <kbd>ctrl</kbd>+<kbd>l</kbd> | main line: train or timeline | |
 | <kbd>y</kbd> | | copy the error with context |
 | <kbd>ctrl</kbd>+<kbd>c</kbd> | | copy the selected text |

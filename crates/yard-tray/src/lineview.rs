@@ -2,7 +2,8 @@
 //! memory and how long until it clears, then the train (the default) or the
 //! timeline. The two-way switch in the header (or ctrl+l) flips between them.
 //! With places configured, the train is depots and the timeline one track
-//! per place (`depotview`).
+//! per place (`depotview`). On the Overview it is full: always shown, the
+//! train and the timeline together, with no switch.
 
 use crate::draw::{self, mono, BORDER, CAUTION, DIM, FG, FROST, GO, STOP, TILE, TILE_HOVER};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Rect, Sense, Shape, Stroke, StrokeKind};
@@ -19,11 +20,11 @@ const MAIN_LINE: &str = "Main line idle";
 const CAR_W: f32 = 150.0;
 const CAR_H: f32 = 56.0;
 
-/// Draws the strip when anything is on the line; returns the task to open
-/// when a car or a row was clicked.
-pub fn show(ui: &mut egui::Ui, s: &Snapshot, now: f64, detail: &mut bool, pulse: f32) -> Option<String> {
+/// Draws the strip when anything is on the line, or always when `full`;
+/// returns the task to open when a car or a row was clicked.
+pub fn show(ui: &mut egui::Ui, s: &Snapshot, now: f64, detail: &mut bool, pulse: f32, full: bool) -> Option<String> {
     let m = &s.mainline;
-    if !line::visible(m, now) {
+    if !full && !line::visible(m, now) {
         return None;
     }
     let plan = line::plan(m, &s.tasks, &s.places, now);
@@ -43,7 +44,25 @@ pub fn show(ui: &mut egui::Ui, s: &Snapshot, now: f64, detail: &mut bool, pulse:
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
-            header(ui, s, &plan, detail, pulse, tint);
+            header(ui, s, &plan, detail, pulse, tint, !full);
+            if full {
+                let train = if !plan.depots.is_empty() {
+                    crate::depotview::depots(ui, &plan)
+                } else if plan.idle() {
+                    None
+                } else {
+                    train(ui, &plan)
+                };
+                let chart = if !plan.tracks.is_empty() {
+                    crate::depotview::tracks(ui, &plan)
+                } else if !plan.rows.is_empty() {
+                    timeline(ui, &plan)
+                } else {
+                    None
+                };
+                open = train.or(chart);
+                return;
+            }
             open = if *detail && !plan.tracks.is_empty() {
                 crate::depotview::tracks(ui, &plan)
             } else if *detail {
@@ -59,7 +78,7 @@ pub fn show(ui: &mut egui::Ui, s: &Snapshot, now: f64, detail: &mut bool, pulse:
     open
 }
 
-fn header(ui: &mut egui::Ui, s: &Snapshot, plan: &Plan, detail: &mut bool, pulse: f32, tint: Color32) {
+fn header(ui: &mut egui::Ui, s: &Snapshot, plan: &Plan, detail: &mut bool, pulse: f32, tint: Color32, switch: bool) {
     let m = &s.mainline;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
     let p = ui.painter().clone();
@@ -82,18 +101,20 @@ fn header(ui: &mut egui::Ui, s: &Snapshot, plan: &Plan, detail: &mut bool, pulse
     } else {
         (format!("Main line: {head} next"), summary.clone(), None)
     };
-    // The switch, right-aligned: [Train|Timeline].
+    // The switch, right-aligned: [Train|Timeline]. The Overview shows both.
     let font = mono(11.0);
     let mut x = rect.right();
     let mut segs = vec![];
-    for (name, on) in [("Timeline", true), ("Train", false)] {
+    for (name, on) in [("Timeline", true), ("Train", false)].into_iter().filter(|_| switch) {
         let w = p.layout_no_wrap(name.into(), font.clone(), FG).size().x + 16.0;
         let r = Rect::from_min_max(pos2(x - w, rect.top()), pos2(x, rect.bottom()));
         segs.push((name, on, r));
         x -= w;
     }
     let seg_rect = Rect::from_min_max(pos2(x, rect.top()), pos2(rect.right(), rect.bottom()));
-    p.rect_stroke(seg_rect, CornerRadius::same(6), Stroke::new(1.0, tint.gamma_multiply(0.35)), StrokeKind::Inside);
+    if switch {
+        p.rect_stroke(seg_rect, CornerRadius::same(6), Stroke::new(1.0, tint.gamma_multiply(0.35)), StrokeKind::Inside);
+    }
     for (name, on, r) in segs {
         let resp =
             ui.interact(r, egui::Id::unique(("line-view", name)), Sense::click()).on_hover_text("ctrl+l switches the main line view");

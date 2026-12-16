@@ -15,6 +15,8 @@ pub const FRESH_FAILURE: f64 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
+    /// What is happening: the whole main line, what needs you, pinned tasks.
+    Overview,
     Grid,
     Log,
     Shelf,
@@ -153,6 +155,7 @@ pub fn act(ctx: Ctx, key: Key, mods: Mods, fresh: bool) -> Act {
 pub fn enter(page: Page, shift: bool) -> Act {
     match page {
         Page::Grid => Act::RunSelected,
+        Page::Overview => Act::Nothing,
         Page::Shelf if shift => Act::ShelfMan,
         Page::Shelf => Act::ShelfRun,
         Page::History | Page::Inspection => Act::Toggle,
@@ -263,6 +266,14 @@ fn page(ctx: Ctx, key: Key, mods: Mods) -> Act {
             Key::Char(c) if c.is_alphabetic() => Act::FilterWith(c),
             _ => tab_key.unwrap_or(Act::Nothing),
         },
+        // Letters run the pinned tasks it lists; the rest is to look at.
+        Page::Overview => match key {
+            Key::Escape => Act::Back,
+            Key::Char('/') => Act::FocusFilter,
+            Key::Char(c) if c.is_alphabetic() && mods.shift => Act::HintMenu(c),
+            Key::Char(c) if c.is_alphabetic() => Act::Hint(c),
+            _ => tab_key.unwrap_or(Act::Nothing),
+        },
         Page::Grid => match key {
             Key::Escape => Act::Back,
             Key::Left => Act::Move(Move::Left),
@@ -323,6 +334,7 @@ impl Guard {
 /// footer is its file, so it has none.
 pub fn footer_hints(page: Page, line: bool) -> &'static [(&'static str, &'static str)] {
     match page {
+        Page::Overview => &[("a-z", "run pinned"), ("shift", "variants"), ("/", "filter"), ("tab", "next"), ("esc", "close")],
         Page::Grid if line => {
             &[("a-z", "run"), ("shift", "variants"), ("/", "filter"), ("^l", "line view"), ("tab", "next"), ("esc", "close")]
         }
@@ -395,7 +407,7 @@ pub fn menu_footer(m: MenuKind) -> String {
 mod tests {
     use super::*;
 
-    const PAGES: [Page; 6] = [Page::Grid, Page::Log, Page::Shelf, Page::History, Page::Strip, Page::Inspection];
+    const PAGES: [Page; 7] = [Page::Overview, Page::Grid, Page::Log, Page::Shelf, Page::History, Page::Strip, Page::Inspection];
     const PLAIN: Mods = Mods { shift: false, ctrl: false, alt: false, logo: false };
     const SHIFT: Mods = Mods { shift: true, ..PLAIN };
 
@@ -414,7 +426,7 @@ mod tests {
         assert_eq!(enter(Page::Shelf, true), Act::ShelfMan);
         assert_eq!(enter(Page::History, false), Act::Toggle);
         assert_eq!(enter(Page::Inspection, false), Act::Toggle);
-        for p in [Page::Log, Page::Strip] {
+        for p in [Page::Log, Page::Strip, Page::Overview] {
             assert_eq!(enter(p, false), Act::Nothing);
         }
         for p in PAGES {
@@ -491,7 +503,7 @@ mod tests {
 
     #[test]
     fn digits_switch_tabs_from_every_tab() {
-        for p in [Page::Grid, Page::Shelf, Page::History, Page::Strip, Page::Inspection] {
+        for p in [Page::Overview, Page::Grid, Page::Shelf, Page::History, Page::Strip, Page::Inspection] {
             assert_eq!(press(p, Key::Char('3'), PLAIN), Act::Tab(2));
             assert_eq!(press(p, Key::Tab, PLAIN), Act::NextTab);
             assert_eq!(press(p, Key::Tab, SHIFT), Act::PrevTab);
@@ -506,6 +518,16 @@ mod tests {
             }
         }
         assert_eq!(act(on(Page::Grid, Focus::Filter), Key::Down, PLAIN, true), Act::FilterDown);
+    }
+
+    #[test]
+    fn the_overview_runs_pinned_tasks_by_letter() {
+        assert_eq!(press(Page::Overview, Key::Char('a'), PLAIN), Act::Hint('a'));
+        assert_eq!(press(Page::Overview, Key::Char('a'), SHIFT), Act::HintMenu('a'));
+        assert_eq!(press(Page::Overview, Key::Char('/'), PLAIN), Act::FocusFilter);
+        assert_eq!(press(Page::Overview, Key::Enter, PLAIN), Act::Nothing);
+        assert_eq!(press(Page::Overview, Key::Escape, PLAIN), Act::Back);
+        assert_eq!(footer(Page::Overview, true), "a-z run pinned   shift variants   / filter   tab next   esc close");
     }
 
     #[test]

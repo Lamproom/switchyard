@@ -82,17 +82,17 @@ impl TabLabel {
     }
 }
 
-/// The tab row: the configured tabs, History, Inspection when configured,
-/// then Shelf (`tools`: how many tools it lists besides its tasks).
-pub fn tab_labels(s: &Snapshot, tools: usize) -> Vec<TabLabel> {
-    let mut v: Vec<TabLabel> = s
-        .tabs
-        .iter()
-        .map(|tab| {
-            let of = || s.tasks.iter().filter(|t| in_tab(t, tab));
-            TabLabel { name: tab.name.clone(), count: of().count(), failed: failed(of()) }
-        })
-        .collect();
+/// The tab row: Overview, the configured tabs, History, Inspection when
+/// configured, then Shelf (`tools`: how many tools it lists besides its
+/// tasks). Overview counts what needs you, its failures in red.
+pub fn tab_labels(s: &Snapshot, tools: usize, now: f64) -> Vec<TabLabel> {
+    let needs = crate::overview::needs(s, now);
+    let red = needs.iter().filter(|n| n.kind == crate::overview::NeedKind::Failed).count();
+    let mut v = vec![TabLabel { name: "Overview".into(), count: needs.len(), failed: red }];
+    v.extend(s.tabs.iter().map(|tab| {
+        let of = || s.tasks.iter().filter(|t| in_tab(t, tab));
+        TabLabel { name: tab.name.clone(), count: of().count(), failed: failed(of()) }
+    }));
     v.push(TabLabel { name: "History".into(), count: 0, failed: 0 });
     if let Some(i) = &s.inspection {
         v.push(TabLabel { name: "Inspection".into(), count: i.act, failed: 0 });
@@ -187,10 +187,11 @@ mod tests {
             TaskView { phase: Phase::Failed, shelf: true, ..task("c", None) },
             task("d", None),
         ]);
-        let l = tab_labels(&s, 2);
-        assert_eq!(l[0], TabLabel { name: "All".into(), count: 3, failed: 2 });
-        assert_eq!(l[0].spoken(), "All, 3, 2 failed");
-        assert_eq!((l[2].name.as_str(), l[2].count, l[2].failed), ("Shelf", 3, 1));
+        let l = tab_labels(&s, 2, 0.0);
+        assert_eq!(l[0], TabLabel { name: "Overview".into(), count: 3, failed: 3 });
+        assert_eq!(l[1], TabLabel { name: "All".into(), count: 3, failed: 2 });
+        assert_eq!(l[1].spoken(), "All, 3, 2 failed");
+        assert_eq!((l[3].name.as_str(), l[3].count, l[3].failed), ("Shelf", 3, 1));
     }
 
     #[test]

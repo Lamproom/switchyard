@@ -261,12 +261,23 @@ pub struct BoardConfig {
     pub max_height: f64,
     /// Gap between the bar and the panel, in pixels.
     pub gap: i32,
+    /// The tab the board opens on.
+    pub open_on: OpenOn,
 }
 
 impl Default for BoardConfig {
     fn default() -> Self {
-        BoardConfig { width: 640, font: None, bar_namespace: "waybar".into(), max_height: 0.8, gap: 8 }
+        BoardConfig { width: 640, font: None, bar_namespace: "waybar".into(), max_height: 0.8, gap: 8, open_on: OpenOn::Overview }
     }
+}
+
+/// `[board] open_on`: the Overview every time, or the tab it was left on.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenOn {
+    #[default]
+    Overview,
+    Last,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -424,6 +435,7 @@ mod tests {
             [board]
             width = 700
             font = "Iosevka"
+            open_on = "last"
             [[tab]]
             name = "Games"
             tags = ["games"]
@@ -449,6 +461,9 @@ mod tests {
         assert_eq!(c.shelf.extra[0].name, "tokei");
         assert_eq!(c.bar.format["failed"], "{icon} {count}");
         assert_eq!(c.board.bar_namespace, "waybar");
+        assert_eq!(c.board.open_on, OpenOn::Last);
+        assert_eq!(BoardConfig::default().open_on, OpenOn::Overview);
+        assert!(toml::from_str::<Config>("[board]\nopen_on = \"grid\"").is_err());
         let i = c.inspection.unwrap();
         assert_eq!(i.roots, vec!["~/code/*"]);
         assert_eq!(i.severity("foreign_author"), crate::inspect::Severity::Act);

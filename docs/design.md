@@ -52,6 +52,7 @@ tour; this is the spec.
 | Watched timer | A systemd timer someone else installed, shown as a read-only tile. |
 | Acknowledge (ack) | Saying you have seen a failure, which puts its red lamp out. |
 | Board | The panel window. |
+| Overview | The tab the board opens on: the whole main line, what needs you, the next scheduled runs and the pinned tasks. |
 | Strip | One task's runs as bars, in History. (Also the row of recent tasks, and the main line above the tiles.) |
 | Shelf | A dense list for tasks you rarely run, CLI tools and key binds. |
 | Inspection | The optional tab with one row per repo under `inspection.roots`. |
@@ -227,7 +228,8 @@ it, and a build that fills the cores still runs alone. `share_cores = 0`
 keeps one build at a time.
 
 Both boards show the line as a strip above the tiles while anything is on
-it, and for an hour after the last run so the timeline can look back. Its
+it, and for an hour after the last run so the timeline can look back. On
+the Overview (see Board) it is always shown, both views at once. Its
 header has the memory the line's builds use against their caps, how many
 jobs wait,
 when the line should clear and how many of those times are guesses. With
@@ -512,6 +514,19 @@ selection (`grid`), the keymap (`keys`), presses and holds (`press`), status
 words (`status`) and log reading (`logtail`). Their colors are bar-anchor's
 `palette`, which every drawer in the suite shares.
 
+- **Overview.** The first tab, and the one the board opens on each time
+  it opens anew (`[board] open_on = "last"` keeps the tab it was left on;
+  a fresh failure still opens straight to its log). It holds the main line
+  whole, the train (or depots) and the timeline together with no switch,
+  shown while the line is idle too, then what needs you: each red task,
+  newest first (a click opens its log, which acknowledges it), each missed
+  scheduled run (a click runs it) and each schedule waiting for
+  `yard approve` (a click copies the command). Under them the next four
+  scheduled runs and the pinned tasks, each with the letter that runs it
+  from the Overview; Shift and the letter open its variants. Its tab counts
+  what needs you, with the red "!" while any of it failed. A log opened
+  from the Overview goes back to it. `yard_core::overview` decides what both
+  boards list.
 - **Disconnected.** When the daemon's socket closes the board stays up with a
   banner, dims what it last heard and refuses to run anything until it is
   connected again. A hold in progress ends. A line under the tabs (on the
@@ -1108,6 +1123,7 @@ font = "monospace"
 bar_namespace = "waybar"
 max_height = 0.8      # how much of the monitor's height the panel may take
 gap = 8               # pixels between the bar and the panel
+open_on = "overview"  # or "last": the tab it was left on
 
 [[tab]]
 name = "Games"
@@ -1169,8 +1185,9 @@ big_output = "5G"     # build output size that counts as a finding
 foreign_author = "act"
 ```
 
-When no `[[tab]]` is configured there is one tab, "All". History and Shelf
-follow the configured tabs, then Inspection when configured, Shelf last.
+Overview comes first. When no `[[tab]]` is configured there is one task
+tab, "All". History follows the task tabs, then Inspection when configured,
+Shelf last.
 
 A command run after every finished run; see Hooks:
 
@@ -1343,7 +1360,9 @@ resolve against the task directory.
 - A `yard exec` run's tile comes after every configured task's, so it takes no
   other tile's letter while it is there.
 - A tab counts its tasks and marks one holding a failure with a red "!"
-  ("5 !"; the tray board still counts them, "5 ✕1").
+  ("5 !"; the tray board still counts them, "5 ✕1"). The Overview counts
+  what needs you.
+- The Overview's letters go to the pinned tasks, in `pin` order.
 - The recent strip shows the five most recently run tasks that are not pinned
   on the current tab.
 - Search ranks by frecency: each run adds weight that halves every 7 days.
@@ -1431,17 +1450,19 @@ on any repo. The CLI has `yard inspect [repo] [--tag <tag>] [--json]
 
 | Where | Key | Action |
 |---|---|---|
+| Overview | letter hint | run that pinned task (hold it for guarded tasks) |
+| Overview | Shift + hint | open that pinned task's variants |
 | Grid | letter hint | run that tile (hold it for guarded tasks) |
 | Grid | Shift + hint | open that tile's variants |
 | Grid | arrows, Enter | move, run the selected tile (hold Enter for guarded tasks) |
 | Grid | Space | variants for the selected tile |
 | Every tab | `/` | filter (not in a task's strip) |
-| Every tab | Tab, Shift+Tab, 1-9 | switch tabs (Tab from the filter and a menu too; 1-9 in a log too) |
+| Every tab | Tab, Shift+Tab, 1-9 | switch tabs, 1 the Overview (Tab from the filter and a menu too; 1-9 in a log too) |
 | Filter | Enter | what Enter does on the tab: run the outlined tile or Shelf row, open the selected episode or repo |
 | Filter | Down | leave the filter for the tab (in the Shelf: move) |
 | Menu | arrows or `j` `k`, Enter | move, choose; hold Enter (or the row's own key, or the mouse on it) for a guarded row |
 | Menu | its keys, `s` | choose that row; star the selected parameter value |
-| Any | ctrl+l | switch the main line between train and timeline |
+| Any but the Overview | ctrl+l | switch the main line between train and timeline |
 | Log | `y` | copy the error with context, else the end of the log |
 | Log | ctrl+c | copy the text selected with the mouse |
 | Log | `e` | open the error location in the editor |

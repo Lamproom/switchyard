@@ -12,6 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+use yard_core::config::OpenOn;
 use yard_core::grid;
 use yard_core::keys::{self, Act, Ctx, Focus, Guard, Key, MenuKind, Mods, Page};
 use yard_core::manifest::Confirm;
@@ -47,6 +48,7 @@ pub fn now_corrected() -> f64 {
 
 #[derive(Clone, PartialEq)]
 enum Mode {
+    Overview,
     Grid,
     Log(String),
     Shelf,
@@ -58,6 +60,7 @@ enum Mode {
 /// What each position in the tab row opens.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TabKind {
+    Overview,
     Grid(usize),
     History,
     Inspection,
@@ -152,6 +155,9 @@ pub struct Board {
     history_rev: Cell<u64>,
     inspect: Rc<crate::inspectview::InspectView>,
     inspect_rev: Cell<u64>,
+    overview: Rc<crate::overviewview::OverviewView>,
+    /// The open log came from the Overview, so leaving it goes back there.
+    log_from_overview: Cell<bool>,
     recent: gtk::Box,
     recent_shown: RefCell<Vec<(String, String)>>,
     footer: Footer,
@@ -253,6 +259,8 @@ impl Board {
         stack.add_named(&history.strip_root, Some("strip"));
         let inspect = crate::inspectview::InspectView::new();
         stack.add_named(&inspect.root, Some("inspection"));
+        let overview = crate::overviewview::OverviewView::new();
+        stack.add_named(&overview.root, Some("overview"));
 
         let recent = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         recent.add_css_class("recent");
@@ -316,6 +324,8 @@ impl Board {
             history_rev: Cell::new(u64::MAX),
             inspect,
             inspect_rev: Cell::new(u64::MAX),
+            overview,
+            log_from_overview: Cell::new(false),
             recent,
             recent_shown: RefCell::new(vec![]),
             footer,
@@ -339,6 +349,13 @@ impl Board {
             connected: Cell::new(false),
         });
         b.wire();
+        b.set_mode(Mode::Overview);
+        let w = Rc::downgrade(&b);
+        b.overview.connect_action(move |a| {
+            if let Some(b) = w.upgrade() {
+                b.overview_action(a);
+            }
+        });
         let w = Rc::downgrade(&b);
         b.history.connect_action(move |a| {
             if let Some(b) = w.upgrade() {
@@ -659,6 +676,19 @@ impl Board {
         }
     }
 
+    fn overview_action(self: &Rc<Self>, a: crate::overviewview::Action) {
+        use crate::overviewview::Action;
+        match a {
+            Action::Log(id) => self.read_log(&id),
+            Action::Run(id) => self.activate(&id, None),
+            Action::Menu(id) => self.open_menu(&id),
+            Action::Approve(id) => {
+                self.window.clipboard().set_text(&format!("yard approve {id}"));
+                self.toast("Copied: run it in a terminal to approve the schedule", false);
+            }
+        }
+    }
+
     fn open_strip(self: &Rc<Self>, task: &str) {
         self.history.open_strip(task);
         self.set_mode(Mode::Strip(task.to_string()));
@@ -716,8 +746,11 @@ impl Board {
                 }
                 None => {
                     let m = self.mode.borrow().clone();
-                    if let Mode::Log(_) = m {
-                        self.set_mode(Mode::Grid);
+                    let overview = self.snap.borrow().as_ref().is_none_or(|s| s.board.open_on == OpenOn::Overview);
+                    if opening == Opening::Fresh && overview {
+                        self.set_mode(Mode::Overview);
+                    } else if let Mode::Log(_) = m {
+                        self.set_mode(self.after_log());
                     }
                 }
             }
@@ -736,6 +769,7 @@ impl Board {
             });
         }
         self.grid_scroller.vadjustment().set_value(0.0);
+        self.overview.root.vadjustment().set_value(0.0);
     }
 
     /// Gives the mouse binds back to the compositor and quits.
@@ -797,6 +831,9 @@ impl Board {
             }
         }
         self.render_mainline();
+        if *self.mode.borrow() == Mode::Overview {
+            self.render_overview();
+        }
         if let Mode::Log(id) = self.mode.borrow().clone() {
             self.log.poll();
             if let Some(v) = self.task(&id) {
@@ -812,6 +849,7 @@ impl Board {
         self.render_problems();
         self.render_mainline();
         match self.mode.borrow().clone() {
+            Mode::Overview => self.render_overview(),
             Mode::Grid => self.render_grid(animate),
             Mode::Shelf => self.render_shelf(),
             Mode::History | Mode::Strip(_) | Mode::Inspection => {}
@@ -830,7 +868,7 @@ impl Board {
         let labels = {
             let snap = self.snap.borrow();
             let Some(s) = snap.as_ref() else { return };
-            grid::tab_labels(s, self.shelf.borrow().as_ref().map(|d| d.tools.len()).unwrap_or(0))
+            grid::tab_labels(s, self.shelf.borrow().as_ref().map(|d| d.tools.len()).unwrap_or(0), now_corrected())
         };
         let kinds = self.tab_kinds();
         let items: Vec<(TabKind, &str)> = kinds.iter().copied().zip(labels.iter().map(|t| t.name.as_str())).collect();
@@ -844,12 +882,13 @@ impl Board {
         }
     }
 
-    /// Tabs by position: the configured tabs, History, Inspection when it is
-    /// configured, then Shelf.
+    /// Tabs by position: Overview, the configured tabs, History, Inspection
+    /// when it is configured, then Shelf.
     fn tab_kinds(&self) -> Vec<TabKind> {
         let snap = self.snap.borrow();
         let Some(s) = snap.as_ref() else { return vec![] };
-        let mut v: Vec<TabKind> = (0..s.tabs.len()).map(TabKind::Grid).collect();
+        let mut v = vec![TabKind::Overview];
+        v.extend((0..s.tabs.len()).map(TabKind::Grid));
         v.push(TabKind::History);
         if s.inspection.is_some() {
             v.push(TabKind::Inspection);
@@ -860,6 +899,7 @@ impl Board {
 
     fn current_tab(&self) -> TabKind {
         match &*self.mode.borrow() {
+            Mode::Overview => TabKind::Overview,
             Mode::Shelf => TabKind::Shelf,
             Mode::History | Mode::Strip(_) => TabKind::History,
             Mode::Inspection => TabKind::Inspection,
@@ -870,7 +910,11 @@ impl Board {
     fn select_tab(self: &Rc<Self>, kind: TabKind) {
         self.close_menu();
         self.let_go();
-        if kind == TabKind::History {
+        if kind == TabKind::Overview {
+            *self.selected.borrow_mut() = None;
+            self.set_mode(Mode::Overview);
+            self.render_overview();
+        } else if kind == TabKind::History {
             self.open_history();
         } else if kind == TabKind::Inspection {
             self.open_inspection();
@@ -912,6 +956,15 @@ impl Board {
         let all: Vec<String> = s.problems.iter().map(|p| format!("{}: {}", p.file, p.message)).collect();
         self.problems.set_tooltip_text(Some(&all.join("\n")));
         self.problems.set_visible(true);
+    }
+
+    /// The Overview's rows; its letters run the pinned tasks.
+    fn render_overview(&self) {
+        let hints = match self.snap.borrow().as_ref() {
+            Some(s) => self.overview.update(s, now_corrected()),
+            None => return,
+        };
+        *self.hints.borrow_mut() = hints;
     }
 
     fn render_mainline(&self) {
@@ -1114,7 +1167,7 @@ impl Board {
                 return;
             }
         }
-        self.footer.set_hints(keys::footer_hints(self.page(), self.line.root.is_visible()));
+        self.footer.set_hints(keys::footer_hints(self.page(), self.line_switch()));
     }
 
     fn toast(&self, text: &str, error: bool) {
@@ -1123,6 +1176,7 @@ impl Board {
 
     fn set_mode(&self, m: Mode) {
         let page = match &m {
+            Mode::Overview => "overview",
             Mode::Grid => "grid",
             Mode::Log(_) => "log",
             Mode::Shelf => "shelf",
@@ -1138,6 +1192,7 @@ impl Board {
                 self.leave_filter();
             }
         }
+        self.line.set_full(m == Mode::Overview);
         *self.mode.borrow_mut() = m;
         self.stack.set_visible_child_name(page);
         self.drawer.stage().queue_allocate();
@@ -1146,6 +1201,7 @@ impl Board {
 
     fn page(&self) -> Page {
         match &*self.mode.borrow() {
+            Mode::Overview => Page::Overview,
             Mode::Grid => Page::Grid,
             Mode::Log(_) => Page::Log,
             Mode::Shelf => Page::Shelf,
@@ -1412,9 +1468,29 @@ impl Board {
         self.close_menu();
         self.log_guard.set(Guard::default());
         self.log.load(&v);
+        match &*self.mode.borrow() {
+            Mode::Overview => self.log_from_overview.set(true),
+            Mode::Log(_) => {}
+            _ => self.log_from_overview.set(false),
+        }
         self.set_mode(Mode::Log(id.to_string()));
         self.render_recent();
         self.render_footer();
+    }
+
+    /// Where leaving a log goes: the Overview it was opened from, else the grid.
+    fn after_log(&self) -> Mode {
+        if self.log_from_overview.get() {
+            Mode::Overview
+        } else {
+            Mode::Grid
+        }
+    }
+
+    /// The main line's train/timeline switch is on screen (ctrl+l works).
+    /// The Overview shows both, with no switch.
+    fn line_switch(&self) -> bool {
+        self.line.root.is_visible() && self.page() != Page::Overview
     }
 
     fn log_key(self: &Rc<Self>, k: char) {
@@ -1438,7 +1514,7 @@ impl Board {
                     return;
                 }
                 self.send(Request::Ack { phase: AckPhase::All, id: Some(id.clone()) });
-                self.set_mode(Mode::Grid);
+                self.set_mode(self.after_log());
                 self.render(false);
                 self.run_with(&id, RunArgs::default(), v.confirm);
             }
@@ -1447,7 +1523,7 @@ impl Board {
                 if !self.send(Request::Ack { phase: AckPhase::All, id: Some(id.clone()) }) {
                     return;
                 }
-                self.set_mode(Mode::Grid);
+                self.set_mode(self.after_log());
                 self.render(false);
             }
             't' => {
@@ -1457,7 +1533,7 @@ impl Board {
                 }
             }
             '\u{1b}' => {
-                self.set_mode(Mode::Grid);
+                self.set_mode(self.after_log());
                 self.render(false);
             }
             _ => {}
@@ -1902,12 +1978,8 @@ impl Board {
             alt: state.contains(gdk::ModifierType::ALT_MASK),
             logo: state.intersects(gdk::ModifierType::SUPER_MASK | gdk::ModifierType::META_MASK | gdk::ModifierType::HYPER_MASK),
         };
-        let ctx = Ctx {
-            page: self.page(),
-            focus: self.focus(),
-            line: self.line.root.is_visible(),
-            log_ready: self.log_guard.get().ready(Instant::now()),
-        };
+        let ctx =
+            Ctx { page: self.page(), focus: self.focus(), line: self.line_switch(), log_ready: self.log_guard.get().ready(Instant::now()) };
         let act = keys::act(ctx, translate(p.key), mods, p.fresh);
         if std::env::var_os("SWITCHYARD_DEBUG").is_some() {
             eprintln!("key {:?} state {state:?} fresh {} {:?} {:?} -> {act:?}", p.key.name(), p.fresh, ctx.page, ctx.focus);

@@ -12,6 +12,7 @@ pub mod line;
 pub mod logtail;
 pub mod manifest;
 pub mod model;
+pub mod overview;
 pub mod paths;
 pub mod press;
 pub mod protocol;

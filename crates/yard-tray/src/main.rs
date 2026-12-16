@@ -13,6 +13,7 @@ mod insp;
 mod lineview;
 #[cfg(any(windows, target_os = "macos", test))]
 mod outside;
+mod overview;
 #[cfg(any(windows, target_os = "macos"))]
 mod tray;
 

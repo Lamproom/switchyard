@@ -4,7 +4,8 @@
 //! timeline draws the last hour of heavy runs and the projected queue. A
 //! two-way switch in the header (or ctrl+l) flips between them. With places
 //! configured, the train is depots and the timeline one track per place
-//! (`depotview`).
+//! (`depotview`). On the Overview it is full: always shown, the train and
+//! the timeline together, with no switch.
 
 use crate::historyview::{BRIGHT, CAUTION, DIM, FG, FROST, GO, STOP};
 use bar_anchor::widgets::{self, set_status, Status};
@@ -41,6 +42,7 @@ pub struct LineView {
     label: gtk::Label,
     gauge: gtk::LevelBar,
     text: gtk::Label,
+    seg: gtk::Box,
     train_btn: gtk::Button,
     tl_btn: gtk::Button,
     cars_scroll: gtk::ScrolledWindow,
@@ -59,6 +61,10 @@ pub struct LineView {
     detail: Cell<bool>,
     /// Nothing on the line: the train has no cars to show.
     idle: Cell<bool>,
+    /// The timeline has rows or tracks to draw.
+    has_timeline: Cell<bool>,
+    /// The Overview's: shown idle or not, train and timeline at once.
+    full: Cell<bool>,
     on_open: OpenFn,
 }
 
@@ -138,6 +144,7 @@ impl LineView {
             label: title,
             gauge,
             text,
+            seg,
             train_btn,
             tl_btn,
             cars_scroll,
@@ -154,6 +161,8 @@ impl LineView {
             plan: Rc::new(RefCell::new(Plan::default())),
             detail: Cell::new(false),
             idle: Cell::new(false),
+            has_timeline: Cell::new(false),
+            full: Cell::new(false),
             on_open,
         });
         v.wire();
@@ -228,12 +237,22 @@ impl LineView {
         self.show_view();
     }
 
+    /// The Overview's strip: both views, shown while the line is idle too.
+    pub fn set_full(&self, on: bool) {
+        if self.full.replace(on) != on {
+            self.show_view();
+        }
+    }
+
     fn show_view(&self) {
+        let full = self.full.get();
         let on = self.detail.get();
         let depots = self.has_depots.get();
-        self.cars_scroll.set_visible(!on && !self.idle.get() && !depots);
-        self.depots.root.set_visible(!on && depots);
-        self.timeline.set_visible(on);
+        let train = full || !on;
+        self.seg.set_visible(!full);
+        self.cars_scroll.set_visible(train && !self.idle.get() && !depots);
+        self.depots.root.set_visible(train && depots);
+        self.timeline.set_visible(if full { self.has_timeline.get() } else { on });
         for (b, active) in [(&self.train_btn, !on), (&self.tl_btn, on)] {
             let pressed = if active { gtk::AccessibleTristate::True } else { gtk::AccessibleTristate::False };
             b.update_state(&[gtk::accessible::State::Pressed(pressed)]);
@@ -247,7 +266,7 @@ impl LineView {
 
     pub fn update(&self, s: &Snapshot, now: f64) {
         let m = &s.mainline;
-        if !line::visible(m, now) {
+        if !self.full.get() && !line::visible(m, now) {
             self.root.set_visible(false);
             return;
         }
@@ -255,9 +274,11 @@ impl LineView {
 
         let plan = line::plan(m, &s.tasks, &s.places, now);
         let depots = !plan.depots.is_empty();
-        if plan.idle() != self.idle.get() || depots != self.has_depots.get() {
+        let drawn = !plan.rows.is_empty() || !plan.tracks.is_empty();
+        if plan.idle() != self.idle.get() || depots != self.has_depots.get() || drawn != self.has_timeline.get() {
             self.idle.set(plan.idle());
             self.has_depots.set(depots);
+            self.has_timeline.set(drawn);
             self.show_view();
         }
         set_status(&self.lamp, if plan.idle() { Status::Idle } else { Status::Caution });

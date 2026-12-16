@@ -102,6 +102,35 @@ levelbar.meter.job-bar trough, levelbar.meter.job-bar block { min-height: 2px; }
 .tile.target-behind:not(.selected) { border-color: alpha(@ba_caution, 0.7); }
 .tile.target-failed:not(.selected) { border-color: alpha(@ba_stop, 0.7); }
 
+/* ---- overview ---- */
+/* What needs you: a row per red task, missed run or unapproved schedule. */
+.need {
+  background: @ba_tile;
+  border: 1px solid alpha(@ba_stop, 0.55);
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+.need.violet { border-color: alpha(@ba_violet, 0.6); }
+.need.caution { border-color: alpha(@ba_caution, 0.5); }
+.need:hover { background: @ba_tile_hover; }
+.need-mark { font-weight: bold; }
+.need-mark.stop { color: @ba_stop; }
+.need-mark.violet { color: @ba_violet; }
+.need-mark.caution { color: @ba_caution; }
+.need-what { font-weight: bold; }
+.need-why, .need-act { font-size: 11.5px; }
+.overview-when { color: @ba_frost; font-size: 12px; }
+.overview .section { padding-left: 2px; }
+.pin {
+  background: @ba_tile;
+  border: 1px solid @ba_border;
+  border-radius: 7px;
+  padding: 3px 8px;
+  font-size: 12px;
+}
+.pin:hover { border-color: @ba_accent; background: @ba_tile_hover; }
+.pin .lamp { font-size: 9px; }
+
 /* ---- recent ---- */
 .recent button {
   background: transparent;
