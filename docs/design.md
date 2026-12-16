@@ -691,6 +691,7 @@ volumes = ["roms"]                 # needed: a place without them is skipped
 outputs = ["work"]                 # relative to the exec's directory, synced back
 env = ["PICTURE_DISC_WORK"]        # the caller's variables a job gets; no others
 caches = ["target"]                # relative to the repo, kept on each place
+also = ["../game-data/database"]   # folders outside the repo a job reads, read only
 places = ["frost", "tank"]         # default: every place; add "here" to spill
 gpu = false
 ```
@@ -708,6 +709,17 @@ are fine, a tool that rewrites it without one may race on a cold start.
 Nothing removes a cache; the repository's folder is touched by each run, so
 an old one shows its age (`ls -lt <work>/cache`), and deleting it on the
 place only makes the next run cold.
+
+`also` names folders outside the repo that its jobs read, as paths from the
+repo's root: a sibling repository's data, say. Each goes over with the tree,
+as it is on disk (in a repository, what git would send: tracked files and
+untracked ones it doesn't ignore; elsewhere every file), to
+`<work>/runs/<run>/also/<name>`, hard-linked against the last run's copy, and
+is mounted read only where its path leads from `/src`: `../game-data/database`
+is `/game-data/database`, so a job that finds it by that relative path finds
+it there too. A path that stays inside the repo, climbs above `/`, or lands
+on a folder the image needs (`/usr`, `/etc`, `/tmp`, `/volumes` and the like)
+is a problem with the manifest.
 
 An exec from a directory whose git root holds a `.yard.toml` with `[remote]`
 goes to a place; any other exec, and every exec while the config names no
@@ -738,7 +750,7 @@ that are about getting there (`===== sync =====`, `===== image =====`,
    `yard.run`, `yard.task` and `yard.owner` (this machine and its state
    folder), the tree at `/src` (working directory the exec's own, relative to
    its root), each cache made by the place user and mounted over its path in
-   the tree, each volume read only at `/volumes/<name>` with
+   the tree, each `also` folder read only where its path leads, each volume read only at `/volumes/<name>` with
    `YARD_VOLUME_<NAME>` set to that path (here it is the local path),
    `--user` the place user's uid, `--memory` and `--memory-swap` the job's
    cap (never more than the place's `mem`), `--cpu-shares 2`, and only the
@@ -1035,6 +1047,7 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | `$XDG_RUNTIME_DIR/switchyard/runs/queue.json` | The main line's queue, for the next daemon. |
 | `$XDG_RUNTIME_DIR/switchyard/runs/<run>.stop` | Asks the runner of a run on a place to stop its container and bring the outputs back. |
 | `<place work>/runs/<run>/src` | On a place: a run's tree, kept a day after the run. |
+| `<place work>/runs/<run>/also/<name>` | On a place: a run's copy of each `[remote].also` folder, kept with its tree. |
 | `<place work>/last/<hash>` | On a place: a link to the last run from one directory, which rsync hard-links the next run's tree against. |
 | `<place work>/cache/<repo>-<hash>/` | On a place: a repository's `[remote].caches`, one folder each, kept until removed by hand. |
 | `$XDG_RUNTIME_DIR/switchyard/tray.lock` | Held by the running `yard-tray`, so a second launch opens its board instead. |
@@ -1239,6 +1252,7 @@ volumes = ["roms"]                    # needed; a place without them is skipped
 outputs = ["work"]                    # relative to the exec's directory, synced back
 env = ["SEED"]                        # the caller's variables that go along; no others
 caches = ["target", ".godot"]         # relative to the repo; kept on each place between runs
+also = ["../game-data/database"]      # folders outside the repo, sent along, read only
 places = ["frost", "here"]            # in order; default every place; "here" spills
 gpu = false
 ```

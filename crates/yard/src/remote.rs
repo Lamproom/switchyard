@@ -346,6 +346,67 @@ impl Paths {
     }
 }
 
+/// A folder of `[remote].also`: where it is here, its name under a run's
+/// `also` folder on the place, and where it is mounted in the container.
+struct Also {
+    path: String,
+    here: PathBuf,
+    name: String,
+    inside: String,
+}
+
+impl Paths {
+    fn also(&self, r: &RemoteSpec) -> Vec<Also> {
+        r.also
+            .iter()
+            .filter_map(|a| {
+                let inside = yard_core::manifest::also_inside(a)?;
+                Some(Also {
+                    path: a.clone(),
+                    here: r.root.join(a),
+                    name: slug(inside.trim_start_matches('/').replace('/', "__").as_str()),
+                    inside,
+                })
+            })
+            .collect()
+    }
+}
+
+/// The files of a folder of `[remote].also`, relative to it: as git sees its
+/// repository (tracked, and untracked but not ignored) when it is in one,
+/// else every file in it.
+fn also_files(dir: &Path) -> Result<Vec<String>, String> {
+    let dir = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let top = Command::new("git").arg("-C").arg(&dir).args(["rev-parse", "--show-toplevel"]).stderr(Stdio::null()).output();
+    if let Some(top) = top.ok().filter(|o| o.status.success()) {
+        let top = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+        let top = std::fs::canonicalize(&top).unwrap_or(top);
+        if let Ok(prefix) = dir.strip_prefix(&top) {
+            let prefix = prefix.to_string_lossy().replace('\\', "/");
+            let files = tree_files(&top)?;
+            if prefix.is_empty() {
+                return Ok(files);
+            }
+            let lead = format!("{prefix}/");
+            return Ok(files.into_iter().filter_map(|f| f.strip_prefix(&lead).map(String::from)).collect());
+        }
+    }
+    let mut out = vec![];
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        for e in std::fs::read_dir(dir.join(&rel)).map_err(|e| format!("{}: {e}", dir.join(&rel).display()))?.flatten() {
+            let r = rel.join(e.file_name());
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push(r),
+                Ok(_) => out.push(r.to_string_lossy().replace('\\', "/")),
+                Err(_) => {}
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 /// Letters, digits and `._-`, the rest as `-`.
 fn slug(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '-' }).collect()
@@ -533,17 +594,28 @@ fn rsync_shell(ssh: &[String]) -> String {
 }
 
 fn sync_up(r: &RemoteSpec, p: &Paths, log: &File, stop: &Path) -> Result<(), Stop> {
-    let files = tree_files(&r.root).map_err(|e| {
+    let failed = |e: String| {
         let _ = writeln!(&mut &*log, "switchyard: {e}");
         Stop::Code(1)
-    })?;
+    };
+    let files = tree_files(&r.root).map_err(failed)?;
+    let also = p.also(r);
+    let mut also_files_of = vec![];
+    for a in &also {
+        also_files_of.push(also_files(&a.here).map_err(failed)?);
+    }
     let d = quoted(&r.docker);
+    let also_dirs: String = also.iter().map(|a| format!(" {}", shell_quote(&format!("{}/also/{}", p.run, a.name)))).collect();
+    let also_links: String = also
+        .iter()
+        .map(|a| format!(" if [ -d {} ]; then echo 'also {}'; fi;", shell_quote(&format!("{}/also/{}", p.last, a.name)), a.name))
+        .collect();
     // Runs a day old whose container is gone go, so the place does not fill up.
     let prep = format!(
-        "mkdir -p {src} {w}/last || exit 1; for d in {w}/runs/*/; do n=$(basename \"$d\"); [ \"$n\" = {run} ] && continue; \
+        "mkdir -p {src} {w}/last{also_dirs} || exit 1; for d in {w}/runs/*/; do n=$(basename \"$d\"); [ \"$n\" = {run} ] && continue; \
          [ -n \"$(find \"$d\" -maxdepth 0 -mtime +0 2>/dev/null)\" ] || continue; \
          {d} inspect --type container \"yard-$n\" >/dev/null 2>&1 || rm -rf \"$d\" 2>/dev/null; done; \
-         if [ -d {last}/src ]; then echo link; fi",
+         if [ -d {last}/src ]; then echo link; fi;{also_links} true",
         src = shell_quote(&p.src),
         w = shell_quote(r.work.trim_end_matches('/')),
         run = p.run.rsplit('/').next().unwrap_or_default(),
@@ -556,18 +628,42 @@ fn sync_up(r: &RemoteSpec, p: &Paths, log: &File, stop: &Path) -> Result<(), Sto
     if ran.code != 0 || ran.timed_out {
         return Err(Stop::Down(ran.why()));
     }
-    let link = ran.stdout().lines().any(|l| l.trim() == "link");
+    let said = ran.stdout();
+    let linked = |line: &str| said.lines().any(|l| l.trim() == line);
+    let link = linked("link").then(|| format!("{}/src", p.last));
+    send(r, &r.root, &files, &p.src, link, "", log, stop)?;
+    for (a, files) in also.iter().zip(&also_files_of) {
+        let link = linked(&format!("also {}", a.name)).then(|| format!("{}/also/{}", p.last, a.name));
+        let what = format!(" of {}", a.path);
+        send(r, &a.here, files, &format!("{}/also/{}", p.run, a.name), link, &what, log, stop)?;
+    }
+    Ok(())
+}
+
+/// Sends `files`, relative to `from`, into the folder `to` on the place:
+/// rsync hard-linking against `link` when there is one, or a tar.
+#[allow(clippy::too_many_arguments)]
+fn send(
+    r: &RemoteSpec,
+    from: &Path,
+    files: &[String],
+    to: &str,
+    link: Option<String>,
+    what: &str,
+    log: &File,
+    stop: &Path,
+) -> Result<(), Stop> {
     let list: Vec<u8> = files.iter().flat_map(|f| f.bytes().chain(std::iter::once(0))).collect();
     let t = Instant::now();
     let ran = if r.rsync {
         let mut c = Command::new("rsync");
         c.args(["-a", "--delete", "--from0", "--files-from=-", "--stats"]);
-        if link {
-            c.arg(format!("--link-dest={}/src", p.last));
+        if let Some(l) = link {
+            c.arg(format!("--link-dest={l}"));
         }
         c.arg("-e").arg(rsync_shell(&r.ssh));
-        c.arg(format!("{}/", r.root.to_string_lossy()));
-        c.arg(format!("{}:{}/", r.host, p.src));
+        c.arg(format!("{}/", from.to_string_lossy()));
+        c.arg(format!("{}:{}/", r.host, to));
         let ran = call(c, Some(list), Some(log), true, Some(stop), None);
         let stats = ran.stdout();
         let sent =
@@ -575,7 +671,7 @@ fn sync_up(r: &RemoteSpec, p: &Paths, log: &File, stop: &Path) -> Result<(), Sto
         if ran.code == 0 {
             let _ = writeln!(
                 &mut &*log,
-                "{} files, {} sent to {} in {:.1}s",
+                "{} files{what}, {} sent to {} in {:.1}s",
                 files.len(),
                 sent.unwrap_or("?"),
                 r.place,
@@ -587,9 +683,9 @@ fn sync_up(r: &RemoteSpec, p: &Paths, log: &File, stop: &Path) -> Result<(), Sto
         }
         ran
     } else {
-        let ran = tar_up(r, p, &list, log, stop);
+        let ran = tar_up(r, from, to, &list, log, stop);
         if ran.code == 0 {
-            let _ = writeln!(&mut &*log, "{} files sent to {} as a tar in {:.1}s", files.len(), r.place, t.elapsed().as_secs_f64());
+            let _ = writeln!(&mut &*log, "{} files{what} sent to {} as a tar in {:.1}s", files.len(), r.place, t.elapsed().as_secs_f64());
         } else if ran.code == 255 {
             return Err(Stop::Down(ran.why()));
         }
@@ -604,10 +700,9 @@ fn sync_up(r: &RemoteSpec, p: &Paths, log: &File, stop: &Path) -> Result<(), Sto
     Ok(())
 }
 
-/// The tree as a tar, into the place's `src`.
-fn tar_up(r: &RemoteSpec, p: &Paths, list: &[u8], log: &File, stop: &Path) -> Ran {
+fn tar_up(r: &RemoteSpec, from: &Path, to: &str, list: &[u8], log: &File, stop: &Path) -> Ran {
     let mut tar = Command::new("tar");
-    tar.arg("-C").arg(&r.root).args(["-cf", "-", "--null", "-T", "-"]);
+    tar.arg("-C").arg(from).args(["-cf", "-", "--null", "-T", "-"]);
     tar.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(log.try_clone().map(Stdio::from).unwrap_or(Stdio::null()));
     let mut child = match tar.spawn() {
         Ok(c) => c,
@@ -619,7 +714,7 @@ fn tar_up(r: &RemoteSpec, p: &Paths, list: &[u8], log: &File, stop: &Path) -> Ra
             let _ = sin.write_all(&data);
         });
     }
-    let script = format!("mkdir -p {s} && tar -xf - -C {s}", s = shell_quote(&p.src));
+    let script = format!("mkdir -p {s} && tar -xf - -C {s}", s = shell_quote(to));
     let mut c = ssh(&r.ssh, &r.host, &script);
     if let Some(out) = child.stdout.take() {
         c.stdin(Stdio::from(out));
@@ -809,6 +904,9 @@ fn start(spec: &RunSpec, r: &RemoteSpec, p: &Paths, tag: &str, argv: &[String], 
     }
     for (there, inside) in &caches {
         args.extend(["-v".into(), format!("{there}:{inside}")]);
+    }
+    for a in p.also(r) {
+        args.extend(["-v".into(), format!("{}/also/{}:{}:ro", p.run, a.name, a.inside)]);
     }
     for (name, src) in &r.volumes {
         match nfs(src) {
@@ -1101,6 +1199,32 @@ mod tests {
             p.caches(&r),
             [(format!("/w/cache/{key}/target"), "/src/target".into()), (format!("/w/cache/{key}/game__.godot"), "/src/game/.godot".into())]
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_sibling_folder_goes_where_its_path_leads_from_src() {
+        let d = std::env::temp_dir().join(format!("yard-also-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        // Outside git: every file in it.
+        std::fs::create_dir_all(d.join("db/database/maps")).unwrap();
+        std::fs::write(d.join("db/database/maps/a.json"), "{}").unwrap();
+        std::fs::write(d.join("db/database/top.json"), "{}").unwrap();
+        assert_eq!(also_files(&d.join("db/database")).unwrap(), ["maps/a.json", "top.json"]);
+        // In a repository: what git would send, relative to the folder.
+        let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(d.join("db")).args(args).output().unwrap().status.success());
+        git(&["init", "-q"]);
+        std::fs::write(d.join("db/.gitignore"), "*.tmp\n").unwrap();
+        std::fs::write(d.join("db/database/skip.tmp"), "x").unwrap();
+        std::fs::write(d.join("db/README"), "x").unwrap();
+        assert_eq!(also_files(&d.join("db/database")).unwrap(), ["maps/a.json", "top.json"]);
+
+        let r = RemoteSpec { root: d.join("game"), also: vec!["../db/database".into(), "data".into()], ..Default::default() };
+        let p = Paths::new(&r, 3);
+        let also = p.also(&r);
+        assert_eq!(also.len(), 1);
+        assert_eq!((also[0].name.as_str(), also[0].inside.as_str()), ("db__database", "/db/database"));
+        assert_eq!(also[0].here, d.join("game/../db/database"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -210,10 +210,43 @@ pub struct Remote {
     /// (build caches the tree leaves out, like `target` or `.godot`): each is
     /// a folder of the place's own, shared by the repo's clone and worktrees.
     pub caches: Vec<String>,
+    /// Folders outside the repo, relative to its root (`../plos-db/database`),
+    /// that a job reads: each goes over with the tree, as it is on disk, and
+    /// is mounted read only where that path leads from `/src`.
+    pub also: Vec<String>,
     /// Where it may run, in order; every place when absent. `here` lets it
     /// spill onto this machine when they are full or down.
     pub places: Option<Vec<String>>,
     pub gpu: bool,
+}
+
+/// Where a folder of `[remote].also` is in the container: the path taken from
+/// `/src`, the tree's place. None for one that is not outside the repo or
+/// would land on a folder the image needs.
+pub fn also_inside(path: &str) -> Option<String> {
+    let path = path.replace('\\', "/");
+    if path.is_empty() || path.starts_with('/') || path.contains(':') {
+        return None;
+    }
+    let mut parts = vec!["src".to_string()];
+    for c in path.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            c => parts.push(c.to_string()),
+        }
+    }
+    const TAKEN: [&str; 18] = [
+        "src", "bin", "boot", "dev", "etc", "home", "lib", "lib32", "lib64", "opt", "proc", "root", "run", "sbin", "sys", "tmp", "usr",
+        "var",
+    ];
+    let top = parts.first()?;
+    if TAKEN.contains(&top.as_str()) || top == "volumes" {
+        return None;
+    }
+    Some(format!("/{}", parts.join("/")))
 }
 
 impl Remote {
@@ -231,6 +264,9 @@ impl Remote {
         }
         if let Some(c) = self.caches.iter().find(|c| !relative(c) || c.trim_matches(['.', '/']).is_empty()) {
             return Some(format!("[remote] caches: \"{c}\" should be a folder inside the repo"));
+        }
+        if let Some(a) = self.also.iter().find(|a| also_inside(a).is_none()) {
+            return Some(format!("[remote] also: \"{a}\" should be a folder outside the repo, such as \"../other/data\""));
         }
         if let Some(v) = self.volumes.iter().find(|v| !valid_volume(v)) {
             return Some(format!("[remote] volumes: \"{v}\" is not a volume name (letters, digits, '_')"));
@@ -1343,6 +1379,12 @@ mod tests {
         let r = read_remote(&d).unwrap().unwrap();
         assert_eq!(r.image, "docker/Dockerfile");
         assert_eq!(r.caches, ["target", ".godot"]);
+        assert_eq!(also_inside("../plos-db/database").as_deref(), Some("/plos-db/database"));
+        assert_eq!(also_inside("./../a/./b/").as_deref(), Some("/a/b"));
+        assert_eq!(also_inside("../src2").as_deref(), Some("/src2"));
+        for bad in ["data", "../src/x", "../../etc", "../../../x", "..", "../volumes/roms", "C:/x"] {
+            assert_eq!(also_inside(bad), None, "{bad}");
+        }
         assert_eq!((r.volumes, r.outputs, r.env), (vec!["roms".into()], vec!["out".into()], vec!["SEED".into()]));
         assert_eq!(r.places, Some(vec!["frost".into(), "here".into()]));
         assert!(!r.gpu);
@@ -1352,6 +1394,9 @@ mod tests {
             ("[remote]\nimage = 'Dockerfile'\noutputs = ['../up']\n", "outputs"),
             ("[remote]\nimage = 'Dockerfile'\ncaches = ['../target']\n", "caches"),
             ("[remote]\nimage = 'Dockerfile'\ncaches = ['.']\n", "caches"),
+            ("[remote]\nimage = 'Dockerfile'\nalso = ['data']\n", "also"),
+            ("[remote]\nimage = 'Dockerfile'\nalso = ['../../usr/share']\n", "also"),
+            ("[remote]\nimage = 'Dockerfile'\nalso = ['/srv/data']\n", "also"),
             ("[remote]\nimage = 'Dockerfile'\nvolumes = ['no-dash']\n", "volumes"),
             ("[remote]\nimage = 'Dockerfile'\nenv = ['A=B']\n", "env"),
             ("[remote]\nimage = 'Dockerfile'\nplace = ['frost']\n", "unknown field"),

@@ -52,6 +52,9 @@ pub struct RemoteSpec {
     /// name of the repository's folder of them there ([`crate::remote::cache_key`]).
     pub caches: Vec<String>,
     pub cache_key: String,
+    /// Folders outside the repo, relative to the root, sent with the tree and
+    /// mounted read only.
+    pub also: Vec<String>,
     /// Names of the caller's variables the container gets.
     pub env: Vec<String>,
     /// Volume name and what the place mounts for it.

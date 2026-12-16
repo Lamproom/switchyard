@@ -151,7 +151,10 @@ the <cap> memory cap on <place>`; raise `--mem` rather than retry.
 build cache starts cold on a place unless `[remote].caches` names it: each
 listed folder is kept on every place between runs and shared by the repo's
 clone and worktrees (cargo's `target` is safe to share; check a tool's
-locking before sharing its cache between parallel runs).
+locking before sharing its cache between parallel runs). A job that reads a
+folder outside the repo (a sibling repository's data) gets it through
+`[remote].also`: the folder goes along as it is on disk and is mounted read
+only where its relative path leads from the tree, so `../data` still works.
 
 ```toml
 [remote]
@@ -159,6 +162,7 @@ image = "docker/yard.Dockerfile"   # relative to the repo, its build context
 outputs = ["work"]                 # relative to the exec's directory
 env = ["SEED"]                     # caller variables the job gets
 caches = ["target"]                # relative to the repo, kept on each place
+also = ["../other-repo/data"]      # folders outside the repo, sent along, read only
 volumes = ["roms"]                 # each place must offer these
 places = ["frost", "here"]         # order; "here" lets it spill to this machine
 ```
