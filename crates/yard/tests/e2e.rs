@@ -2230,6 +2230,9 @@ volumes = {{ roms = "/srv/roms" }}
     let states: Vec<&str> = p.as_array().unwrap().iter().filter_map(|p| p["state"].as_str()).collect();
     assert_eq!(states, ["down", "up", "down"], "{p}");
     assert_eq!(p[0]["reason"], "no_grant: YARD_SSH_KEY");
+    // The boards' timelines learn when a place was down.
+    assert_eq!(p[0]["downs"].as_array().map(|d| d.len()), Some(1), "{p}");
+    assert!(p[1].get("downs").is_none(), "{p}");
 
     // A run goes on through a daemon restart, and is followed to its end.
     let child = sb
@@ -2259,6 +2262,12 @@ volumes = {{ roms = "/srv/roms" }}
         .unwrap();
     let t = sb.wait_for("exec.game.mkdir-out", &["building"], 30);
     until("the container to start", 20, || std::fs::read_dir(docker_state.join("c")).is_ok_and(|d| d.count() > 0));
+    // The snapshot has the cores it uses there, from `docker stats`.
+    let id = t["id"].as_str().unwrap().to_string();
+    until("its cores on frost", 20, || {
+        let snap: Value = serde_json::from_str(&sb.request(r#"{"cmd":"snapshot"}"#).unwrap()).unwrap_or(Value::Null);
+        snap["snapshot"]["places"][1]["job_cores"][&id].as_f64() == Some(0.5)
+    });
     std::thread::sleep(Duration::from_millis(500));
     let _ = sb.cmd().args(["stop", t["id"].as_str().unwrap()]).output();
     let o = child.wait_with_output().unwrap();

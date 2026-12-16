@@ -49,6 +49,30 @@ pub struct PlaceState {
     polled: Option<Instant>,
     /// Cores and memory per run, from its last `docker stats`.
     usage: BTreeMap<u64, (f32, u64)>,
+    /// When it was down within the last hour, for the boards' timelines.
+    downs: Vec<(f64, f64)>,
+}
+
+/// How many down stretches a place remembers.
+const DOWNS_KEPT: usize = 12;
+
+/// Notes a place found down at `t` and skipped until `until`: the stretch
+/// it is in goes on when it was down a minute ago too, else a new one starts.
+fn note_down(downs: &mut Vec<(f64, f64)>, t: f64, until: f64) {
+    match downs.last_mut() {
+        Some(last) if last.1 >= t - DOWN_SECS => last.1 = last.1.max(until),
+        _ => downs.push((t, until)),
+    }
+    downs.retain(|d| d.1 >= t - yard_core::line::WINDOW_SECS);
+    let extra = downs.len().saturating_sub(DOWNS_KEPT);
+    downs.drain(..extra);
+}
+
+/// Ends the stretch a place was down in when it is reached at `t`.
+fn note_up(downs: &mut [(f64, f64)], t: f64) {
+    if let Some(last) = downs.last_mut().filter(|d| d.1 > t) {
+        last.1 = t.max(last.0);
+    }
 }
 
 #[derive(Default, Clone)]
@@ -79,8 +103,9 @@ pub enum Room {
 pub enum Pick {
     /// Start it on this lane, saying where and why.
     Go(String, Option<String>),
-    /// Wait; with why, when it is memory.
-    Wait(Option<String>),
+    /// Wait; with why, when it is memory, and what each lane said for the
+    /// boards ("hoarfrost full", "rime down (no_grant: KEY)").
+    Wait(Option<String>, Vec<String>),
     /// None of its lanes can be used.
     Nowhere(String),
 }
@@ -168,17 +193,31 @@ impl Daemon {
 
     /// The first of a job's lanes with room. One a job ahead waits for is
     /// held; a place being reached makes it wait rather than pass it over.
+    /// A lane found full (not held) is noted in `full`, for the boards.
     pub(super) fn pick_lane(&mut self, def: &TaskDef, lanes: &[String], held: &std::collections::HashSet<String>) -> Pick {
         let mut said: Vec<String> = def.place.as_ref().map(|p| p.skipped.clone()).unwrap_or_default();
         let (mut usable, mut memory) = (false, None);
+        let mut seen: Vec<String> = vec![];
         for lane in lanes {
-            let room = if held.contains(lane) {
+            let held = held.contains(lane);
+            let room = if held {
                 Room::Full
             } else if lane == HERE {
                 self.here_room(def)
             } else {
                 self.place_room(lane, def)
             };
+            seen.push(match &room {
+                Room::Go => format!("{lane} free"),
+                Room::Full if held => format!("{lane} held for a job ahead"),
+                Room::Full => {
+                    self.full.insert(lane.clone());
+                    format!("{lane} full")
+                }
+                Room::Memory(m) => format!("{lane} {m}"),
+                Room::Down(why) => format!("{lane} down ({why})"),
+                Room::Checking => format!("{lane} being reached"),
+            });
             match room {
                 Room::Go => {
                     let to = if lane == HERE { "running here".to_string() } else { format!("running on {lane}") };
@@ -196,11 +235,11 @@ impl Daemon {
                     memory = Some(m);
                 }
                 Room::Down(why) => said.push(format!("{lane} down ({why})")),
-                Room::Checking => return Pick::Wait(None),
+                Room::Checking => return Pick::Wait(None, seen),
             }
         }
         if usable {
-            Pick::Wait(memory)
+            Pick::Wait(memory, seen)
         } else {
             Pick::Nowhere(said.join(", "))
         }
@@ -272,11 +311,13 @@ impl Daemon {
             Ok(p) => {
                 let orphans = p.containers.clone();
                 st.check = Check::Up(p);
+                note_up(&mut st.downs, st.since);
                 self.sweep(name, &orphans);
             }
             Err(why) => {
                 eprintln!("switchyard: place {name} is down: {why}");
-                st.check = Check::Down { reason: why, until: now() + DOWN_SECS };
+                st.check = Check::Down { reason: why, until: st.since + DOWN_SECS };
+                note_down(&mut st.downs, st.since, st.since + DOWN_SECS);
             }
         }
         self.dirty = true;
@@ -316,8 +357,9 @@ impl Daemon {
     pub(super) fn mark_down(&mut self, name: &str, why: &str) {
         eprintln!("switchyard: place {name} is down: {why}");
         let st = self.pstate.entry(name.to_string()).or_default();
-        st.check = Check::Down { reason: why.to_string(), until: now() + DOWN_SECS };
         st.since = now();
+        st.check = Check::Down { reason: why.to_string(), until: st.since + DOWN_SECS };
+        note_down(&mut st.downs, st.since, st.since + DOWN_SECS);
         self.dirty = true;
     }
 
@@ -430,6 +472,14 @@ impl Daemon {
                     Check::Down { reason, .. } => ("unknown", Some(reason), None, None),
                 };
                 let ours: Vec<u64> = self.runs.values().filter(|r| r.place.as_deref() == Some(&p.name)).map(|r| r.id).collect();
+                let job_cores = self
+                    .runs
+                    .values()
+                    .filter(|r| r.place.as_deref() == Some(&p.name))
+                    .filter_map(|r| Some((r.task.clone(), st?.usage.get(&r.id)?.0)))
+                    .collect();
+                let jobs = self.lanes.get(&p.name).cloned().unwrap_or_default();
+                let t = now();
                 // From 0.0: an empty float sum is -0.0.
                 let usage = |f: &dyn Fn(&(f32, u64)) -> f64| -> f64 {
                     st.map(|s| ours.iter().filter_map(|r| s.usage.get(r)).map(f).fold(0.0, |a, b| a + b)).unwrap_or(0.0)
@@ -442,8 +492,13 @@ impl Daemon {
                     reason,
                     since: st.map(|s| s.since).unwrap_or(0.0),
                     until,
-                    jobs: self.lanes.get(&p.name).cloned().unwrap_or_default(),
+                    full: jobs.len() >= p.max_jobs.max(1) || (!self.queue.is_empty() && self.full.contains(&p.name)),
+                    jobs,
                     max_jobs: p.max_jobs,
+                    job_cores,
+                    downs: st
+                        .map(|s| s.downs.iter().filter(|d| d.1 >= t - yard_core::line::WINDOW_SECS).map(|d| (d.0, d.1.min(t))).collect())
+                        .unwrap_or_default(),
                     cores: cap.map(|c| c.0).or(p.cores),
                     cores_used: usage(&|u| u.0 as f64) as f32,
                     mem: cap.map(|c| c.1).or(p.mem_bytes()),
@@ -486,5 +541,29 @@ impl Daemon {
             gpu: pl.remote.gpu,
             owner: self.owner.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_place_down_again_within_a_minute_is_one_stretch() {
+        let mut downs = vec![];
+        note_down(&mut downs, 1000.0, 1060.0);
+        // Skipped a minute, tried again, still down.
+        note_down(&mut downs, 1065.0, 1125.0);
+        assert_eq!(downs, vec![(1000.0, 1125.0)]);
+        note_up(&mut downs, 1100.0);
+        assert_eq!(downs, vec![(1000.0, 1100.0)]);
+        // Down again much later: a new stretch; an hour on, the first is gone.
+        note_down(&mut downs, 3000.0, 3060.0);
+        assert_eq!(downs.len(), 2);
+        note_down(&mut downs, 5000.0, 5060.0);
+        assert_eq!(downs, vec![(3000.0, 3060.0), (5000.0, 5060.0)]);
+        // Reached while it was not down changes nothing.
+        note_up(&mut downs, 6000.0);
+        assert_eq!(downs[1], (5000.0, 5060.0));
     }
 }

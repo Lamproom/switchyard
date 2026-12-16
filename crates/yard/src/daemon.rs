@@ -397,6 +397,10 @@ pub struct Daemon {
     pstate: HashMap<String, PlaceState>,
     /// The main line's lanes on places: tasks on each, oldest first.
     lanes: BTreeMap<String, Vec<String>>,
+    /// Lanes the last scheduling pass found full, for the boards.
+    full: std::collections::HashSet<String>,
+    /// What each lane said to each waiting job on that pass.
+    waits: HashMap<String, Vec<String>>,
     /// Marks this daemon's containers on places.
     owner: String,
 }
@@ -626,6 +630,8 @@ fn line_run(r: &RunRecord) -> LineRun {
         started: r.started,
         ended,
         outcome: r.outcome,
+        code: if r.outcome == Outcome::Failed { r.code } else { 0 },
+        error: (r.outcome == Outcome::Failed).then(|| r.error.as_ref().map(|e| e.text.trim().to_string()).or(r.message.clone())).flatten(),
     }
 }
 
@@ -804,6 +810,8 @@ impl Daemon {
             places: vec![],
             pstate: HashMap::new(),
             lanes: BTreeMap::new(),
+            full: Default::default(),
+            waits: HashMap::new(),
             owner: crate::remote::owner(),
         }
     }
@@ -1623,6 +1631,8 @@ impl Daemon {
     /// it takes them first. A job that only runs here passes one that waits
     /// for a place.
     fn schedule(&mut self) {
+        self.full.clear();
+        self.waits.clear();
         let mut held: std::collections::HashSet<String> = Default::default();
         let mut waiting: Option<String> = None;
         let mut i = 0;
@@ -1655,7 +1665,8 @@ impl Daemon {
                     self.rt(&id).note = note;
                     self.start(&def, p);
                 }
-                Pick::Wait(memory) => {
+                Pick::Wait(memory, seen) => {
+                    self.waits.insert(id.clone(), seen);
                     if let (Some(m), None) = (memory, &waiting) {
                         waiting = Some(id.clone());
                         let r = self.rt(&id);
@@ -3490,6 +3501,20 @@ impl Daemon {
                 })
                 .collect(),
             recent: self.line_runs.iter().filter(|r| r.ended >= t - yard_core::line::WINDOW_SECS).cloned().collect(),
+            max_jobs: self.cfg.mainline.max_jobs,
+            full: self.mainline.len() >= self.cfg.mainline.max_jobs.max(1) || (!self.queue.is_empty() && self.full.contains(HERE)),
+            waits: if self.places.is_empty() {
+                BTreeMap::new()
+            } else {
+                self.queue
+                    .iter()
+                    .filter_map(|id| {
+                        let lanes = self.def(id)?.place.as_ref().map(|p| p.lanes.clone()).unwrap_or_else(|| vec![HERE.to_string()]);
+                        let why = self.waits.get(id).cloned().unwrap_or_default();
+                        Some((id.clone(), yard_core::model::LineWait { lanes, why }))
+                    })
+                    .collect()
+            },
         };
         let aggregate = Aggregate::from_tasks(&tasks);
         let tabs = if self.cfg.tabs.is_empty() {

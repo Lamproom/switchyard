@@ -327,6 +327,26 @@ pub struct MainlineView {
     /// half of a board's timeline.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recent: Vec<LineRun>,
+    /// How many builds may share the line here (`mainline.max_jobs`).
+    pub max_jobs: usize,
+    /// Here can take no more now, as the scheduler last found it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub full: bool,
+    /// For each queued job while places are configured: the lanes it may
+    /// use and why it waits.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub waits: BTreeMap<String, LineWait>,
+}
+
+/// Why a queued job waits, as the scheduler found its lanes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct LineWait {
+    /// The lanes it may take, in the order it tries them ("here" for here).
+    pub lanes: Vec<String>,
+    /// What each lane said, in that order: "hoarfrost full", "rime down
+    /// (no_grant: YARD_SSH_KEY)".
+    pub why: Vec<String>,
 }
 
 /// A finished run on the main line, as the timeline draws it.
@@ -343,6 +363,16 @@ pub struct LineRun {
     pub started: f64,
     pub ended: f64,
     pub outcome: Outcome,
+    /// Its exit code, when it failed.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub code: i32,
+    /// The first real error its log showed (a failing test), when it failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn is_zero(n: &i32) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -529,6 +559,16 @@ pub struct PlaceView {
     pub cores_used: f32,
     pub mem: Option<u64>,
     pub mem_used: u64,
+    /// Cores each of its jobs uses, by task (from `docker stats`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub job_cores: BTreeMap<String, f32>,
+    /// It can take no more now, as the scheduler decides it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub full: bool,
+    /// When it was down within the last hour: (from, to) in unix seconds,
+    /// oldest first; a stretch still going ends now.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub downs: Vec<(f64, f64)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

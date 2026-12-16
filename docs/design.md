@@ -747,9 +747,15 @@ down (...), tank down (...)`.
 
 ### Seeing it
 
-- The snapshot names each task's place, each line run's place, and lists
-  every place with its state, reason, jobs, cores and memory, for the
-  board's lanes to come.
+- The snapshot names each task's place, each line run's place (and, for a
+  failed run, its exit code and first error), and lists every place with its
+  state, reason, jobs, cores and memory, the cores each job uses
+  (`job_cores`), whether it is `full` as the scheduler last found it (at
+  `max_jobs`, or a waiting job found no room there), and `downs`: when it was
+  down within the hour. `mainline` adds here's `max_jobs` and `full`, and
+  `waits`: for each queued job, the lanes it may take and what each said on
+  the last scheduling pass ("hoarfrost full", "rime down (no_grant:
+  NAS_KEY)").
 - History records `place` on every run (absent means here), and the sync,
   image and output stages as steps of their own around the command's.
 - `yard places` lists each place with its state, jobs, cores and memory in use
