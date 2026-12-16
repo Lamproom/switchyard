@@ -361,7 +361,7 @@ fn listen(req: &Request) -> Result<std::sync::mpsc::Receiver<Heard>> {
     Ok(rx)
 }
 
-/// `yard exec [--mem 16G] -- <command>`: runs a command on the main line as a
+/// `yard exec [--mem 4G] -- <command>`: runs a command on the main line as a
 /// task of its own and behaves like running it here: its output on stdout as
 /// it comes, and its exit code. Queue and memory waits are said on stderr.
 /// An interrupt stops the run. A daemon that restarts meanwhile is waited for.
@@ -386,7 +386,7 @@ pub fn exec(rest: &[String]) -> Result<i32> {
         }
     }
     if argv.is_empty() {
-        eprintln!("usage: yard exec [--mem 16G] [--on <place> | --here] -- <command> [args...]");
+        eprintln!("usage: yard exec [--mem 4G] [--on <place> | --here] -- <command> [args...]");
         return Ok(2);
     }
     catch_interrupts();
@@ -634,21 +634,33 @@ pub fn places(rest: &[String]) -> Result<i32> {
                 p.c("31", &format!("{r}{left}"))
             }
             ("up", _) => format!(
-                "{}/{} jobs · {:.1}/{:.0} cores · {:.1}/{:.0} GB",
+                "{}/{} jobs · {:.1}/{:.0} cores · {:.1}/{:.0} GB used, {:.0} asked",
                 pl.jobs.len(),
                 pl.max_jobs,
                 pl.cores_used,
                 pl.cores.unwrap_or(0.0),
                 gb(pl.mem_used),
-                gb(pl.mem.unwrap_or(0))
+                gb(pl.mem.unwrap_or(0)),
+                gb(pl.mem_asked)
             ),
             ("unknown", Some(r)) => format!("not reached since: {r}"),
             ("unknown", None) => "not reached yet (it is, when a job wants it)".into(),
             _ => pl.state.clone(),
         };
         println!("{lamp} {:w$}  {:8} {detail}  {}", pl.name, pl.state, p.c("90", &pl.host), w = w);
+        let jw = pl.jobs.iter().map(|j| j.len()).max().unwrap_or(0);
         for j in &pl.jobs {
-            println!("    {j}");
+            match pl.job_mem.get(j) {
+                Some(m) => {
+                    let cores = pl.job_cores.get(j).map(|c| format!(" · {c:.1} cores")).unwrap_or_default();
+                    let h = yard_core::size::human;
+                    let mem = format!("{} asked · {} used, {} peak", h(m.asked), h(m.used), h(m.peak));
+                    // Near its cap: the next one may be killed.
+                    let mem = if m.asked > 0 && m.peak >= m.asked / 10 * 9 { p.c("33", &mem) } else { mem };
+                    println!("    {j:jw$}  {mem}{cores}");
+                }
+                None => println!("    {j}"),
+            }
         }
     }
     Ok(0)

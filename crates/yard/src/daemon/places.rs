@@ -7,7 +7,7 @@ use crate::remote::{self, Load, Probe};
 use crate::spec::RemoteSpec;
 use yard_core::config::{PlaceConfig, HERE};
 use yard_core::manifest::{Placement, Remote};
-use yard_core::model::PlaceView;
+use yard_core::model::{JobMem, PlaceView};
 
 /// How long a place that could not be reached is skipped.
 const DOWN_SECS: f64 = 60.0;
@@ -292,8 +292,10 @@ impl Daemon {
         if load + self.history.busiest(&self.stats_of(&head.id)).unwrap_or(0.0) > cores {
             return Room::Full;
         }
+        // Each job counts at what it may come to use, which is never past
+        // its cap: the head at its whole request.
         let used: u64 = jobs.iter().map(|j| self.line_mem(j).0).sum();
-        let cap = head.mem.unwrap_or(self.cfg.mainline.mem_bytes()).min(mem);
+        let cap = self.mem_ask(head).0.min(mem);
         if used.saturating_add(cap) > mem {
             return Room::Full;
         }
@@ -507,6 +509,14 @@ impl Daemon {
                     st.map(|s| ours.iter().filter_map(|r| s.usage.get(r)).map(f).fold(0.0, |a, b| a + b)).unwrap_or(0.0)
                 };
                 let cap = probe.as_ref().map(|pr| capacity(p, pr));
+                let job_mem: BTreeMap<String, JobMem> = jobs
+                    .iter()
+                    .filter_map(|j| {
+                        let r = self.rt.get(j)?;
+                        let m = r.meta.as_ref()?;
+                        Some((j.clone(), JobMem { asked: m.mem_cap.unwrap_or(0), used: r.mem.unwrap_or(0), peak: m.peak.unwrap_or(0) }))
+                    })
+                    .collect();
                 PlaceView {
                     name: p.name.clone(),
                     host: p.host.clone(),
@@ -525,6 +535,8 @@ impl Daemon {
                     cores_used: usage(&|u| u.0 as f64) as f32,
                     mem: cap.map(|c| c.1).or(p.mem_bytes()),
                     mem_used: usage(&|u| u.1 as f64) as u64,
+                    mem_asked: job_mem.values().map(|m| m.asked).sum(),
+                    job_mem,
                 }
             })
             .collect()
@@ -562,7 +574,7 @@ impl Daemon {
             cache_key: if pl.remote.caches.is_empty() { String::new() } else { remote::cache_key(&pl.root) },
             env: pl.remote.env.clone(),
             volumes: pl.remote.volumes.iter().filter_map(|v| Some((v.clone(), cfg.volumes.get(v)?.clone()))).collect(),
-            mem: def.mem.unwrap_or(self.cfg.mainline.mem_bytes()).min(mem),
+            mem: self.mem_ask(def).0.min(mem),
             gpu: pl.remote.gpu,
             owner: self.owner.clone(),
         })

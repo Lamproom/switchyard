@@ -56,6 +56,10 @@ pub struct RunRecord {
     pub peak_mem: Option<u64>,
     #[serde(default)]
     pub mem_cap: Option<u64>,
+    /// How `mem_cap` came about when it was not asked for outright ("learned:
+    /// most 1.4 GB in its last 6 good runs").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_from: Option<String>,
     #[serde(default)]
     pub params: BTreeMap<String, String>,
     #[serde(default)]
@@ -88,6 +92,16 @@ pub enum Trigger {
 }
 
 impl RunRecord {
+    /// Its memory cap in words, with how it came about when it was not asked
+    /// for outright: "3.0 GB learned", "16 GB default".
+    pub fn cap_words(&self, cap: u64) -> String {
+        let cap = crate::size::human(cap);
+        match self.mem_from.as_deref().and_then(|f| f.split(':').next()) {
+            Some(how) => format!("{cap} {how}"),
+            None => cap,
+        }
+    }
+
     pub fn retried(&self) -> bool {
         self.steps.iter().any(|s| s.attempts > 1)
     }
@@ -598,6 +612,7 @@ mod tests {
             run_secs: 0.0,
             peak_mem: None,
             mem_cap: None,
+            mem_from: None,
             params: BTreeMap::new(),
             variant: None,
             git: Some(GitRef { sha: format!("{run:07}"), branch: "main".into(), dirty: 0 }),

@@ -202,9 +202,10 @@ idle -> queued -> waiting (memory) -> building -> running -> ok -> idle
 
 Heavy builds are scheduled FIFO. Before the head of the queue starts, the
 daemon reads `MemAvailable` from `/proc/meminfo` and holds the task while it is
-below `mainline.min_free`. Each heavy build gets `MemoryMax` from the task or
-`mainline.mem`, `MemorySwapMax=0`, `CPUWeight=idle` and nice 19. Non-heavy
-tasks never wait.
+below `mainline.min_free`. Each heavy build gets `MemoryMax` from the task, or
+for an exec without `--mem` what it was seen to need (see "What an exec asks
+for"), or `mainline.mem`; `MemorySwapMax=0`, `CPUWeight=idle` and nice 19.
+Non-heavy tasks never wait.
 
 "Heavy" says what a build might need, not what it does, and every `yard
 exec` is heavy. So the line watches each build's CPU (averaged over about
@@ -593,7 +594,7 @@ params or opens that run's own log.
 
 ## Exec
 
-`yard exec [--mem 16G] [--on <place> | --here] -- <command>` puts any command on the main line, so
+`yard exec [--mem 4G] [--on <place> | --here] -- <command>` puts any command on the main line, so
 heavy work started from a terminal or by a coding agent (a test suite, an
 engine export, a release build, a batch sim) takes turns with the board's
 builds instead of running beside them. It behaves like running the command
@@ -631,7 +632,7 @@ variant, trigger, and for an exec its environment, which leaves the disk when
 the run starts.
 
 Each exec is a task of its own while it is queued or building: heavy, tagged
-`exec`, with the main line's memory cap or `--mem`, `notify = "never"`, and
+`exec`, with the memory cap it asks for (below), `notify = "never"`, and
 the id `exec.<repo>.<what>`, where `<repo>` is the git repository's folder
 (the directory's name outside one) and `<what>` the program and its first
 argument that isn't a flag ("make test", "cargo build"), and the next one too
@@ -655,6 +656,41 @@ pipe or a heredoc should run directly. A script that wraps heavy commands
 (`lowprio`, say) should call `yard exec` only outside Switchyard runs
 (`YARD_TASK` unset): a task's step that queued again would wait behind its
 own task.
+
+### What an exec asks for
+
+An exec's memory request is its hard cap (`MemoryMax` here, `--memory` on a
+place) and what the line counts it at, so it is learned rather than guessed.
+With `--mem` it is that. Without, it comes from History, kept per command
+(the repo, the program and a hash of every argument, as its durations are):
+
+- half again the most its last ten good runs used, plus 1 GB, rounded up to
+  whole GB, and never under 2 GB;
+- with no good run of its own on record, the same from every run of the same
+  `exec.<repo>.<what>` with other arguments (a batch's seeds, another test
+  filter);
+- a run in which the kernel killed anything for memory (the command, or a
+  helper it went on without) makes the next ask at least twice that cap, so
+  a learned cap never kills a job twice. The kill is forgotten after ten good
+  runs, as its peaks would be;
+- with nothing to go on, `mainline.mem`.
+
+From History in 2026-12: over 6,000 good exec runs, 0.4% used more than this
+rule would have asked of them from the runs before, and the mean request was
+3.6 GB against the 16 GB every `lowprio` asked for. A job that goes over is
+killed as before ("killed: hit the 3.0 GB memory cap on hoarfrost; its next
+run asks for 6.0 GB"), and History keeps how each run's cap came about
+(`mem_from`: "learned: most 1.4 GB in its last 6 good runs", "raised: killed
+at 3.0 GB last time", "default: nothing like it seen yet"); the History card
+says "1.4 GB peak of the 3.0 GB learned cap".
+
+CPU is not capped. A place gives each container `--cpu-shares 2`: under
+contention every job gets an equal share of the cores whatever its thread
+count, and a host's own containers come first, while an idle core still goes
+to whoever can use it. Admission already counts each job's usual cores
+against the place's `cores`. A hard `--cpus` would only slow a parallel build
+down on a quiet place, and a job over its cores slows others without killing
+them, so there is no request to learn.
 
 ## Places
 
@@ -814,7 +850,9 @@ The queue is FIFO as before. The head goes to the first of its lanes with
 room by the line's own rules: under the place's `max_jobs`, every job there
 judged, their cores (from `docker stats`, polled every 5 seconds while the
 place has jobs) plus the head's usual cores within `cores`, their memory plus
-the head's cap within `mem`. Else it goes here if it may spill, else it
+the head's cap within `mem`. A job there counts at what it may come to use (as
+on the main line here, never past its cap) and the head at its whole cap,
+which for an exec is what it asks for (see "What an exec asks for"). Else it goes here if it may spill, else it
 waits. A lane a job ahead of it waits for is held, so the order holds within
 each lane; jobs that only run here pass waiting place jobs, so a full place
 never holds up a build here.
@@ -847,6 +885,8 @@ down (...), tank down (...)`.
 - History records `place` on every run (absent means here), and the sync,
   image and output stages as steps of their own around the command's.
 - `yard places` lists each place with its state, jobs, cores and memory in use
+  against what its jobs asked for, and under it each job's request, use and
+  peak (yellow when the peak is within a tenth of the request) and cores
   (`--json` for scripts and agents).
 
 ### Guarding a place
@@ -1123,7 +1163,7 @@ editor = ["kitty", "--class", "float-term", "-e", "nvim", "+{line}", "{file}"]
 
 [mainline]
 min_free = "16G"      # MemAvailable required before a heavy build starts
-mem = "16G"           # default MemoryMax for heavy builds
+mem = "16G"           # default MemoryMax for heavy builds, and for an exec nothing like it has run before
 idle_cpu = true       # CPUWeight=idle for heavy builds
 nice = 19
 share_cores = 4       # builds share the line while together under this many cores; 0: one at a time
@@ -1398,7 +1438,7 @@ and stream events.
 {"cmd":"follow","run":1796234567890123000}
 {"cmd":"approve","id":"storefront-nightly"}
 {"cmd":"mark","id":"kepler-deck","commit":"ad6132a","failed":null}
-{"cmd":"exec","dir":"/home/me/code/kepler","argv":["make","test"],"env":{"PATH":"..."},"mem":"16G","follow":true}
+{"cmd":"exec","dir":"/home/me/code/kepler","argv":["make","test"],"env":{"PATH":"..."},"mem":"4G","follow":true}
 {"cmd":"ack","phase":"all","id":"undertow"}
 {"cmd":"toggle","anchor":{"monitor":"DP-2","edge":"bottom","x":2310,"y":1428,"reserved":[0,0,0,24]}}
 {"cmd":"subscribe","kind":"board"}
@@ -1434,7 +1474,8 @@ is an error reply.
 a place says where it went in its `queued` and `building` messages ("frost
 down (...), running on tank"). The snapshot lists `places` (each with `name`,
 `host`, `state`: `unknown`, `checking`, `up` or `down`, `reason`, `until`,
-`jobs`, `max_jobs`, `cores`, `cores_used`, `mem`, `mem_used`), and each task
+`jobs`, `max_jobs`, `cores`, `cores_used`, `mem`, `mem_used`, `mem_asked`,
+`job_cores`, and `job_mem`: each job's `asked`, `used` and `peak` bytes), and each task
 and each run on the line carries its `place` while it has one, so a board can
 draw a lane per place. A runner's `finished` carries `down` (why it lost the
 place) and `again` (true when nothing ran there, so the run is queued again).

@@ -3,7 +3,7 @@
 mod places;
 
 use crate::approvals::Approvals;
-use crate::history::{BadState, Delivered, Due, Failure, History, Later, Missed, Saver};
+use crate::history::{BadState, Delivered, Due, Failure, History, Later, MemFrom, Missed, Saver};
 use crate::spec::{env_file, env_ok, exit_file, spec_file, stop_file, unit_name, write_private, RunSpec};
 use crate::supervise::{self, Ended, Handle, Spawn, Supervisor};
 use crate::sys;
@@ -280,6 +280,8 @@ struct RunMeta {
     /// The most cores the build has used, averaged over `CPU_WINDOW`.
     busiest: Option<f32>,
     mem_cap: Option<u64>,
+    /// How `mem_cap` came about, when it was not asked for outright.
+    mem_from: Option<String>,
     params: BTreeMap<String, String>,
     variant: Option<String>,
     git: Option<GitRef>,
@@ -1002,6 +1004,19 @@ impl Daemon {
         self.def(id).map(|d| d.stats_id()).unwrap_or(id).to_string()
     }
 
+    /// The memory a heavy job asks for, which is its cap and what the main
+    /// line counts it at: its `--mem` or manifest `mem`; for an exec without
+    /// one, what History learned of it (`history::learn_mem`); else
+    /// `[mainline] mem`.
+    fn mem_ask(&self, def: &TaskDef) -> (u64, MemFrom) {
+        let default = self.cfg.mainline.mem_bytes();
+        match def.mem {
+            Some(m) => (m, MemFrom::Asked),
+            None if def.origin == manifest::Origin::Exec => self.history.mem_ask(def.stats_id(), default),
+            None => (default, MemFrom::Default),
+        }
+    }
+
     /// What a task is while nothing of it runs: red for a failure nobody has
     /// acknowledged, idle otherwise.
     fn rest(&mut self, id: &str) {
@@ -1706,7 +1721,7 @@ impl Daemon {
                 return Room::Full;
             }
             let running: Vec<(u64, u64)> = self.mainline.iter().map(|id| self.line_mem(id)).collect();
-            min_free = share_needs(min_free, head.mem.unwrap_or(self.cfg.mainline.mem_bytes()), &running);
+            min_free = share_needs(min_free, self.mem_ask(head).0, &running);
         }
         let mem = sys::meminfo();
         if mem.available < min_free {
@@ -1887,11 +1902,13 @@ impl Daemon {
             place: p.place.clone(),
             stop_asked: None,
         };
+        let (ask, from) = self.mem_ask(def);
         let mem_cap = match &spec.remote {
             Some(r) => Some(r.mem),
-            None if heavy => Some(def.mem.unwrap_or(self.cfg.mainline.mem_bytes())),
+            None if heavy => Some(ask),
             None => def.mem,
         };
+        let mem_from = if heavy || spec.remote.is_some() { from.note() } else { None };
         {
             let r = self.rt(&def.id);
             r.error = None;
@@ -1909,6 +1926,7 @@ impl Daemon {
                 params: params.clone(),
                 variant: variant.as_ref().map(|v| v.name.clone()),
                 mem_cap,
+                mem_from,
                 scheduled: p.scheduled,
                 booked: p.booked,
                 place: p.place.clone(),
@@ -2012,7 +2030,8 @@ impl Daemon {
         let mem = if !build || rec.place.is_some() {
             None
         } else if rec.heavy {
-            Some(def.mem.unwrap_or(self.cfg.mainline.mem_bytes()))
+            // What `start` settled on and the boards show.
+            Some(self.rt.get(&def.id).and_then(|r| r.meta.as_ref()?.mem_cap).unwrap_or_else(|| self.mem_ask(def).0))
         } else {
             def.mem
         };
@@ -2376,9 +2395,9 @@ impl Daemon {
         }
         let total = self.rt(&def.id).step.as_ref().map(|s| s.total).unwrap_or(0);
         let cap = self.rt(&def.id).meta.as_ref().and_then(|m| m.mem_cap);
-        let cap = cap.or(def.mem).unwrap_or(self.cfg.mainline.mem_bytes());
+        let cap_bytes = cap.unwrap_or_else(|| self.mem_ask(def).0);
         let place = self.rt(&def.id).place.clone().map(|p| format!(" on {p}")).unwrap_or_default();
-        let cap = format!("{} memory cap{place}", human(cap));
+        let cap = format!("{} memory cap{place}", human(cap_bytes));
         // The kernel took a process; the command died with it only when it
         // went by a signal. A command that exited on its own (a helper was
         // killed, and it went on) failed for its own reason, said first.
@@ -2403,6 +2422,18 @@ impl Daemon {
         };
         let message = if oom && code < 128 && !message.starts_with("killed") {
             format!("{message}, after a process in it hit the {cap}")
+        } else {
+            message
+        };
+        // Whatever the kernel took, the cap was short: the next run of it
+        // asks for more (`history::learn_mem`).
+        let message = if oom {
+            self.history.record_kill(def.stats_id(), cap_bytes);
+            self.history_dirty = true;
+            match self.mem_ask(def) {
+                (next, MemFrom::Raised { .. }) => format!("{message}; its next run asks for {}", human(next)),
+                _ => message,
+            }
         } else {
             message
         };
@@ -2505,6 +2536,7 @@ impl Daemon {
             run_secs,
             peak_mem: m.peak,
             mem_cap: m.mem_cap,
+            mem_from: m.mem_from.clone(),
             params: m.params,
             variant: m.variant,
             git: m.git,
@@ -2563,6 +2595,7 @@ impl Daemon {
             run_secs: 0.0,
             peak_mem: None,
             mem_cap: None,
+            mem_from: None,
             params: BTreeMap::new(),
             variant: None,
             git: git.clone(),
@@ -2814,6 +2847,7 @@ impl Daemon {
             run_secs: 0.0,
             peak_mem: None,
             mem_cap: None,
+            mem_from: None,
             params: BTreeMap::new(),
             variant: None,
             git: None,
@@ -3041,6 +3075,7 @@ impl Daemon {
             run_secs: (exited - started).max(0.0),
             peak_mem: None,
             mem_cap: None,
+            mem_from: None,
             params: BTreeMap::new(),
             variant: None,
             git: None,

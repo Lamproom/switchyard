@@ -729,7 +729,7 @@ impl HistoryView {
             _ => ("".to_string(), String::new()),
         };
         let mem = match (r.peak_mem, r.mem_cap) {
-            (Some(p), Some(c)) => (format!("{} peak", human(p)), format!("of the {} cap", human(c))),
+            (Some(p), Some(c)) => (format!("{} peak", human(p)), format!("of the {} cap", r.cap_words(c))),
             (Some(p), None) => (format!("{} peak", human(p)), "no cap".to_string()),
             _ => ("".to_string(), String::new()),
         };

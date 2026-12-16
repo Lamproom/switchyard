@@ -30,6 +30,10 @@ pub struct TaskHist {
     /// the main line expects of one that runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mems: Vec<u64>,
+    /// Its last run killed for memory, while it still counts: what an exec
+    /// with no `--mem` asks for stays above it (see `learn_mem`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_kill: Option<MemKill>,
     #[serde(default)]
     pub last: Option<LastRun>,
     #[serde(default)]
@@ -54,6 +58,78 @@ pub struct TaskHist {
     /// one after it is no news; the next good one ends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undelivered: Option<Failure>,
+}
+
+/// A run killed for passing its memory cap.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct MemKill {
+    /// The cap it was killed at.
+    pub cap: u64,
+    /// Good builds since; at `KEEP_DURATIONS` the kill is forgotten, like
+    /// the peaks it came before.
+    pub good: u32,
+}
+
+/// The least an exec with no `--mem` asks for.
+pub const MEM_FLOOR: u64 = 2 << 30;
+const GB: u64 = 1 << 30;
+
+/// Where an exec's memory request came from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MemFrom {
+    /// `--mem`, or a manifest's `mem`.
+    Asked,
+    /// Nothing seen of it, or of commands like it: `[mainline] mem`.
+    Default,
+    /// The peaks of its recent good runs (or, `like`, of the same program in
+    /// the same repo with other arguments).
+    Learned { runs: usize, most: u64, like: bool },
+    /// Its last run was killed at `cap`: twice that, at least.
+    Raised { cap: u64 },
+}
+
+/// What an exec with no `--mem` asks for, from the peaks of its recent good
+/// runs and the cap of a recent memory kill: half again the most it used
+/// plus 1 GB, in whole GB, never under `MEM_FLOOR`; and at least twice the
+/// cap it was last killed at, so a learned cap never kills it twice. With
+/// nothing to go on, `default`.
+///
+/// The margin is from History in 2026-12: over 6,000 good exec runs, 0.4%
+/// used more than this rule would have asked of them from the runs before,
+/// and the mean request was 3.6 GB against the 16 GB everyone asked for.
+impl MemFrom {
+    /// How the request came about, for History and the boards; none for one
+    /// asked for outright.
+    pub fn note(&self) -> Option<String> {
+        use yard_core::size::human;
+        match self {
+            MemFrom::Asked => None,
+            MemFrom::Default => Some("default: nothing like it seen yet".into()),
+            MemFrom::Learned { runs, most, like: false } => {
+                Some(format!("learned: most {} in its last {runs} good run{}", human(*most), if *runs == 1 { "" } else { "s" }))
+            }
+            MemFrom::Learned { runs, most, like: true } => {
+                Some(format!("learned: most {} in {runs} runs of it with other arguments", human(*most)))
+            }
+            MemFrom::Raised { cap } => Some(format!("raised: killed at {} last time", human(*cap))),
+        }
+    }
+}
+
+pub fn learn_mem(peaks: &[u64], kill: Option<u64>, default: u64) -> (u64, MemFrom) {
+    let most = peaks.iter().copied().max();
+    let learned = most.map(|m| {
+        let want = m.saturating_add(m / 2).saturating_add(GB);
+        want.div_ceil(GB).saturating_mul(GB).max(MEM_FLOOR)
+    });
+    match (learned, kill) {
+        (_, Some(cap)) if learned.is_none_or(|l| l < cap.saturating_mul(2)) => {
+            (cap.saturating_mul(2).max(MEM_FLOOR), MemFrom::Raised { cap })
+        }
+        (Some(l), _) => (l, MemFrom::Learned { runs: peaks.len(), most: most.unwrap_or(0), like: false }),
+        (None, _) => (default, MemFrom::Default),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -267,6 +343,36 @@ impl History {
             let drop = t.mems.len() - KEEP_DURATIONS;
             t.mems.drain(..drop);
         }
+        if let Some(k) = t.mem_kill.as_mut() {
+            k.good += 1;
+            if k.good as usize >= KEEP_DURATIONS {
+                t.mem_kill = None;
+            }
+        }
+    }
+
+    /// A run was killed for passing its memory cap.
+    pub fn record_kill(&mut self, id: &str, cap: u64) {
+        self.task(id).mem_kill = Some(MemKill { cap, good: 0 });
+    }
+
+    /// What an exec kept under `id` (see `exec_stats`) asks for when it gives
+    /// no `--mem`: see `learn_mem`. With nothing of its own to go on, the same
+    /// program in the same repo run with other arguments (a batch's seeds,
+    /// another test filter) is taken for it.
+    pub fn mem_ask(&self, id: &str, default: u64) -> (u64, MemFrom) {
+        if let Some(t) = self.tasks.get(id).filter(|t| !t.mems.is_empty() || t.mem_kill.is_some()) {
+            return learn_mem(&t.mems, t.mem_kill.as_ref().map(|k| k.cap), default);
+        }
+        let Some((family, _)) = id.split_once('~') else { return (default, MemFrom::Default) };
+        let prefix = format!("{family}~");
+        let like: Vec<&TaskHist> = self.tasks.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(_, t)| t).collect();
+        let peaks: Vec<u64> = like.iter().flat_map(|t| t.mems.iter().copied()).collect();
+        let kill = like.iter().filter_map(|t| t.mem_kill.as_ref().map(|k| k.cap)).max();
+        match learn_mem(&peaks, kill, default) {
+            (b, MemFrom::Learned { runs, most, .. }) => (b, MemFrom::Learned { runs, most, like: true }),
+            other => other,
+        }
     }
 
     /// The most memory the task's recent good builds used, if any were seen.
@@ -418,6 +524,64 @@ mod tests {
             h.record_mem("t", 4);
         }
         assert_eq!(h.largest("t"), Some(4));
+    }
+
+    #[test]
+    fn an_exec_asks_for_half_again_its_peak_and_a_gigabyte() {
+        const G: u64 = GB;
+        let d = 16 * G;
+        assert_eq!(learn_mem(&[], None, d), (d, MemFrom::Default), "never seen");
+        // Small jobs get the floor; the rest half again plus 1 GB, whole GB up.
+        assert_eq!(learn_mem(&[G / 4], None, d).0, 2 * G);
+        assert_eq!(learn_mem(&[G, G / 2], None, d), (3 * G, MemFrom::Learned { runs: 2, most: G, like: false }));
+        assert_eq!(learn_mem(&[3 * G + G / 2], None, d).0, 7 * G);
+        // A job that peaked near the old 16 GB is not held to it.
+        assert_eq!(learn_mem(&[15 * G], None, d).0, 24 * G);
+    }
+
+    #[test]
+    fn a_memory_kill_doubles_the_cap_until_it_is_forgotten() {
+        const G: u64 = GB;
+        let d = 16 * G;
+        let mut h = History::default();
+        let id = "exec.r.godot~0123";
+        h.record_mem(id, G);
+        assert_eq!(h.mem_ask(id, d).0, 3 * G);
+        // Killed at the learned 3 GB: the next asks twice that.
+        h.record_kill(id, 3 * G);
+        assert_eq!(h.mem_ask(id, d), (6 * G, MemFrom::Raised { cap: 3 * G }));
+        // Killed again at 6: 12. It never keeps killing at one cap.
+        h.record_kill(id, 6 * G);
+        assert_eq!(h.mem_ask(id, d).0, 12 * G);
+        // A good run that used 9 GB asks more than the raise.
+        h.record_mem(id, 9 * G);
+        assert_eq!(h.mem_ask(id, d).0, 15 * G);
+        // Ten good runs on, the kill is forgotten; the peaks age out after.
+        for _ in 0..KEEP_DURATIONS {
+            h.record_mem(id, G);
+        }
+        assert_eq!(h.tasks[id].mem_kill, None);
+        assert_eq!(h.mem_ask(id, d).0, 3 * G);
+        // Killed at an explicit 1 GB with nothing learned: 2 GB.
+        h.record_kill("exec.r.new~9", G);
+        assert_eq!(h.mem_ask("exec.r.new~9", d), (2 * G, MemFrom::Raised { cap: G }));
+    }
+
+    #[test]
+    fn an_unseen_command_learns_from_its_siblings_in_the_repo() {
+        const G: u64 = GB;
+        let d = 16 * G;
+        let mut h = History::default();
+        h.record_mem("exec.r.godot-selfplay~aa", G);
+        h.record_mem("exec.r.godot-selfplay~bb", 2 * G);
+        h.record_mem("exec.r.godot-selfplayer~cc", 9 * G);
+        h.record_mem("exec.other.godot-selfplay~dd", 9 * G);
+        assert_eq!(h.mem_ask("exec.r.godot-selfplay~ee", d), (4 * G, MemFrom::Learned { runs: 2, most: 2 * G, like: true }));
+        // Its own runs come first.
+        h.record_mem("exec.r.godot-selfplay~ee", G / 2);
+        assert_eq!(h.mem_ask("exec.r.godot-selfplay~ee", d).0, 2 * G);
+        // A manifest task has no siblings.
+        assert_eq!(h.mem_ask("storefront", d), (d, MemFrom::Default));
     }
 
     #[test]

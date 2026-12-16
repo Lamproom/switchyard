@@ -688,6 +688,9 @@ fn exec_runs_a_command_on_the_main_line_like_running_it_here() {
         .unwrap_or_default();
     assert_eq!(runs.len(), 3, "{h}");
     assert!(runs.iter().any(|r| r["outcome"] == "failed" && r["code"] == 3 && r["label"] == "work · echo broken"), "{h}");
+    // A command never seen asks for the default; --mem is taken as it is.
+    assert!(runs.iter().any(|r| r["mem_from"].as_str().is_some_and(|f| f.starts_with("default"))), "{h}");
+    assert!(runs.iter().any(|r| r["mem_cap"] == 1u64 << 30 && r.get("mem_from").is_none()), "{h}");
 
     // No shell comes between: arguments reach the program as they are, and a
     // program that is not there is exit 127.

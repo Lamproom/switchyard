@@ -449,7 +449,7 @@ impl HistState {
             if let Some(pk) = r.peak_mem {
                 facts.push((
                     format!("{} peak", human(pk)),
-                    r.mem_cap.map(|c| format!("of the {} cap", human(c))).unwrap_or_else(|| "no cap".into()),
+                    r.mem_cap.map(|c| format!("of the {} cap", r.cap_words(c))).unwrap_or_else(|| "no cap".into()),
                 ));
             }
             facts.push(match r.trigger {

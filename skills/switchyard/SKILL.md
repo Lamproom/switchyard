@@ -120,9 +120,13 @@ agent, and then the user starts it.
 ## Heavy commands: yard exec
 
 Run heavy one-off work (test suites, engine exports, release builds, batch
-sims) with `yard exec [--mem 16G] -- <command>` instead of running it
-directly: it queues on the main line, waits for free memory, runs capped, and
-lands in History with its log. Output and exit code come back as if the
+sims) with `yard exec -- <command>` instead of running it directly: it
+queues on the main line, waits for free memory, runs capped, and lands in
+History with its log. Leave out `--mem`: the cap is learned per command from
+its recent peaks (half again the most plus 1 GB, 2 GB at least; 16 GB for a
+command never seen), and a memory kill doubles the next run's. A smaller cap
+lets more jobs share a place, so pass `--mem` only for a run you know needs
+more than its history says. Output and exit code come back as if the
 command ran in place, also when the daemon restarts meanwhile; an interrupt or
 timeout stops the run, and a caller killed outright loses its place in the
 queue. The arguments reach the program as they are, so a pipeline or `&&`
@@ -146,9 +150,11 @@ running on <other>` says where it went; `yard: nowhere to run it: ...` with
 exit 125 means no place could take it (`yard places` shows why, and
 `--here` runs it on this machine; `--json` adds whether each is `full`, the
 cores each job uses and when it was down this hour). A job killed for memory says `killed: hit
-the <cap> memory cap on <place>`; raise `--mem` rather than retry. `exit N ..., after a process
+the <cap> memory cap on <place>; its next run asks for <more>`: rerun it as is, the next
+cap is raised already (with an explicit `--mem`, raise that instead). `exit N ..., after a process
 in it hit the <cap> memory cap` means a helper was killed and the command failed on its own:
-read its log for the real failure, and raise `--mem` too if that helper mattered.
+read its log for the real failure; the next cap is raised too. `yard places` shows each job's
+cap against its use and peak.
 `--on <place>` picks one place. The tree leaves out what git ignores, so a
 build cache starts cold on a place unless `[remote].caches` names it: each
 listed folder is kept on every place between runs and shared by the repo's

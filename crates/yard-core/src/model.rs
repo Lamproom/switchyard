@@ -549,6 +549,16 @@ pub struct Snapshot {
 
 /// A place: another machine whose Docker takes execs, as a lane of the main
 /// line.
+/// A job's memory on a place, in bytes: its cap (what it asked for), what it
+/// uses now and the most it has used this run.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct JobMem {
+    pub asked: u64,
+    pub used: u64,
+    pub peak: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct PlaceView {
@@ -573,6 +583,12 @@ pub struct PlaceView {
     pub cores_used: f32,
     pub mem: Option<u64>,
     pub mem_used: u64,
+    /// The memory caps its jobs asked for together: what it is counted full
+    /// by.
+    pub mem_asked: u64,
+    /// Each job's memory, by task: what it asked for against what it uses.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub job_mem: BTreeMap<String, JobMem>,
     /// Cores each of its jobs uses, by task (from `docker stats`).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub job_cores: BTreeMap<String, f32>,
