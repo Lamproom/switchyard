@@ -15,7 +15,6 @@ const PAD_X: f32 = 9.0;
 const HEAD_H: f32 = 18.0;
 const JOB_H: f32 = 36.0;
 const FOOT_H: f32 = 18.0;
-const MIN_H: f32 = 104.0;
 /// The timeline's left column and the room right of the plot.
 const LABEL_W: f32 = 96.0;
 const RIGHT_PAD: f32 = 22.0;
@@ -57,7 +56,7 @@ fn depot_h(p: &Painter, d: &Depot, w: f32) -> f32 {
         let g = p.layout(down.reason.clone(), mono(11.5), STOP, w - 2.0 * PAD_X);
         h += 8.0 + g.size().y + 4.0 + down.when().lines().count() as f32 * 14.0;
     }
-    h.max(MIN_H)
+    h
 }
 
 /// The depots and, below them, the jobs that wait for no place. Returns the
@@ -69,7 +68,7 @@ pub fn depots(ui: &mut egui::Ui, plan: &Plan) -> Option<String> {
     let card_w = (width - GAP * (cols - 1) as f32) / cols as f32;
     let painter = ui.painter().clone();
     for row in plan.depots.chunks(cols) {
-        let h = row.iter().map(|d| depot_h(&painter, d, card_w)).fold(MIN_H, f32::max);
+        let h = row.iter().map(|d| depot_h(&painter, d, card_w)).fold(0.0, f32::max);
         let (rect, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
         for (i, d) in row.iter().enumerate() {
             let r = Rect::from_min_size(pos2(rect.left() + i as f32 * (card_w + GAP), rect.top()), vec2(card_w, h));

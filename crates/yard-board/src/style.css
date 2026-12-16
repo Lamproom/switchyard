@@ -50,7 +50,6 @@ levelbar.meter.car-bar trough, levelbar.meter.car-bar block { min-height: 3px; }
   border: 1px solid @ba_border;
   border-radius: 8px;
   padding: 6px 9px 7px;
-  min-height: 104px;
 }
 .depot.busy { border-color: alpha(@ba_caution, 0.55); }
 .depot.down { border-color: alpha(@ba_stop, 0.6); background: mix(@ba_tile, @ba_stop, 0.07); }
