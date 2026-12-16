@@ -4,8 +4,13 @@
 //! of heavy runs, one row each, with the queue projected past "now". `plan`
 //! turns a snapshot into both, so the GTK board and the tray agree on every
 //! number.
+//!
+//! With places configured, the train becomes depots (one card per place,
+//! and here) and the timeline one track per place; see [`Depot`] and
+//! [`Track`].
 
-use crate::model::{ago, clock, LineRun, MainlineView, Outcome, TaskView};
+use crate::config::HERE;
+use crate::model::{ago, clock, LineRun, LineWait, MainlineView, Outcome, PlaceView, TaskView};
 
 /// What a job with no clean run yet is assumed to take.
 pub const GUESS_SECS: f64 = 300.0;
@@ -136,6 +141,15 @@ pub struct Plan {
     pub last_ended: Option<f64>,
     /// Heavy runs that finished within the hour.
     pub runs: usize,
+    /// With places: one depot per place in use, then here. Empty without
+    /// places, and the train is cars as before.
+    pub depots: Vec<Depot>,
+    /// Queued jobs no place can take now, with why.
+    pub stranded: Vec<Stranded>,
+    /// With places: the timeline's tracks, in the depots' order.
+    pub tracks: Vec<Track>,
+    /// A line per place that is down, for the timeline's header.
+    pub notices: Vec<String>,
 }
 
 /// Whether a board shows the main line strip: while anything is on the line,
@@ -206,8 +220,17 @@ impl Plan {
     /// The timeline's x range in seconds from now: back to the earliest row
     /// and on past the projection, with a little room either side.
     pub fn span(&self) -> (f64, f64) {
-        let from = self.rows.iter().map(|r| r.asked.min(r.start)).fold(0.0, f64::min).max(-WINDOW_SECS);
-        let to = self.rows.iter().map(|r| r.end).fold(0.0, f64::max);
+        let bars = || self.tracks.iter().flat_map(|t| t.bars.iter().map(|b| &b.row));
+        let from = self
+            .rows
+            .iter()
+            .chain(bars())
+            .map(|r| r.asked.min(r.start))
+            .chain(self.tracks.iter().flat_map(|t| t.downs.iter().map(|d| d.0)))
+            .chain(self.stranded.iter().map(|s| -s.waited))
+            .fold(0.0, f64::min)
+            .max(-WINDOW_SECS);
+        let to = self.rows.iter().chain(bars()).map(|r| r.end).fold(0.0, f64::max);
         let pad = ((to - from) * 0.02).max(5.0);
         (from - pad, to.max(60.0) + pad)
     }
@@ -280,7 +303,7 @@ fn step_text(v: &TaskView) -> Option<String> {
 }
 
 /// Everything a board draws for the main line at `now`.
-pub fn plan(m: &MainlineView, tasks: &[TaskView], now: f64) -> Plan {
+pub fn plan(m: &MainlineView, tasks: &[TaskView], places: &[PlaceView], now: f64) -> Plan {
     let task = |id: &str| tasks.iter().find(|t| t.id == id);
     let label = |id: &str| task(id).map(|t| t.label.clone()).unwrap_or_else(|| id.to_string());
     let mut p = Plan::default();
@@ -378,7 +401,578 @@ pub fn plan(m: &MainlineView, tasks: &[TaskView], now: f64) -> Plan {
         .collect();
     rows.append(&mut p.rows);
     p.rows = rows;
+    if !places.is_empty() {
+        depots(&mut p, m, tasks, places, now);
+    }
     p
+}
+
+/// The most of the hour's runs a depot shows as ticks.
+pub const MAX_TICKS: usize = 24;
+/// The most waiting jobs a depot lists; the rest are counted.
+pub const DEPOT_WAITING: usize = 2;
+/// The most lines a track splits into for runs that overlap.
+pub const TRACK_LINES: usize = 3;
+/// Track geometry both boards draw with: a line's height, the padding above
+/// and below a track's lines, the gap between tracks, a waiting row's height.
+pub const TRACK_LINE_H: f64 = 15.0;
+pub const TRACK_PAD: f64 = 4.0;
+pub const TRACK_GAP: f64 = 5.0;
+pub const WAIT_ROW_H: f64 = 17.0;
+
+/// A depot's or a track's lamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Lamp {
+    #[default]
+    Idle,
+    Busy,
+    Down,
+}
+
+/// One card of the train with places: a place, or here.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Depot {
+    pub name: String,
+    pub here: bool,
+    pub lamp: Lamp,
+    /// It can take no more now, as the scheduler decides it.
+    pub full: bool,
+    /// Being reached.
+    pub checking: bool,
+    /// Its load meter, 0 to 1: its jobs against its job limit or (on a
+    /// place) their cores against what it offers, whichever is more; 1 when
+    /// full.
+    pub load: f64,
+    /// Set while it is down.
+    pub down: Option<Down>,
+    /// Its jobs: those running, then those waiting for it in order.
+    pub jobs: Vec<DepotJob>,
+    /// Jobs waiting for it past those listed.
+    pub more: usize,
+    /// The hour's runs on it, oldest first (the last [`MAX_TICKS`]).
+    pub ticks: Vec<RowKind>,
+    pub runs: usize,
+    /// The latest of the hour's runs, when it failed.
+    pub failed: Option<Failure>,
+}
+
+/// Why a place is down, and for how long.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Down {
+    /// The first line its `ssh` or Docker said: "no_grant: YARD_SSH_KEY".
+    pub reason: String,
+    /// Seconds it has been down, in this stretch.
+    pub for_secs: f64,
+    /// Seconds until it is tried again.
+    pub retry_in: Option<f64>,
+}
+
+impl Down {
+    /// "down 9m", then "tries again in 0:42".
+    pub fn when(&self) -> String {
+        let mut s = format!("down {}", approx(self.for_secs));
+        if let Some(r) = self.retry_in {
+            s.push_str(&format!("\ntries again in {}", clock(r)));
+        }
+        s
+    }
+}
+
+/// A failed run, for a depot's foot.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Failure {
+    pub id: String,
+    /// Seconds since it ended.
+    pub ago: f64,
+    pub detail: String,
+}
+
+/// A job in a depot.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DepotJob {
+    pub id: String,
+    pub what: String,
+    pub from: String,
+    /// "3:10:00" while it runs; "next" or "#2 · 4:12" while it waits.
+    pub right: String,
+    /// How far through its usual time it is, while it runs.
+    pub progress: Option<f64>,
+    pub waiting: bool,
+    /// It has waited [`LONG_WAIT_SECS`].
+    pub long: bool,
+    pub detail: String,
+}
+
+/// A queued job that no place can take now: a lane of it is down.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Stranded {
+    pub id: String,
+    pub what: String,
+    pub from: String,
+    pub waited: f64,
+    /// Each lane's state, short: "hoarfrost full · rime down".
+    pub why: String,
+    pub detail: String,
+}
+
+impl Stranded {
+    /// "waiting 6:30 for a place".
+    pub fn waiting(&self) -> String {
+        format!("waiting {} for a place", clock(self.waited))
+    }
+}
+
+impl Depot {
+    /// The word in its corner: "down", "full" or "checking".
+    pub fn word(&self) -> Option<&'static str> {
+        if self.down.is_some() {
+            Some("down")
+        } else if self.full {
+            Some("full")
+        } else if self.checking {
+            Some("checking")
+        } else {
+            None
+        }
+    }
+
+    /// Its foot: ("✕ 20m ago", true) when the latest run failed, else
+    /// ("2 this hour", false).
+    pub fn foot(&self) -> (String, bool) {
+        match &self.failed {
+            Some(f) => (format!("✕ {}", ago(f.ago)), true),
+            None if self.runs > 0 => (format!("{} this hour", self.runs), false),
+            None => (String::new(), false),
+        }
+    }
+}
+
+/// One track of the timeline with places.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Track {
+    pub name: String,
+    pub here: bool,
+    pub lamp: Lamp,
+    /// Under its name: "down" or "N failed" (both bad), or "full".
+    pub word: Option<(String, bool)>,
+    /// Lines its bars take, so runs that overlap don't cover each other.
+    pub lines: usize,
+    pub bars: Vec<Bar>,
+    /// When it was down, in seconds from now.
+    pub downs: Vec<(f64, f64)>,
+    /// What hovering a down stretch says.
+    pub down_note: String,
+}
+
+/// A run on a track.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bar {
+    pub row: Row,
+    pub line: usize,
+    pub what: String,
+    pub from: String,
+    pub detail: String,
+}
+
+impl Track {
+    /// What follows the last bar of `line` when it runs or waits: the repos
+    /// of its running and projected bars not labelled inside, "launchpad,
+    /// then liner-notes".
+    pub fn tail(&self, line: usize, inside: impl Fn(&Bar) -> bool) -> Option<(f64, String)> {
+        let live: Vec<&Bar> =
+            self.bars.iter().filter(|b| b.line == line && matches!(b.row.kind, RowKind::Running | RowKind::Next)).collect();
+        let end = live.iter().map(|b| b.row.end).reduce(f64::max)?;
+        let names: Vec<String> =
+            live.iter().filter(|b| !inside(b)).map(|b| if b.from.is_empty() { b.what.clone() } else { b.from.clone() }).collect();
+        (!names.is_empty()).then(|| (end, names.join(", then ")))
+    }
+}
+
+impl Plan {
+    /// The longest label that follows a track's last bar, in characters:
+    /// the room a board keeps right of the plot so it fits after the bar.
+    pub fn tail_chars(&self) -> usize {
+        self.tracks
+            .iter()
+            .flat_map(|t| (0..t.lines).filter_map(move |l| t.tail(l, |_| false)))
+            .map(|(_, s)| s.chars().count())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Each track's top (from the top of the tracks) and height, then the
+    /// waiting row's top.
+    pub fn track_layout(&self) -> (Vec<(f64, f64)>, f64) {
+        let mut y = 0.0;
+        let mut out = vec![];
+        for t in &self.tracks {
+            let h = t.lines.max(1) as f64 * TRACK_LINE_H + 2.0 * TRACK_PAD;
+            out.push((y, h));
+            y += h + TRACK_GAP;
+        }
+        (out, y)
+    }
+
+    /// How tall the tracks and the waiting row are together.
+    pub fn tracks_height(&self) -> f64 {
+        self.track_layout().1 + self.stranded.len() as f64 * WAIT_ROW_H
+    }
+
+    /// The middle of a track's line, from the top of the tracks.
+    pub fn line_mid(&self, top: f64, line: usize) -> f64 {
+        top + TRACK_PAD + line as f64 * TRACK_LINE_H + TRACK_LINE_H / 2.0
+    }
+
+    /// What is under the pointer at `t` seconds from now and `y` from the top
+    /// of the tracks: a bar (or a waiting job) as its task and detail, or a
+    /// down stretch as its note. `slack` is how many seconds a pixel or two
+    /// comes to, so a short bar can still be hit.
+    pub fn track_hit(&self, t: f64, y: f64, slack: f64) -> Option<(Option<String>, String)> {
+        let (layout, wait_top) = self.track_layout();
+        for (tr, (top, h)) in self.tracks.iter().zip(layout) {
+            if y < top || y >= top + h {
+                continue;
+            }
+            let line = (((y - top - TRACK_PAD) / TRACK_LINE_H).floor().max(0.0) as usize).min(tr.lines.max(1) - 1);
+            let bar = tr
+                .bars
+                .iter()
+                .filter(|b| b.line == line && t >= b.row.start - slack && t <= b.row.end + slack)
+                .min_by(|a, b| dist(a, t).total_cmp(&dist(b, t)));
+            if let Some(b) = bar {
+                return Some((Some(b.row.id.clone()), b.detail.clone()));
+            }
+            if tr.downs.iter().any(|d| t >= d.0 && t <= d.1) {
+                return Some((None, tr.down_note.clone()));
+            }
+            return None;
+        }
+        let i = ((y - wait_top) / WAIT_ROW_H).floor();
+        (i >= 0.0).then(|| self.stranded.get(i as usize)).flatten().map(|s| (Some(s.id.clone()), s.detail.clone()))
+    }
+}
+
+fn dist(b: &Bar, t: f64) -> f64 {
+    if t < b.row.start {
+        b.row.start - t
+    } else if t > b.row.end {
+        t - b.row.end
+    } else {
+        0.0
+    }
+}
+
+/// "on hoarfrost" or "here".
+fn at(lane: &str) -> String {
+    if lane == HERE {
+        HERE.to_string()
+    } else {
+        format!("on {lane}")
+    }
+}
+
+fn usual_text(usual: Option<f64>) -> String {
+    match usual {
+        Some(u) => format!("usually {}", approx(u)),
+        None => format!("no clean run yet, guessed {}", approx(GUESS_SECS)),
+    }
+}
+
+/// A finished run's hover: what, where, when, how it ended.
+fn run_detail(r: &LineRun, usual: Option<f64>, now: f64) -> String {
+    let lane = r.place.as_deref().unwrap_or(HERE);
+    let took = clock(r.ended - r.started);
+    let when = ago(now - r.ended);
+    let mut s = format!("{}\n", short_label(&r.label));
+    match r.outcome {
+        Outcome::Ok => s.push_str(&format!("ran {} {when}, took {took}", at(lane))),
+        Outcome::Failed => s.push_str(&format!("failed {} {when}, after {took}", at(lane))),
+        Outcome::Stopped | Outcome::Missed => s.push_str(&format!("stopped {} {when}, after {took}", at(lane))),
+    }
+    if r.outcome == Outcome::Failed {
+        match (&r.error, r.code) {
+            (Some(e), 0) => s.push_str(&format!("\n{e}")),
+            (Some(e), c) => s.push_str(&format!("\nexit {c}: {e}")),
+            (None, 0) => {}
+            (None, c) => s.push_str(&format!("\nexit {c}")),
+        }
+    }
+    if let Some(u) = usual {
+        s.push_str(&format!("\nusually {}", approx(u)));
+    }
+    s.push_str("\nclick for its log");
+    s
+}
+
+fn job_name(c: &Car) -> String {
+    if c.from.is_empty() {
+        c.what.clone()
+    } else {
+        format!("{} · {}", c.from, c.what)
+    }
+}
+
+/// "hoarfrost full · rime down": what each lane said, without the reasons
+/// (a down place's depot has those).
+fn short_why(w: &LineWait) -> String {
+    w.why.iter().map(|p| p.split_once(" (").map(|(a, _)| a).unwrap_or(p).to_string()).collect::<Vec<_>>().join(" · ")
+}
+
+/// Fills the depots, the tracks and what waits for no place.
+fn depots(p: &mut Plan, m: &MainlineView, tasks: &[TaskView], places: &[PlaceView], now: f64) {
+    let task = |id: &str| tasks.iter().find(|t| t.id == id);
+    let lane_of = |id: &str| task(id).and_then(|t| t.place.clone()).unwrap_or_else(|| HERE.to_string());
+    let place = |lane: &str| places.iter().find(|pl| pl.name == lane);
+    let is_down = |lane: &str| place(lane).is_some_and(|pl| pl.state == "down");
+    let lanes: Vec<String> = places.iter().map(|pl| pl.name.clone()).chain([HERE.to_string()]).collect();
+
+    // When each lane next has room, for the waiting jobs' projections.
+    let mut free: std::collections::BTreeMap<String, f64> = Default::default();
+    let mut running: std::collections::BTreeMap<String, Vec<&Car>> = Default::default();
+    for c in p.cars.iter().filter(|c| c.running.is_some()) {
+        let lane = lane_of(&c.id);
+        let f = free.entry(lane.clone()).or_insert(c.eta);
+        *f = f.min(c.eta);
+        running.entry(lane).or_default().push(c);
+    }
+    type Waiting<'a> = (&'a Car, f64, LineWait);
+    let mut queued: std::collections::BTreeMap<String, Vec<Waiting>> = Default::default();
+    for c in p.cars.iter().filter(|c| c.place.is_some()) {
+        let w = m.waits.get(&c.id).cloned().unwrap_or_else(|| LineWait { lanes: vec![HERE.into()], why: vec![] });
+        let lane = w.lanes.first().cloned().unwrap_or_else(|| HERE.to_string());
+        let somewhere = w.lanes.iter().any(|l| l != HERE);
+        if (somewhere && w.lanes.iter().any(|l| is_down(l))) || !lanes.contains(&lane) {
+            let why = short_why(&w);
+            p.stranded.push(Stranded {
+                id: c.id.clone(),
+                what: c.what.clone(),
+                from: c.from.clone(),
+                waited: c.waited,
+                detail: format!(
+                    "{}\nwaiting {} for {}\n{}\n{}\nclick for its log",
+                    job_name(c),
+                    clock(c.waited),
+                    w.lanes.join(" or "),
+                    w.why.join(", "),
+                    usual_text(c.usual)
+                ),
+                why,
+            });
+            continue;
+        }
+        let f = free.entry(lane.clone()).or_insert(0.0);
+        let start = *f;
+        *f += c.usual.unwrap_or(GUESS_SECS);
+        queued.entry(lane).or_default().push((c, start, w));
+    }
+
+    for lane in &lanes {
+        let here = lane == HERE;
+        let pl = place(lane);
+        let recent: Vec<&LineRun> =
+            m.recent.iter().filter(|r| r.ended >= now - WINDOW_SECS && r.place.as_deref().unwrap_or(HERE) == lane).collect();
+        let run = running.get(lane).cloned().unwrap_or_default();
+        let wait = queued.remove(lane).unwrap_or_default();
+        let down = pl.filter(|pl| pl.state == "down").map(|pl| Down {
+            reason: pl.reason.clone().unwrap_or_default(),
+            for_secs: pl.downs.last().map(|d| now - d.0).unwrap_or(now - pl.since).max(0.0),
+            retry_in: pl.until.map(|u| (u - now).max(0.0)),
+        });
+        let busy = !run.is_empty() || pl.is_some_and(|pl| !pl.jobs.is_empty());
+        if !here && down.is_none() && !busy && wait.is_empty() && recent.is_empty() {
+            continue;
+        }
+        let full = if here { m.full } else { pl.is_some_and(|pl| pl.full) };
+        let load = if full {
+            1.0
+        } else if here {
+            run.len() as f64 / m.max_jobs.max(1) as f64
+        } else {
+            let pl = pl.expect("a place lane has its place");
+            let jobs = pl.jobs.len().max(run.len()) as f64 / pl.max_jobs.max(1) as f64;
+            let cores = pl.cores.filter(|c| *c > 0.0).map(|c| (pl.cores_used / c) as f64).unwrap_or(0.0);
+            jobs.max(cores)
+        };
+        let lamp = if down.is_some() {
+            Lamp::Down
+        } else if busy {
+            Lamp::Busy
+        } else {
+            Lamp::Idle
+        };
+        let mut jobs = vec![];
+        let mut bars = vec![];
+        for r in &recent {
+            let usual = task(&r.task).and_then(|t| t.typical);
+            let (what, from) = split_label(&r.label);
+            bars.push(Bar {
+                row: Row {
+                    id: r.task.clone(),
+                    label: short_label(&r.label),
+                    asked: r.asked - now,
+                    start: r.started - now,
+                    end: r.ended - now,
+                    kind: match r.outcome {
+                        Outcome::Ok => RowKind::Ok,
+                        Outcome::Failed => RowKind::Failed,
+                        Outcome::Stopped | Outcome::Missed => RowKind::Stopped,
+                    },
+                    guessed: false,
+                },
+                line: 0,
+                what,
+                from,
+                detail: run_detail(r, usual, now),
+            });
+        }
+        let ticks: Vec<RowKind> = bars.iter().map(|b| b.row.kind).collect();
+        let ticks = ticks[ticks.len().saturating_sub(MAX_TICKS)..].to_vec();
+        let failed = recent.last().filter(|r| r.outcome == Outcome::Failed).map(|r| Failure {
+            id: r.task.clone(),
+            ago: now - r.ended,
+            detail: run_detail(r, task(&r.task).and_then(|t| t.typical), now),
+        });
+        for c in &run {
+            let running = c.running.unwrap_or(0.0);
+            let cores =
+                if here { task(&c.id).and_then(|t| t.cpu).map(|c| c / 100.0) } else { pl.and_then(|pl| pl.job_cores.get(&c.id).copied()) };
+            let step = c.step.as_ref().map(|s| format!(" · {s}")).unwrap_or_default();
+            let mut detail = format!("{}{step}\nrunning {} for {}, done in ~{}", job_name(c), at(lane), clock(running), approx(c.eta));
+            if let Some(n) = cores {
+                detail.push_str(&format!("\nusing {n:.1} cores"));
+            }
+            detail.push_str(&format!("\n{}\nclick for its log", usual_text(c.usual)));
+            jobs.push(DepotJob {
+                id: c.id.clone(),
+                what: c.what.clone(),
+                from: c.from.clone(),
+                right: clock(running),
+                progress: c.progress(),
+                waiting: false,
+                long: false,
+                detail: detail.clone(),
+            });
+            bars.push(Bar {
+                row: Row {
+                    id: c.id.clone(),
+                    label: job_name(c),
+                    asked: -running - c.waited,
+                    start: -running,
+                    end: c.eta,
+                    kind: RowKind::Running,
+                    guessed: c.usual.is_none(),
+                },
+                line: 0,
+                what: c.what.clone(),
+                from: c.from.clone(),
+                detail,
+            });
+        }
+        for (i, (c, start, w)) in wait.iter().enumerate() {
+            let len = c.usual.unwrap_or(GUESS_SECS);
+            let why = short_why(w);
+            let why = if why.is_empty() { String::new() } else { format!("\n{why}") };
+            let detail = format!(
+                "{}\nwaiting {} for {}{why}\n{}, starts in ~{}\nclick for its log",
+                job_name(c),
+                clock(c.waited),
+                w.lanes.join(" or "),
+                usual_text(c.usual),
+                approx(*start)
+            );
+            if i < DEPOT_WAITING {
+                let mut right = if i == 0 { "next".to_string() } else { format!("#{}", i + 1) };
+                if c.waited >= 60.0 {
+                    right.push_str(&format!(" · {}", clock(c.waited)));
+                }
+                jobs.push(DepotJob {
+                    id: c.id.clone(),
+                    what: c.what.clone(),
+                    from: c.from.clone(),
+                    right,
+                    progress: None,
+                    waiting: true,
+                    long: c.long_wait(),
+                    detail: detail.clone(),
+                });
+            }
+            bars.push(Bar {
+                row: Row {
+                    id: c.id.clone(),
+                    label: job_name(c),
+                    asked: -c.waited,
+                    start: *start,
+                    end: start + len,
+                    kind: RowKind::Next,
+                    guessed: c.usual.is_none(),
+                },
+                line: 0,
+                what: c.what.clone(),
+                from: c.from.clone(),
+                detail,
+            });
+        }
+        let lines = lay_out(&mut bars);
+        let failures = recent.iter().filter(|r| r.outcome == Outcome::Failed).count();
+        let word = if down.is_some() {
+            Some(("down".to_string(), true))
+        } else if full {
+            Some(("full".to_string(), false))
+        } else if failures > 0 {
+            Some((format!("{failures} failed"), true))
+        } else {
+            None
+        };
+        let downs: Vec<(f64, f64)> = pl
+            .map(|pl| pl.downs.iter().map(|d| ((d.0 - now).max(-WINDOW_SECS), (d.1 - now).min(0.0))).filter(|d| d.1 > d.0).collect())
+            .unwrap_or_default();
+        let down_note = match &down {
+            Some(d) => format!("{lane} down: {}\n{}", d.reason, d.when()),
+            None => format!("{lane} was down"),
+        };
+        if let Some(d) = &down {
+            let retry = d.retry_in.map(|r| format!(" · tries again in {}", clock(r))).unwrap_or_default();
+            p.notices.push(format!("{lane} down: {}{retry}", d.reason));
+        }
+        // A word under the name needs a second line's height.
+        let lines = if word.is_some() { lines.max(2) } else { lines };
+        p.tracks.push(Track { name: lane.clone(), here, lamp, word, lines, bars, downs, down_note });
+        p.depots.push(Depot {
+            name: lane.clone(),
+            here,
+            lamp,
+            full,
+            checking: pl.is_some_and(|pl| pl.state == "checking"),
+            load: load.clamp(0.0, 1.0),
+            down,
+            jobs,
+            more: wait.len().saturating_sub(DEPOT_WAITING),
+            ticks,
+            runs: recent.len(),
+            failed,
+        });
+    }
+}
+
+/// Puts each bar on the first line that is free when it starts, so bars
+/// that overlap don't cover each other; returns how many lines it took.
+fn lay_out(bars: &mut [Bar]) -> usize {
+    bars.sort_by(|a, b| a.row.start.total_cmp(&b.row.start));
+    let mut ends: Vec<f64> = vec![];
+    for b in bars.iter_mut() {
+        let line = match ends.iter().position(|e| *e <= b.row.start + 0.5) {
+            Some(i) => i,
+            None if ends.len() < TRACK_LINES => {
+                ends.push(f64::MIN);
+                ends.len() - 1
+            }
+            // Out of lines: the one that frees first.
+            None => (0..ends.len()).min_by(|x, y| ends[*x].total_cmp(&ends[*y])).unwrap_or(0),
+        };
+        ends[line] = ends[line].max(b.row.end);
+        b.line = line;
+    }
+    ends.len().max(1)
 }
 
 #[cfg(test)]
@@ -435,7 +1029,7 @@ mod tests {
     #[test]
     fn the_train_runs_in_queue_order_with_projected_starts() {
         let (m, tasks) = line();
-        let p = plan(&m, &tasks, 10_000.0);
+        let p = plan(&m, &tasks, &[], 10_000.0);
         let ids: Vec<&str> = p.cars.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["exec.plos.full-bin", "exec.pos.uv-run", "exec.kep.cd-wt", "exec.bb.make-test"]);
         let engine = &p.cars[0];
@@ -459,7 +1053,7 @@ mod tests {
     #[test]
     fn the_timeline_keeps_the_last_hour_then_projects_the_queue() {
         let (m, tasks) = line();
-        let p = plan(&m, &tasks, 10_000.0);
+        let p = plan(&m, &tasks, &[], 10_000.0);
         let kinds: Vec<RowKind> = p.rows.iter().map(|r| r.kind).collect();
         assert_eq!(kinds, [RowKind::Stopped, RowKind::Running, RowKind::Next, RowKind::Next, RowKind::Next]);
         assert_eq!(p.rows[0].label, "i-ve-got-an-archived-303db86c · build.sh");
@@ -479,7 +1073,7 @@ mod tests {
         let mut v = task("t", "kepler → deck", Phase::Building, 0.0, Some(60.0));
         v.step = Some(StepInfo { index: 2, total: 3, name: "export".into(), attempt: 1 });
         let m = MainlineView { current: Some("t".into()), ..Default::default() };
-        let p = plan(&m, &[v], 30.0);
+        let p = plan(&m, &[v], &[], 30.0);
         assert_eq!(p.cars[0].what, "kepler → deck");
         assert_eq!(p.cars[0].subtitle(), "2/3 export");
         assert_eq!(p.cars[0].progress(), Some(0.5));
@@ -495,7 +1089,7 @@ mod tests {
         m.queue.clear();
         let now = 10_000.0;
         assert!(visible(&m, now));
-        let p = plan(&m, &tasks, now);
+        let p = plan(&m, &tasks, &[], now);
         assert!(p.idle());
         assert_eq!(p.rows.len(), 1);
         assert_eq!(p.idle_summary(), "last run 8m ago · 1 run this hour · waited 8m");
@@ -513,7 +1107,7 @@ mod tests {
             task("b", "repo · dotnet test", Phase::Building, now - 10.0, Some(40.0)),
             task("c", "repo · gradlew", Phase::Queued, now - 5.0, Some(300.0)),
         ];
-        let p = plan(&m, &tasks, now);
+        let p = plan(&m, &tasks, &[], now);
         assert_eq!(p.cars.iter().map(|c| c.place).collect::<Vec<_>>(), vec![None, None, Some(1)]);
         assert_eq!(p.cars[0].eta, 600.0);
         assert_eq!(p.cars[1].eta, 30.0);
@@ -525,10 +1119,177 @@ mod tests {
 
     #[test]
     fn an_empty_line_has_nothing_to_clear() {
-        let p = plan(&MainlineView::default(), &[], 100.0);
+        let p = plan(&MainlineView::default(), &[], &[], 100.0);
         assert!(p.cars.is_empty() && p.rows.is_empty());
         assert_eq!(p.clears_in, 0.0);
         assert_eq!(p.summary(), "");
         assert!(!visible(&MainlineView::default(), 100.0));
+    }
+
+    fn place(name: &str, state: &str, jobs: &[&str]) -> PlaceView {
+        PlaceView {
+            name: name.into(),
+            state: state.into(),
+            jobs: jobs.iter().map(|j| j.to_string()).collect(),
+            max_jobs: 2,
+            cores: Some(4.0),
+            ..Default::default()
+        }
+    }
+
+    fn on(mut t: TaskView, place: &str) -> TaskView {
+        t.place = Some(place.into());
+        t
+    }
+
+    fn ran(task: &str, label: &str, place: Option<&str>, ended: f64, secs: f64, outcome: Outcome) -> LineRun {
+        LineRun {
+            task: task.into(),
+            label: label.into(),
+            place: place.map(String::from),
+            asked: ended - secs,
+            started: ended - secs,
+            ended,
+            outcome,
+            ..Default::default()
+        }
+    }
+
+    /// Hoarfrost full, rime down, a job that could go to either waiting.
+    fn trouble() -> (MainlineView, Vec<TaskView>, Vec<PlaceView>) {
+        let now = 10_000.0;
+        let mut m = MainlineView {
+            current: Some("pytest".into()),
+            beside: vec!["batch".into(), "mt".into()],
+            queue: vec!["ia".into()],
+            max_jobs: 3,
+            ..Default::default()
+        };
+        m.asked.insert("ia".into(), now - 390.0);
+        m.waits.insert(
+            "ia".into(),
+            LineWait {
+                lanes: vec!["hoarfrost".into(), "rime".into()],
+                why: vec!["hoarfrost full".into(), "rime down (no_grant: YARD_SSH_KEY)".into()],
+            },
+        );
+        let mut failed = ran("exec.od", "oddseed · make test", Some("hoarfrost"), now - 1920.0, 390.0, Outcome::Failed);
+        failed.code = 2;
+        failed.error = Some("tests/test_world.py::test_seed_drift".into());
+        m.recent = vec![
+            ran("exec.ia", "idle-apocrypha · make test", Some("rime"), now - 1860.0, 180.0, Outcome::Ok),
+            failed,
+            ran("exec.ln", "liner-notes · pytest", None, now - 1050.0, 390.0, Outcome::Ok),
+        ];
+        let tasks = vec![
+            task("pytest", "liner-notes · pytest", Phase::Building, now - 90.0, Some(120.0)),
+            on(task("batch", "picture-disc · batch", Phase::Building, now - 12_000.0, Some(16_000.0)), "hoarfrost"),
+            on(task("mt", "plos-origins · make test", Phase::Building, now - 782.0, Some(900.0)), "hoarfrost"),
+            task("ia", "idle-apocrypha · make test", Phase::Queued, now - 390.0, Some(160.0)),
+        ];
+        let mut hoarfrost = place("hoarfrost", "up", &["batch", "mt"]);
+        hoarfrost.full = true;
+        hoarfrost.cores_used = 3.5;
+        hoarfrost.job_cores.insert("batch".into(), 2.0);
+        let mut rime = place("rime", "down", &[]);
+        rime.reason = Some("no_grant: YARD_SSH_KEY".into());
+        rime.since = now - 18.0;
+        rime.until = Some(now + 42.0);
+        rime.downs = vec![(now - 540.0, now)];
+        // A place with nothing to say has no depot.
+        let quiet = place("quiet", "up", &[]);
+        (m, tasks, vec![hoarfrost, rime, quiet])
+    }
+
+    #[test]
+    fn places_become_depots_and_a_down_one_says_why() {
+        let (m, tasks, places) = trouble();
+        let now = 10_000.0;
+        let p = plan(&m, &tasks, &places, now);
+        let names: Vec<&str> = p.depots.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["hoarfrost", "rime", "here"]);
+        let (hf, rime, here) = (&p.depots[0], &p.depots[1], &p.depots[2]);
+        assert_eq!((hf.word(), hf.load, hf.lamp), (Some("full"), 1.0, Lamp::Busy));
+        assert_eq!(hf.jobs.iter().map(|j| j.what.as_str()).collect::<Vec<_>>(), ["batch", "make test"]);
+        assert_eq!(hf.jobs[0].right, "3:20:00");
+        assert!(hf.jobs[0].detail.contains("running on hoarfrost") && hf.jobs[0].detail.contains("using 2.0 cores"));
+        assert_eq!(hf.foot(), ("✕ 32m ago".to_string(), true));
+        assert!(hf
+            .failed
+            .as_ref()
+            .unwrap()
+            .detail
+            .contains("failed on hoarfrost 32m ago, after 6:30\nexit 2: tests/test_world.py::test_seed_drift"));
+        assert_eq!((rime.word(), rime.lamp), (Some("down"), Lamp::Down));
+        let down = rime.down.as_ref().unwrap();
+        assert_eq!(down.reason, "no_grant: YARD_SSH_KEY");
+        assert_eq!(down.when(), "down 9m\ntries again in 0:42");
+        assert_eq!(rime.foot(), ("1 this hour".to_string(), false));
+        assert!(here.here && here.jobs.len() == 1 && here.word().is_none());
+        assert!((here.load - 1.0 / 3.0).abs() < 1e-9);
+        // The job that could go to either waits for a place, and says why.
+        assert_eq!(p.stranded.len(), 1);
+        assert_eq!(p.stranded[0].why, "hoarfrost full · rime down");
+        assert_eq!(p.stranded[0].waiting(), "waiting 6:30 for a place");
+        assert!(p.depots.iter().all(|d| d.jobs.iter().all(|j| j.id != "ia")));
+        assert_eq!(p.notices, ["rime down: no_grant: YARD_SSH_KEY · tries again in 0:42"]);
+        // The header summary is the same as without places.
+        assert_eq!(p.summary(), plan(&m, &tasks, &[], now).summary());
+    }
+
+    #[test]
+    fn tracks_fold_jobs_into_one_per_place() {
+        let (m, tasks, places) = trouble();
+        let p = plan(&m, &tasks, &places, 10_000.0);
+        let names: Vec<&str> = p.tracks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["hoarfrost", "rime", "here"]);
+        let hf = &p.tracks[0];
+        assert_eq!(hf.word, Some(("full".to_string(), false)));
+        // The batch has run for hours; the test and the failure share the second line.
+        assert_eq!(hf.lines, 2);
+        let line = |id: &str| hf.bars.iter().find(|b| b.row.id == id).unwrap().line;
+        assert_eq!((line("batch"), line("exec.od"), line("mt")), (0, 1, 1));
+        assert_eq!(p.tracks[1].downs, vec![(-540.0, 0.0)]);
+        assert_eq!(p.tracks[1].word, Some(("down".to_string(), true)));
+        // Hovering: the failed run on hoarfrost's second line, rime's down
+        // stretch, and the waiting row.
+        let (layout, wait_top) = p.track_layout();
+        let (top, _) = layout[0];
+        let hit = p.track_hit(-2000.0, p.line_mid(top, 1), 5.0).unwrap();
+        assert_eq!(hit.0.as_deref(), Some("exec.od"));
+        let (rtop, _) = layout[1];
+        assert!(p.track_hit(-60.0, p.line_mid(rtop, 0), 5.0).unwrap().1.starts_with("rime down: no_grant"));
+        assert_eq!(p.track_hit(-10.0, wait_top + 2.0, 5.0).unwrap().0.as_deref(), Some("ia"));
+        assert_eq!(p.tracks_height(), wait_top + WAIT_ROW_H);
+        let (a, _) = p.span();
+        assert!(a <= -1920.0 - 390.0);
+    }
+
+    #[test]
+    fn a_job_waiting_for_a_place_that_is_up_is_next_in_its_depot() {
+        let (mut m, tasks, mut places) = trouble();
+        let now = 10_000.0;
+        places[1] = place("rime", "up", &[]);
+        m.waits.get_mut("ia").unwrap().why = vec!["hoarfrost full".into(), "rime full".into()];
+        let p = plan(&m, &tasks, &places, now);
+        assert!(p.stranded.is_empty() && p.notices.is_empty());
+        let hf = &p.depots[0];
+        let next = hf.jobs.last().unwrap();
+        assert_eq!((next.id.as_str(), next.right.as_str(), next.waiting, next.long), ("ia", "next · 6:30", true, true));
+        // It starts when the first job there should end, on hoarfrost's track.
+        let bar = p.tracks[0].bars.iter().find(|b| b.row.id == "ia").unwrap();
+        assert_eq!((bar.row.kind, bar.row.start), (RowKind::Next, 118.0));
+        assert_eq!(p.tracks[0].tail(bar.line, |_| false).unwrap().1, "plos-origins, then idle-apocrypha");
+        assert_eq!(p.tail_chars(), "plos-origins, then idle-apocrypha".len());
+        // Rime ran within the hour, so it keeps its depot.
+        assert_eq!(p.depots[1].name, "rime");
+        assert!(p.depots[1].jobs.is_empty() && p.depots[1].lamp == Lamp::Idle);
+    }
+
+    #[test]
+    fn without_places_there_are_no_depots() {
+        let (m, tasks) = line();
+        let p = plan(&m, &tasks, &[], 10_000.0);
+        assert!(p.depots.is_empty() && p.tracks.is_empty() && p.stranded.is_empty());
     }
 }

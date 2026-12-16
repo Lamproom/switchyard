@@ -216,7 +216,7 @@ impl LineView {
         }
         self.root.set_visible(true);
 
-        let plan = line::plan(m, &s.tasks, now);
+        let plan = line::plan(m, &s.tasks, &s.places, now);
         if plan.idle() != self.idle.get() {
             self.idle.set(plan.idle());
             self.show_view();

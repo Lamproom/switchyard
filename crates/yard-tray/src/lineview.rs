@@ -24,7 +24,7 @@ pub fn show(ui: &mut egui::Ui, s: &Snapshot, now: f64, detail: &mut bool, pulse:
     if !line::visible(m, now) {
         return None;
     }
-    let plan = line::plan(m, &s.tasks, now);
+    let plan = line::plan(m, &s.tasks, &s.places, now);
     let tint = if plan.idle() {
         DIM
     } else if m.waiting_memory {
