@@ -602,6 +602,134 @@ pipe or a heredoc should run directly. A script that wraps heavy commands
 (`YARD_TASK` unset): a task's step that queued again would wait behind its
 own task.
 
+## Places
+
+*Proposed (2026-12-16), not built yet.*
+
+A place is another machine that takes heavy work off the one you sit at: a
+NAS or a spare box with Docker, reached over SSH. Execs from a repo that opts
+in run there first, and here only when every place is full or down. The main
+line stays one queue; each place is a lane of it with its own capacity, so the
+board, History and `yard exec` work as they do for a build here.
+
+Nothing about any one machine lives in Switchyard, as with targets: the config
+names each place, how to reach it and what it offers; a repo says what its jobs
+need. Switchyard never holds a key. A place's `ssh` is the command that reaches
+it, so a credential broker, a hardware key or a plain `ssh` with an agent
+decide when it may be used.
+
+### What a place is
+
+```toml
+# ~/.config/switchyard/config.toml
+[[place]]
+name = "hoarfrost"
+ssh = ["broker", "exec", "YARD_SSH_KEY", "--", "yard-ssh"]  # default ["ssh"]
+host = "yard@192.168.1.14"
+work = "/mnt/slush/yard"           # where its runs keep trees, images and output
+docker = ["sudo", "-n", "docker"]  # default ["docker"]
+cores = 16                         # what the place's jobs may use together
+mem = "48G"
+max_jobs = 6
+gpu = "nvidia"                     # optional: what `gpu = true` jobs need
+volumes = { roms = "nfs://192.168.1.51/mnt/Iceberg/roms" }
+
+[[place]]
+name = "rime"
+host = "yard@192.168.1.51"
+ssh = ["broker", "exec", "YARD_SSH_KEY", "--", "yard-ssh"]
+work = "/mnt/Iceberg/yard"
+docker = ["sudo", "-n", "docker"]
+cores = 4                          # it serves apps: a few cores, low weight
+mem = "8G"
+volumes = { roms = "/mnt/Iceberg/roms" }
+
+[here]
+volumes = { roms = "~/Rime-roms" } # the same names, for a job that runs here
+```
+
+Places are filled in the order listed; here is last. A volume is a name the
+place maps to something it can mount read only: a path on it, or an NFS
+export Docker mounts itself (`type=nfs`), so no host needs its own mounts.
+
+### What a repo opts in with
+
+```toml
+# <repo>/.yard.toml
+[remote]
+image = "docker/yard.Dockerfile"   # what its jobs run in; context is the repo
+volumes = ["roms"]                 # needed: a place without them is skipped
+outputs = ["work"]                 # relative to the exec's directory, synced back
+env = ["PICTURE_DISC_WORK"]        # the caller's variables a job gets; no others
+places = ["hoarfrost", "rime"]     # default: every place; add "here" to spill
+gpu = false
+```
+
+An exec from a directory whose git root holds a `.yard.toml` with `[remote]`
+goes to a place; any other exec runs here as before, so `lowprio` needs no
+change. `yard exec --on <place>` asks for one place, `--here` keeps a job home.
+
+### A run on a place
+
+1. **Tree.** The exec's working tree (tracked files and untracked ones git
+   doesn't ignore, so uncommitted work goes too) is synced to
+   `<work>/runs/<run>/src` with rsync, hard-linked against the last run from
+   the same directory, so a second run sends only what changed. Without rsync
+   (Windows) it is a tar over the same SSH.
+2. **Image.** Tagged `yard/<repo>:<hash>` from the Dockerfile and the files it
+   copies; built on the place from the synced tree only when that tag is
+   missing, its log in the run's log under `===== image =====`.
+3. **Container.** `docker run -d` with labels `yard.run` and `yard.task`, the
+   tree at `/src` (working directory the exec's own, relative to its root),
+   each volume read only at `/volumes/<name>` with `YARD_VOLUME_<NAME>` set to
+   that path (here it is the local path), `--user` the place user's uid,
+   `--memory` and `--memory-swap` the job's cap, `--cpu-shares 2`, and only
+   the environment `[remote].env` names plus `YARD_*`. The caller's other
+   variables never leave the machine.
+4. **Follow.** `docker logs -f` streams into the run's log here, and from there
+   to `yard exec`'s stdout as now. A dropped connection reconnects and resumes
+   with `--since`. `docker inspect` gives the exit code and `OOMKilled`, so the
+   lamp still says "killed: hit 12G memory cap".
+5. **Output.** When the container ends, `outputs` are synced back into the
+   exec's directory, failed runs included, so an agent reads what a failure
+   left. Then the container is removed; `<work>/runs/<run>` is kept for a day.
+
+Stopping is `docker stop -t 10`. A daemon that restarts finds its runs on each
+place by label and follows them again, as it re-adopts units here.
+
+### The line with places
+
+The queue is FIFO as before. The head goes to the first place in its order
+with room by the line's own rules (`max_jobs`, cores judged from `docker
+stats` averaged over 20 seconds, memory against the place's `mem`), else to
+here if it may spill, else it waits. Jobs that only run here pass waiting
+place jobs, so a full remote never holds up a build here.
+
+A place that can't be reached (SSH fails, its `ssh` command exits non-zero,
+Docker is down) is marked down with the first line of stderr ("no_grant:
+YARD_SSH_KEY") and skipped for a minute; its jobs go on to the next place.
+`yard exec` says where each run went and why on stderr: `yard: hoarfrost down
+(no_grant: YARD_SSH_KEY), running on rime`.
+
+### Seeing it
+
+- The board's line strip has a lane per place that has run anything in the
+  last hour; each car and timeline row names its place, and a down place shows
+  its reason in red in its lane's header.
+- History records `place` on every run (absent means here) and the time spent
+  syncing and building the image as steps of their own.
+- `yard places` lists each place with its state, jobs, cores and memory in use
+  (`--json` for scripts and agents).
+
+### Guarding a place
+
+A key that may run Docker on a place is root there. A place may pin its key to
+one command (`command="..."` in `authorized_keys`) that runs only what a run
+needs: the rsync and tar receivers under `work`, and `docker` with Switchyard's
+own labels, no `--privileged`, no host network, and mounts only under `work` or
+the place's volumes. That command is a short script kept by the place's owner,
+not shipped by Switchyard, since whoever may change it may bypass it.
+
 ## Targets
 
 A task that puts a repo somewhere (a web host, a handheld, a store) names
