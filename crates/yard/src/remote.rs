@@ -406,7 +406,8 @@ const SYSTEM_DIRS: &[&str] = &["usr", "bin", "sbin", "lib", "lib32", "lib64", "l
 /// but into an `also` folder. A program or argument is read whole, and the
 /// value of `--flag=path`; a script (`sh -c '...'`) is read for absolute
 /// paths only. A path whose top folder this machine lacks (`/^re/` in awk)
-/// is no path. A path inside one of `mapped`, the local folders of the
+/// is no path; on Windows a drive or UNC path (`C:\...`) is always this
+/// machine's. A path inside one of `mapped`, the local folders of the
 /// volumes the job asks for, passes: the job finds that data on the place's
 /// volume, and a tool may map such a path onto it (`YARD_VOLUME_<NAME>`).
 pub fn stranded(argv: &[String], dir: &Path, root: &Path, also: &[String], mapped: &[PathBuf]) -> Option<String> {
@@ -415,17 +416,25 @@ pub fn stranded(argv: &[String], dir: &Path, root: &Path, also: &[String], mappe
     let mapped: Vec<PathBuf> = mapped.iter().flat_map(|m| [lexical(m), real(m)]).collect();
     let alsos: Vec<PathBuf> = also.iter().flat_map(|a| [lexical(&root.join(a)), real(&also_here(&root, a))]).collect();
     let check = |c: &str, script: bool| -> Option<String> {
-        if let Some(rest) = c.strip_prefix('/') {
-            let top = rest.split('/').next().unwrap_or_default();
-            if top.is_empty() || SYSTEM_DIRS.contains(&top) || !Path::new("/").join(top).is_dir() {
-                return None;
+        // On Windows `/usr` has no drive and is not absolute, and `C:\...`
+        // does not start with `/`: both are this machine's paths.
+        let unix = c.strip_prefix('/');
+        if unix.is_some() || Path::new(c).is_absolute() {
+            if let Some(rest) = unix {
+                let top = rest.split('/').next().unwrap_or_default();
+                if top.is_empty() || SYSTEM_DIRS.contains(&top) || !Path::new("/").join(top).is_dir() {
+                    return None;
+                }
             }
+            // Its canonical form too, when it exists: on Windows the repo is
+            // canonical (`\\?\C:\...`, long names) and the path may not be.
             let p = lexical(Path::new(c));
-            if mapped.iter().any(|m| p.starts_with(m)) {
+            let ps = [real(&p), p];
+            if ps.iter().any(|p| mapped.iter().any(|m| p.starts_with(m))) {
                 return None;
             }
-            if let Ok(inside) = p.strip_prefix(&root) {
-                let rel = inside.to_string_lossy();
+            if let Some(inside) = ps.iter().find_map(|p| p.strip_prefix(&root).ok()) {
+                let rel = inside.to_string_lossy().replace('\\', "/");
                 return Some(format!(
                     "{c} names the repo by its path on this machine, where a place has it at /src: give it relative to the repo{}",
                     if rel.is_empty() { String::new() } else { format!(" ({rel})") }
@@ -433,7 +442,7 @@ pub fn stranded(argv: &[String], dir: &Path, root: &Path, also: &[String], mappe
             }
             return Some(format!("{c} is on this machine only"));
         }
-        if script || !(c == ".." || c.starts_with("../")) {
+        if script || !(c == ".." || c.starts_with("../") || (cfg!(windows) && c.starts_with("..\\"))) {
             return None;
         }
         let p = lexical(&dir.join(c));
@@ -1314,6 +1323,12 @@ mod tests {
         std::fs::write(d.join("db/database/top.json"), "{}").unwrap();
         assert_eq!(also_files(&d.join("db/database")).unwrap(), ["maps/a.json", "top.json"]);
         // In a repository: what git would send, relative to the folder.
+        // The pre-push hook runs this suite under wine, which has no git.
+        if Command::new("git").arg("--version").output().is_err() {
+            eprintln!("skipped the rest: no git to run");
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
         let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(d.join("db")).args(args).output().unwrap().status.success());
         git(&["init", "-q"]);
         std::fs::write(d.join("db/.gitignore"), "*.tmp\n").unwrap();
