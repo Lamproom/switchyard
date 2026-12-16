@@ -2064,6 +2064,7 @@ inspect)
   if [ -n "$fmt" ]; then
     code=0; [ -f "$d/code" ] && code=$(cat "$d/code")
     oom=false; [ "$code" = 137 ] && [ -f "$d/oomable" ] && oom=true
+    [ -f "$d/oomable" ] && grep -q ' child-oom$' "$d/log" && oom=true
     echo "$(state "$name") $code $oom"
   fi ;;
 logs)
@@ -2194,6 +2195,13 @@ volumes = {{ roms = "/srv/roms" }}
     let o = exec(&["--mem", "50M", "--", "sh", "-c", "echo filling; kill -9 $$"]);
     assert_eq!(o.status.code(), Some(137), "{o:?}");
     assert!(String::from_utf8_lossy(&o.stderr).contains("yard: killed: hit the 50 MB memory cap on frost"), "{o:?}");
+    // A helper killed for memory while the command went on to fail on its
+    // own: its exit comes first, the cap after.
+    let o = exec(&["--mem", "50M", "--", "sh", "-c", "echo child-oom; exit 3"]);
+    assert_eq!(o.status.code(), Some(3), "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("exit 3") && err.contains("after a process in it hit the 50 MB memory cap on frost"), "{o:?}");
+    assert!(!err.contains("killed: hit"), "{o:?}");
     // --here runs it here, --on a place that is down says why.
     let o = exec(&["--here", "--", "sh", "-c", "echo \"here:${YARD_PLACE:-none}\""]);
     assert!(String::from_utf8_lossy(&o.stdout).contains("here:none"), "{o:?}");
@@ -2222,7 +2230,7 @@ volumes = {{ roms = "/srv/roms" }}
     let recs = h["records"].as_array().unwrap();
     let oom = recs.iter().find(|r| r["code"] == 137).unwrap();
     assert_eq!(oom["message"], "killed: hit the 50 MB memory cap on frost", "{oom}");
-    assert_eq!(recs.iter().filter(|r| r["place"] == "frost").count(), 4, "{h}");
+    assert_eq!(recs.iter().filter(|r| r["place"] == "frost").count(), 5, "{h}");
     let steps: Vec<&str> = recs[0]["steps"].as_array().unwrap().iter().filter_map(|s| s["name"].as_str()).collect();
     assert_eq!(steps, ["sync", "image", "sh job.sh", "output"], "{h}");
     let p = sb.cmd().args(["places", "--json"]).output().unwrap();

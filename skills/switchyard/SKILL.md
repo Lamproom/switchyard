@@ -146,7 +146,9 @@ running on <other>` says where it went; `yard: nowhere to run it: ...` with
 exit 125 means no place could take it (`yard places` shows why, and
 `--here` runs it on this machine; `--json` adds whether each is `full`, the
 cores each job uses and when it was down this hour). A job killed for memory says `killed: hit
-the <cap> memory cap on <place>`; raise `--mem` rather than retry.
+the <cap> memory cap on <place>`; raise `--mem` rather than retry. `exit N ..., after a process
+in it hit the <cap> memory cap` means a helper was killed and the command failed on its own:
+read its log for the real failure, and raise `--mem` too if that helper mattered.
 `--on <place>` picks one place. The tree leaves out what git ignores, so a
 build cache starts cold on a place unless `[remote].caches` names it: each
 listed folder is kept on every place between runs and shared by the repo's

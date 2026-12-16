@@ -763,7 +763,11 @@ that are about getting there (`===== sync =====`, `===== image =====`,
    as now. A dropped connection reconnects and resumes with `--since`; a
    place gone for ten minutes loses the run. `docker inspect` gives the exit
    code and `OOMKilled`, so a job killed for memory ends "killed: hit the
-   12 GB memory cap on frost".
+   12 GB memory cap on frost". `OOMKilled` is set for any process the kernel
+   took, so only a command that died by a signal is called killed; one that
+   exited on its own ends with its own reason first, "exit 1 in step 3 of 3,
+   after a process in it hit the 1.0 GB memory cap on rime" (a helper, such
+   as an import in the image's entrypoint, was killed and it went on).
 5. **Output.** When the container ends, `outputs` are synced back into the
    exec's directory, failed and stopped runs included, so an agent reads what
    a failure left. Then the container is removed. `<work>/runs/<run>` stays

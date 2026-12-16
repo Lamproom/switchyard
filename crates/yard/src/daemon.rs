@@ -2376,12 +2376,16 @@ impl Daemon {
         }
         let total = self.rt(&def.id).step.as_ref().map(|s| s.total).unwrap_or(0);
         let cap = self.rt(&def.id).meta.as_ref().and_then(|m| m.mem_cap);
+        let cap = cap.or(def.mem).unwrap_or(self.cfg.mainline.mem_bytes());
+        let place = self.rt(&def.id).place.clone().map(|p| format!(" on {p}")).unwrap_or_default();
+        let cap = format!("{} memory cap{place}", human(cap));
+        // The kernel took a process; the command died with it only when it
+        // went by a signal. A command that exited on its own (a helper was
+        // killed, and it went on) failed for its own reason, said first.
         let message = if let Some(why) = self.rt(&def.id).why.take() {
             why
-        } else if oom {
-            let cap = cap.or(def.mem).unwrap_or(self.cfg.mainline.mem_bytes());
-            let place = self.rt(&def.id).place.clone().map(|p| format!(" on {p}")).unwrap_or_default();
-            format!("killed: hit the {} memory cap{place}", human(cap))
+        } else if oom && code >= 128 {
+            format!("killed: hit the {cap}")
         } else if !build {
             if code >= 128 {
                 format!("crashed (signal {})", code - 128)
@@ -2396,6 +2400,11 @@ impl Daemon {
             }
         } else {
             format!("exit {code}")
+        };
+        let message = if oom && code < 128 && !message.starts_with("killed") {
+            format!("{message}, after a process in it hit the {cap}")
+        } else {
+            message
         };
         let body = hit.as_ref().map(|h| h.text.clone()).unwrap_or_else(|| {
             lines

@@ -465,7 +465,7 @@ pub fn run(spec: &RunSpec, r: &RemoteSpec, path: &str) -> Result<i32> {
         if code == 0 {
             writeln!(log, "===== build ok · {} =====", yard_core::model::duration(started.elapsed().as_secs_f64()))?;
         } else {
-            let why = if oom { " · out of memory" } else { "" };
+            let why = crate::runner::out_of_memory(code, oom);
             writeln!(log, "===== exit {code} · step {step} of {total} · stopped{why} =====")?;
         }
         log.flush()?;
@@ -529,7 +529,7 @@ pub fn run(spec: &RunSpec, r: &RemoteSpec, path: &str) -> Result<i32> {
     // lived on without it.
     let oom = killed && code != 0;
     let cap = yard_core::size::human(r.mem);
-    if oom {
+    if killed && code >= 128 {
         writeln!(log, "switchyard: the container passed its {cap} memory cap and was killed")?;
     } else if killed {
         writeln!(log, "switchyard: a process in the container passed the {cap} memory cap and was killed")?;

@@ -75,6 +75,16 @@ fn oom_killed() -> bool {
 /// Hands the result over: in the exit file and to the daemon. `down` is a
 /// place that could not be reached, and whether the run may go elsewhere
 /// (nothing of it ran).
+/// The end line's note when the kernel took a process: the command itself
+/// (it died by a signal) or only something it ran.
+pub(crate) fn out_of_memory(code: i32, oom: bool) -> &'static str {
+    match (oom, code >= 128) {
+        (false, _) => "",
+        (true, true) => " · out of memory",
+        (true, false) => " · a process in it ran out of memory",
+    }
+}
+
 pub(crate) fn finish(spec: &RunSpec, path: &str, phase: &str, code: i32, oom: bool, down: Option<(&str, bool)>) -> i32 {
     // Beside the spec, wherever that is: the environment may not be known.
     let exit = Path::new(path).with_file_name(format!("{}.{phase}.exit", spec.run));
@@ -207,7 +217,7 @@ pub fn build(path: &str) -> Result<i32> {
         }
         if code != 0 {
             let oom = oom_killed();
-            let why = if oom { " · out of memory" } else { "" };
+            let why = out_of_memory(code, oom);
             writeln!(log, "===== exit {code} · step {n} of {total} · stopped{why} =====")?;
             log.flush()?;
             return Ok(finish(&spec, path, "build", code, oom, None));
