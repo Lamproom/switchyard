@@ -361,12 +361,11 @@ impl Paths {
             .iter()
             .filter_map(|a| {
                 let inside = yard_core::manifest::also_inside(a)?;
-                Some(Also {
-                    path: a.clone(),
-                    here: r.root.join(a),
-                    name: slug(inside.trim_start_matches('/').replace('/', "__").as_str()),
-                    inside,
-                })
+                // A worktree kept elsewhere (under the repo, in /tmp) has no
+                // siblings: the folder is then where it is from the main checkout.
+                let here = r.root.join(a);
+                let here = if here.exists() { here } else { main_root(&r.root).map(|m| m.join(a)).filter(|m| m.exists()).unwrap_or(here) };
+                Some(Also { path: a.clone(), here, name: slug(inside.trim_start_matches('/').replace('/', "__").as_str()), inside })
             })
             .collect()
     }
@@ -416,6 +415,29 @@ fn slug(s: &str) -> String {
 /// checkout's folder name and a hash of its git folder, so a clone and its
 /// worktrees share one and two clones of the same name don't.
 pub fn cache_key(root: &Path) -> String {
+    let common = git_common(root);
+    let name = if common.file_name().is_some_and(|n| n == ".git") { common.parent() } else { Some(common.as_path()) }
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().trim_end_matches(".git").to_lowercase())
+        .unwrap_or_default();
+    let name = slug(&name);
+    let name = name.trim_matches(['.', '-']);
+    format!("{}-{:08x}", if name.is_empty() { "repo" } else { name }, fnv(common.to_string_lossy().as_bytes()) as u32)
+}
+
+/// The main checkout of the repository `root` is in, a worktree's included:
+/// the folder that holds its shared `.git`. None for a bare one.
+fn main_root(root: &Path) -> Option<PathBuf> {
+    let common = git_common(root);
+    if common.file_name().is_some_and(|n| n == ".git") {
+        common.parent().map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
+/// The git folder a repository's checkouts share, canonical.
+fn git_common(root: &Path) -> PathBuf {
     let dotgit = root.join(".git");
     let common = if dotgit.is_dir() {
         dotgit
@@ -433,14 +455,7 @@ pub fn cache_key(root: &Path) -> String {
             None => dotgit,
         }
     };
-    let common = std::fs::canonicalize(&common).unwrap_or(common);
-    let name = if common.file_name().is_some_and(|n| n == ".git") { common.parent() } else { Some(common.as_path()) }
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().trim_end_matches(".git").to_lowercase())
-        .unwrap_or_default();
-    let name = slug(&name);
-    let name = name.trim_matches(['.', '-']);
-    format!("{}-{:08x}", if name.is_empty() { "repo" } else { name }, fnv(common.to_string_lossy().as_bytes()) as u32)
+    std::fs::canonicalize(&common).unwrap_or(common)
 }
 
 /// Runs the exec on its place: sync, image, container, output.
@@ -1225,6 +1240,15 @@ mod tests {
         assert_eq!(also.len(), 1);
         assert_eq!((also[0].name.as_str(), also[0].inside.as_str()), ("db__database", "/db/database"));
         assert_eq!(also[0].here, d.join("game/../db/database"));
+        // A worktree away from its siblings finds them from the main checkout.
+        std::fs::create_dir_all(d.join("game/.git/worktrees/w")).unwrap();
+        std::fs::write(d.join("game/.git/worktrees/w/commondir"), "../..\n").unwrap();
+        let wt = d.join("away/w");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", d.join("game/.git/worktrees/w").display())).unwrap();
+        let r = RemoteSpec { root: wt, also: vec!["../db/database".into()], ..Default::default() };
+        let also = Paths::new(&r, 4).also(&r);
+        assert_eq!(std::fs::canonicalize(&also[0].here).unwrap(), std::fs::canonicalize(d.join("db/database")).unwrap());
         let _ = std::fs::remove_dir_all(&d);
     }
 

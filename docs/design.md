@@ -717,7 +717,8 @@ untracked ones it doesn't ignore; elsewhere every file), to
 `<work>/runs/<run>/also/<name>`, hard-linked against the last run's copy, and
 is mounted read only where its path leads from `/src`: `../game-data/database`
 is `/game-data/database`, so a job that finds it by that relative path finds
-it there too. A path that stays inside the repo, climbs above `/`, or lands
+it there too. A worktree kept away from its siblings (under the repo, in /tmp)
+sends the folder where the path leads from the main checkout instead. A path that stays inside the repo, climbs above `/`, or lands
 on a folder the image needs (`/usr`, `/etc`, `/tmp`, `/volumes` and the like)
 is a problem with the manifest.
 
