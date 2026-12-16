@@ -206,6 +206,10 @@ pub struct Remote {
     pub outputs: Vec<String>,
     /// The caller's variables a job gets on a place. No others leave.
     pub env: Vec<String>,
+    /// Folders, relative to the repo's root, that a place keeps between runs
+    /// (build caches the tree leaves out, like `target` or `.godot`): each is
+    /// a folder of the place's own, shared by the repo's clone and worktrees.
+    pub caches: Vec<String>,
     /// Where it may run, in order; every place when absent. `here` lets it
     /// spill onto this machine when they are full or down.
     pub places: Option<Vec<String>>,
@@ -224,6 +228,9 @@ impl Remote {
         }
         if let Some(o) = self.outputs.iter().find(|o| !relative(o) || o.trim_matches(['.', '/']).is_empty()) {
             return Some(format!("[remote] outputs: \"{o}\" should be a path inside the exec's directory"));
+        }
+        if let Some(c) = self.caches.iter().find(|c| !relative(c) || c.trim_matches(['.', '/']).is_empty()) {
+            return Some(format!("[remote] caches: \"{c}\" should be a folder inside the repo"));
         }
         if let Some(v) = self.volumes.iter().find(|v| !valid_volume(v)) {
             return Some(format!("[remote] volumes: \"{v}\" is not a volume name (letters, digits, '_')"));
@@ -1332,9 +1339,10 @@ mod tests {
         let write = |text: &str| std::fs::write(d.join(MANIFEST_NAME), text).unwrap();
         write("[task.build]\nsteps = ['make']\n");
         assert_eq!(read_remote(&d), Ok(None));
-        write("[remote]\nimage = 'docker/Dockerfile'\nvolumes = ['roms']\noutputs = ['out']\nenv = ['SEED']\nplaces = ['frost', 'here']\n");
+        write("[remote]\nimage = 'docker/Dockerfile'\nvolumes = ['roms']\noutputs = ['out']\nenv = ['SEED']\ncaches = ['target', '.godot']\nplaces = ['frost', 'here']\n");
         let r = read_remote(&d).unwrap().unwrap();
         assert_eq!(r.image, "docker/Dockerfile");
+        assert_eq!(r.caches, ["target", ".godot"]);
         assert_eq!((r.volumes, r.outputs, r.env), (vec!["roms".into()], vec!["out".into()], vec!["SEED".into()]));
         assert_eq!(r.places, Some(vec!["frost".into(), "here".into()]));
         assert!(!r.gpu);
@@ -1342,6 +1350,8 @@ mod tests {
         for (text, says) in [
             ("[remote]\nimage = '/etc/Dockerfile'\n", "image"),
             ("[remote]\nimage = 'Dockerfile'\noutputs = ['../up']\n", "outputs"),
+            ("[remote]\nimage = 'Dockerfile'\ncaches = ['../target']\n", "caches"),
+            ("[remote]\nimage = 'Dockerfile'\ncaches = ['.']\n", "caches"),
             ("[remote]\nimage = 'Dockerfile'\nvolumes = ['no-dash']\n", "volumes"),
             ("[remote]\nimage = 'Dockerfile'\nenv = ['A=B']\n", "env"),
             ("[remote]\nimage = 'Dockerfile'\nplace = ['frost']\n", "unknown field"),

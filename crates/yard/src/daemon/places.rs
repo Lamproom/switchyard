@@ -535,6 +535,8 @@ impl Daemon {
             image: pl.remote.image.clone(),
             repo: pl.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "repo".into()),
             outputs: pl.remote.outputs.clone(),
+            caches: pl.remote.caches.clone(),
+            cache_key: if pl.remote.caches.is_empty() { String::new() } else { remote::cache_key(&pl.root) },
             env: pl.remote.env.clone(),
             volumes: pl.remote.volumes.iter().filter_map(|v| Some((v.clone(), cfg.volumes.get(v)?.clone()))).collect(),
             mem: def.mem.unwrap_or(self.cfg.mainline.mem_bytes()).min(mem),

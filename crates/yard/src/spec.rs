@@ -48,6 +48,10 @@ pub struct RemoteSpec {
     pub image: String,
     pub repo: String,
     pub outputs: Vec<String>,
+    /// Folders, relative to the root, kept on the place between runs, and the
+    /// name of the repository's folder of them there ([`crate::remote::cache_key`]).
+    pub caches: Vec<String>,
+    pub cache_key: String,
     /// Names of the caller's variables the container gets.
     pub env: Vec<String>,
     /// Volume name and what the place mounts for it.

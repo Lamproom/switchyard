@@ -316,6 +316,8 @@ struct Paths {
     container: String,
     /// The tree of the last run from the same directory, for rsync to link to.
     last: String,
+    /// The repository's kept folders (`[remote].caches`), one under it each.
+    cache: String,
 }
 
 impl Paths {
@@ -327,8 +329,57 @@ impl Paths {
             src: format!("{w}/runs/{run}/src"),
             container: format!("yard-{run}"),
             last: format!("{w}/last/{key}"),
+            cache: format!("{w}/cache/{}", r.cache_key),
         }
     }
+
+    /// Each cache: its folder on the place, and where it is mounted in the
+    /// container.
+    fn caches(&self, r: &RemoteSpec) -> Vec<(String, String)> {
+        r.caches
+            .iter()
+            .map(|c| {
+                let c = c.replace('\\', "/").trim_matches('/').trim_start_matches("./").to_string();
+                (format!("{}/{}", self.cache, slug(&c.replace('/', "__"))), format!("/src/{c}"))
+            })
+            .collect()
+    }
+}
+
+/// Letters, digits and `._-`, the rest as `-`.
+fn slug(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '-' }).collect()
+}
+
+/// The name of a repository's folder of caches on a place: its main
+/// checkout's folder name and a hash of its git folder, so a clone and its
+/// worktrees share one and two clones of the same name don't.
+pub fn cache_key(root: &Path) -> String {
+    let dotgit = root.join(".git");
+    let common = if dotgit.is_dir() {
+        dotgit
+    } else {
+        // A worktree: `.git` names its folder in the main one, whose
+        // `commondir` leads back to the shared git folder.
+        let gitdir = std::fs::read_to_string(&dotgit)
+            .ok()
+            .and_then(|t| t.lines().find_map(|l| l.strip_prefix("gitdir:").map(|g| root.join(g.trim()))));
+        match gitdir {
+            Some(g) => match std::fs::read_to_string(g.join("commondir")) {
+                Ok(c) => g.join(c.trim()),
+                Err(_) => g,
+            },
+            None => dotgit,
+        }
+    };
+    let common = std::fs::canonicalize(&common).unwrap_or(common);
+    let name = if common.file_name().is_some_and(|n| n == ".git") { common.parent() } else { Some(common.as_path()) }
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().trim_end_matches(".git").to_lowercase())
+        .unwrap_or_default();
+    let name = slug(&name);
+    let name = name.trim_matches(['.', '-']);
+    format!("{}-{:08x}", if name.is_empty() { "repo" } else { name }, fnv(common.to_string_lossy().as_bytes()) as u32)
 }
 
 /// Runs the exec on its place: sync, image, container, output.
@@ -384,6 +435,9 @@ pub fn run(spec: &RunSpec, r: &RemoteSpec, path: &str) -> Result<i32> {
             Err(Stop::Code(c)) => return end(&mut log, c, false, 2),
             Err(Stop::Stopped) => return end(&mut log, 143, false, 2),
         };
+        if !r.caches.is_empty() {
+            writeln!(log, "{} kept in {}", r.caches.join(", "), p.cache)?;
+        }
         writeln!(log, "===== step 3/{total}: {name} =====")?;
         log.flush()?;
         progress(3, &name);
@@ -746,6 +800,16 @@ fn start(spec: &RunSpec, r: &RemoteSpec, p: &Paths, tag: &str, argv: &[String], 
     }
     let wd = if r.rel.is_empty() { "/src".to_string() } else { format!("/src/{}", r.rel) };
     args.extend(["-v".into(), format!("{}:/src", p.src), "-w".into(), wd]);
+    // Caches: made by the place user (so the job may write them) before the
+    // run, mounted over the tree, and touched so an old one can be told apart.
+    let caches = p.caches(r);
+    if !caches.is_empty() {
+        let dirs: Vec<String> = caches.iter().flat_map(|(there, inside)| [there.clone(), format!("{}{}", p.src, &inside[4..])]).collect();
+        pre.push_str(&format!("mkdir -p {} || exit $?; touch {}; ", quoted(&dirs), shell_quote(&p.cache)));
+    }
+    for (there, inside) in &caches {
+        args.extend(["-v".into(), format!("{there}:{inside}")]);
+    }
     for (name, src) in &r.volumes {
         match nfs(src) {
             Some((opts, device)) => {
@@ -1007,6 +1071,37 @@ mod tests {
     fn rsync_gets_the_ssh_command_as_it_splits_it() {
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(rsync_shell(&v(&["vault", "exec", "--reason", "a b", "--", "ssh"])), "vault exec --reason 'a b' -- ssh");
+    }
+
+    #[test]
+    fn a_clone_and_its_worktrees_share_their_caches() {
+        let d = std::env::temp_dir().join(format!("yard-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let main = d.join("My Game");
+        std::fs::create_dir_all(main.join(".git/worktrees/wt")).unwrap();
+        std::fs::write(main.join(".git/worktrees/wt/commondir"), "../..\n").unwrap();
+        let wt = d.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", main.join(".git/worktrees/wt").display())).unwrap();
+        let key = cache_key(&main);
+        assert!(key.starts_with("my-game-"), "{key}");
+        assert_eq!(cache_key(&wt), key);
+        let other = d.join("other/My Game");
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        assert_ne!(cache_key(&other), key);
+
+        let r = RemoteSpec {
+            work: "/w/".into(),
+            caches: vec!["target".into(), "./game/.godot/".into()],
+            cache_key: key.clone(),
+            ..Default::default()
+        };
+        let p = Paths::new(&r, 7);
+        assert_eq!(
+            p.caches(&r),
+            [(format!("/w/cache/{key}/target"), "/src/target".into()), (format!("/w/cache/{key}/game__.godot"), "/src/game/.godot".into())]
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
