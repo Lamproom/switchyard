@@ -146,6 +146,7 @@ cargo build && examples/demo/run-demo.sh
 | | |
 |---|---|
 | **Overview** | The board opens on it: the main line whole (its cars or places and the hour's timeline), every red task, missed run and unapproved schedule with one click to its log or a rerun, the next scheduled runs, and your pinned tasks with their letters. `[board] open_on = "last"` opens on the tab you left instead. |
+| **Tasks and chips** | The Tasks tab holds every tile under a row of chips: each `[[tab]]` you configure, then any tag none of them covers. Click one, or Shift+click to add more (games and checks together); <kbd>[</kbd> and <kbd>]</kbd> step through them. The tab row itself stays put (Overview, Tasks, History, Inspection, Shelf), so it always fits. |
 | **History** | Every run is recorded with its step times, retries, queue wait, peak memory and commit, and folded into episodes by day: "broken for 18m, fixed by 3f2a1c", "9 ok, 23% slower in next build". Open a task's strip to see every run as a bar against its usual time, and any past run's own log. `yard history` prints the same in a terminal. |
 | **Schedules** | `schedule = "03:00"` (or `hourly`, `mon-fri 09:00`, `every 15m`, five cron fields) runs a task on its own, with the same log, lamp and History as a click. `catch_up = true` runs a slot missed while you were logged out once you are back; any other slot that passes without a run marks its tile and the bar overdue. A schedule in a repo's own manifest waits for one `yard approve <id>`, and for another when its commands change; your overlays and scripts need none. `yard run <id> --at 18:00` (or `tomorrow 08:00`, `in 30m`) books a single run instead. `yard adopt cron` turns your crontab into scheduled tasks and tells you which lines to remove. |
 | **Watched timers** | On Linux, list systemd timers you did not write as `[[timer]]` entries in the config and each gets a read-only tile: last result with its journal as the log, next run, History, and a red lamp when its service fails. Running a user timer's tile starts it now. Switchyard never edits the units. |
@@ -157,7 +158,7 @@ cargo build && examples/demo/run-demo.sh
 | **Anchoring** | Reads the bar's position and your click from Hyprland's IPC, so the panel grows out of the icon on any edge. Falls back to a centered panel elsewhere. |
 | **Variants** | Hold a tile (or <kbd>Shift</kbd> + its letter) for its variants: clean build, typed parameters with history (rerun yesterday's branch), open the log, open in your editor, a terminal in the repo, copy the exact command. |
 | **Guarded tasks** | `confirm = "hold"` makes a task fire only after a 1.2 second hold, of its tile, its letter or a row of its variants. `confirm = "type"` asks you to type its name. The daemon refuses anyone who did neither: `yard run` asks in a terminal and, without one, wants `--confirm <id>`. For deploys that drop users. |
-| **Keyboard** | Open it with a keybind and every tile has a letter. Two keystrokes run anything. `/` filters across all tabs, ranked by how often and how recently you used each task. |
+| **Keyboard** | Open it with a keybind and every tile has a letter. Two keystrokes run anything. `/` filters every task, ranked by how often and how recently you used each task. |
 | **Survives restarts** | Every phase runs in a systemd transient unit. Restarting your bar or the daemon never kills a running app or dev server, and the daemon picks running tasks back up. |
 | **Runtime watch rules** | Regexes on a running task's output raise throttled notifications, for errors that only show up 20 minutes in. |
 | **The Shelf** | A dense list for tasks you rarely run, your installed CLI tools with their descriptions, and your compositor key binds. Stale tasks get a quiet suggestion to move there. |
@@ -255,7 +256,7 @@ without a description runs, so the Shelf shows only its dispatcher, such as
 ```toml
 scan = ["~/code/*"]
 
-[[tab]]
+[[tab]]                # a chip on the Tasks tab
 name = "Projects"
 tags = ["projects"]
 ```
@@ -346,7 +347,8 @@ Switchyard tasks to a repo.
 | <kbd>Shift</kbd> + letter | its variants | |
 | <kbd>/</kbd> | filter | |
 | arrows, <kbd>Enter</kbd> | move, run the selected tile | scroll |
-| <kbd>Tab</kbd>, <kbd>1</kbd>-<kbd>9</kbd> | switch tabs (<kbd>1</kbd> is the Overview) | switch tabs |
+| <kbd>Tab</kbd>, <kbd>1</kbd>-<kbd>5</kbd> | switch tabs (<kbd>1</kbd> Overview, <kbd>2</kbd> Tasks) | switch tabs |
+| <kbd>[</kbd> <kbd>]</kbd> | the chip before or after | |
 | <kbd>ctrl</kbd>+<kbd>l</kbd> | main line: train or timeline | |
 | <kbd>y</kbd> | | copy the error with context |
 | <kbd>ctrl</kbd>+<kbd>c</kbd> | | copy the selected text |

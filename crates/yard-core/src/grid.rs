@@ -1,7 +1,7 @@
 //! The grid both boards draw: which tiles, in what order, with which letters,
 //! and how the selection moves over them.
 
-use crate::model::{Phase, Snapshot, TabView, TaskView};
+use crate::model::{Phase, Snapshot, TaskView};
 use crate::search::{floor, score};
 use std::cmp::Ordering;
 
@@ -15,17 +15,80 @@ pub fn is_exec(t: &TaskView) -> bool {
     t.id.starts_with("exec.")
 }
 
-pub fn in_tab(t: &TaskView, tab: &TabView) -> bool {
-    !t.shelf && (tab.tags.is_empty() || t.tags.iter().any(|g| tab.tags.contains(g)))
+/// One chip on the Tasks tab: a `[[tab]]`, or a tag no `[[tab]]` covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chip {
+    pub name: String,
+    pub tags: Vec<String>,
+    /// From a `[[tab]]`; the others are tags of their own.
+    pub configured: bool,
+    pub count: usize,
+    pub failed: usize,
 }
 
-/// A tab's tiles: pinned ones in place, the rest by name, and passing execs
-/// after them all so they take no other tile's letter.
-pub fn tab_order(s: &Snapshot, tab: usize) -> Vec<&TaskView> {
-    let tab = s.tabs.get(tab).or_else(|| s.tabs.first());
-    let mut list: Vec<&TaskView> = s.tasks.iter().filter(|t| tab.is_none_or(|tab| in_tab(t, tab))).collect();
+impl Chip {
+    fn has(&self, t: &TaskView) -> bool {
+        !t.shelf && t.tags.iter().any(|g| self.tags.contains(g))
+    }
+
+    /// What a screen reader says for it.
+    pub fn spoken(&self) -> String {
+        TabLabel { name: self.name.clone(), count: self.count, failed: self.failed }.spoken()
+    }
+}
+
+/// The Tasks tab's chips: each `[[tab]]` with tags, in the order written,
+/// then each tag of a task on the board that none of them covers, by name.
+/// Execs come and go, so their tags make no chips. A `[[tab]]` without tags
+/// is everything, which the "All" chip already is.
+pub fn chips(s: &Snapshot) -> Vec<Chip> {
+    let mut v: Vec<Chip> = s
+        .tabs
+        .iter()
+        .filter(|t| !t.tags.is_empty())
+        .map(|t| Chip { name: t.name.clone(), tags: t.tags.clone(), configured: true, count: 0, failed: 0 })
+        .collect();
+    let mut loose: Vec<&String> = s
+        .tasks
+        .iter()
+        .filter(|t| !t.shelf && !is_exec(t))
+        .flat_map(|t| &t.tags)
+        .filter(|g| !v.iter().any(|c| c.tags.contains(g)))
+        .collect();
+    loose.sort();
+    loose.dedup();
+    v.extend(loose.into_iter().map(|g| Chip { name: g.clone(), tags: vec![g.clone()], configured: false, count: 0, failed: 0 }));
+    for c in &mut v {
+        c.count = s.tasks.iter().filter(|t| c.has(t)).count();
+        c.failed = failed(s.tasks.iter().filter(|t| c.has(t)));
+    }
+    v
+}
+
+/// The chip a board starts on: the first `[[tab]]`, as the first tab was;
+/// none ("All") without one.
+pub fn first_chip(chips: &[Chip]) -> Option<String> {
+    chips.iter().find(|c| c.configured).map(|c| c.name.clone())
+}
+
+/// The tiles under the chips picked by name (none picked: every task off
+/// the Shelf): pinned ones in place, the rest by name, and passing execs
+/// after them all so they take no other tile's letter. A name no chip has
+/// any more counts as none.
+pub fn chip_order<'a>(s: &'a Snapshot, chips: &[Chip], picked: &[String]) -> Vec<&'a TaskView> {
+    let on: Vec<&Chip> = chips.iter().filter(|c| picked.contains(&c.name)).collect();
+    let mut list: Vec<&TaskView> = s.tasks.iter().filter(|t| !t.shelf && (on.is_empty() || on.iter().any(|c| c.has(t)))).collect();
     list.sort_by_cached_key(|t| (is_exec(t), t.pin.is_none(), t.pin.unwrap_or(0), t.label.to_lowercase(), t.id.clone()));
     list
+}
+
+/// `[` and `]`: from the chips picked to the one before or after, through
+/// "All" (`None`) at the start of the row.
+pub fn step_chip(chips: &[Chip], picked: &[String], by: i32) -> Option<String> {
+    let n = chips.len() as i32 + 1;
+    let at = picked.first().and_then(|p| chips.iter().position(|c| &c.name == p)).map(|i| i as i32 + 1).unwrap_or(0);
+    let next = (at + by).rem_euclid(n);
+    (next > 0).then(|| chips[next as usize - 1].name.clone())
 }
 
 /// The tiles a filter leaves, across tabs, best match first. Equal matches
@@ -82,17 +145,16 @@ impl TabLabel {
     }
 }
 
-/// The tab row: Overview, the configured tabs, History, Inspection when
-/// configured, then Shelf (`tools`: how many tools it lists besides its
-/// tasks). Overview counts what needs you, its failures in red.
+/// The tab row: Overview, Tasks, History, Inspection when configured, then
+/// Shelf (`tools`: how many tools it lists besides its tasks). Overview
+/// counts what needs you, its failures in red; Tasks every task off the
+/// Shelf.
 pub fn tab_labels(s: &Snapshot, tools: usize, now: f64) -> Vec<TabLabel> {
     let needs = crate::overview::needs(s, now);
     let red = needs.iter().filter(|n| n.kind == crate::overview::NeedKind::Failed).count();
     let mut v = vec![TabLabel { name: "Overview".into(), count: needs.len(), failed: red }];
-    v.extend(s.tabs.iter().map(|tab| {
-        let of = || s.tasks.iter().filter(|t| in_tab(t, tab));
-        TabLabel { name: tab.name.clone(), count: of().count(), failed: failed(of()) }
-    }));
+    let board = || s.tasks.iter().filter(|t| !t.shelf);
+    v.push(TabLabel { name: "Tasks".into(), count: board().count(), failed: failed(board()) });
     v.push(TabLabel { name: "History".into(), count: 0, failed: 0 });
     if let Some(i) = &s.inspection {
         v.push(TabLabel { name: "Inspection".into(), count: i.act, failed: 0 });
@@ -146,6 +208,7 @@ pub fn reveal(value: f64, page: f64, top: f64, bottom: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::TabView;
 
     fn task(id: &str, pin: Option<i64>) -> TaskView {
         TaskView { id: id.into(), label: id.into(), pin, ..Default::default() }
@@ -162,9 +225,9 @@ mod tests {
     #[test]
     fn execs_take_no_tile_s_letter() {
         let mut s = snap(vec![task("web", None), task("api", Some(1))]);
-        let before: Vec<String> = ids(tab_order(&s, 0)).into_iter().map(String::from).collect();
+        let before: Vec<String> = ids(chip_order(&s, &[], &[])).into_iter().map(String::from).collect();
         s.tasks.push(task("exec.app.make-test", None));
-        let after = ids(tab_order(&s, 0));
+        let after = ids(chip_order(&s, &[], &[]));
         assert_eq!(after[..2], before[..]);
         assert_eq!(after[2], "exec.app.make-test");
         assert_eq!(ids(search_order(&s, "e")).last(), Some(&"exec.app.make-test"));
@@ -189,9 +252,66 @@ mod tests {
         ]);
         let l = tab_labels(&s, 2, 0.0);
         assert_eq!(l[0], TabLabel { name: "Overview".into(), count: 3, failed: 3 });
-        assert_eq!(l[1], TabLabel { name: "All".into(), count: 3, failed: 2 });
-        assert_eq!(l[1].spoken(), "All, 3, 2 failed");
+        assert_eq!(l[1], TabLabel { name: "Tasks".into(), count: 3, failed: 2 });
+        assert_eq!(l[1].spoken(), "Tasks, 3, 2 failed");
         assert_eq!((l[3].name.as_str(), l[3].count, l[3].failed), ("Shelf", 3, 1));
+    }
+
+    fn tagged(id: &str, tags: &[&str]) -> TaskView {
+        TaskView { tags: tags.iter().map(|t| t.to_string()).collect(), ..task(id, None) }
+    }
+
+    fn tabbed(tasks: Vec<TaskView>) -> Snapshot {
+        let tab = |n: &str, tags: &[&str]| TabView { name: n.into(), tags: tags.iter().map(|t| t.to_string()).collect() };
+        Snapshot {
+            tasks,
+            tabs: vec![tab("Games", &["games"]), tab("Ships", &["deploy", "release"]), tab("All", &[])],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn chips_are_the_tabs_then_the_tags_they_miss() {
+        let s = tabbed(vec![
+            tagged("kepler", &["games"]),
+            TaskView { phase: Phase::Failed, ..tagged("pachinko", &["games", "deploy"]) },
+            tagged("site", &["release", "work"]),
+            tagged("wallpaper", &["desk"]),
+            TaskView { shelf: true, ..tagged("old", &["attic"]) },
+            tagged("exec.x.y", &["exec"]),
+        ]);
+        let c = chips(&s);
+        let got: Vec<(&str, bool, usize, usize)> = c.iter().map(|c| (c.name.as_str(), c.configured, c.count, c.failed)).collect();
+        assert_eq!(got, [("Games", true, 2, 1), ("Ships", true, 2, 1), ("desk", false, 1, 0), ("work", false, 1, 0)]);
+        assert_eq!(c[0].spoken(), "Games, 2, 1 failed");
+        assert_eq!(first_chip(&c).as_deref(), Some("Games"));
+        // Without tabs, every tag is a chip and the board starts on All.
+        let bare = snap(vec![tagged("a", &["games"]), tagged("b", &["deploy"])]);
+        let c = chips(&bare);
+        assert_eq!(c.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["deploy", "games"]);
+        assert_eq!(first_chip(&c), None);
+    }
+
+    #[test]
+    fn picked_chips_add_up() {
+        let s = tabbed(vec![
+            tagged("kepler", &["games"]),
+            tagged("site", &["release"]),
+            tagged("wallpaper", &["desk"]),
+            TaskView { shelf: true, ..tagged("old", &["games"]) },
+        ]);
+        let c = chips(&s);
+        let pick = |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+        assert_eq!(ids(chip_order(&s, &c, &pick(&["Games"]))), ["kepler"]);
+        assert_eq!(ids(chip_order(&s, &c, &pick(&["Games", "desk"]))), ["kepler", "wallpaper"]);
+        assert_eq!(ids(chip_order(&s, &c, &[])), ["kepler", "site", "wallpaper"]);
+        // A chip that went away picks nothing, which is everything.
+        assert_eq!(ids(chip_order(&s, &c, &pick(&["gone"]))).len(), 3);
+        // [ and ] walk the row through All.
+        assert_eq!(step_chip(&c, &pick(&["Games"]), 1).as_deref(), Some("Ships"));
+        assert_eq!(step_chip(&c, &pick(&["Games"]), -1), None);
+        assert_eq!(step_chip(&c, &[], -1).as_deref(), Some("desk"));
+        assert_eq!(step_chip(&c, &pick(&["desk"]), 1), None);
     }
 
     #[test]

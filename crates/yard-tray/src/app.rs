@@ -45,7 +45,7 @@ enum Mode {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum TabKind {
     Overview,
-    Grid(usize),
+    Tasks,
     History,
     Inspection,
     Shelf,
@@ -130,7 +130,9 @@ pub struct App {
     win_size: egui::Vec2,
     anchor: Option<Anchor>,
     mode: Mode,
-    tab: usize,
+    /// The chips picked on the Tasks tab, by name; none is "All". Unset
+    /// until the first snapshot says which chip comes first.
+    picked: Option<Vec<String>>,
     filter: String,
     focus_filter: bool,
     /// The selected tile's task.
@@ -241,6 +243,8 @@ fn translate(k: Key, shift: bool) -> keys::Key {
         Key::Space => keys::Key::Space,
         Key::Backspace => keys::Key::Backspace,
         Key::Slash => keys::Key::Char('/'),
+        Key::OpenBracket => keys::Key::Char('['),
+        Key::CloseBracket => keys::Key::Char(']'),
         Key::Colon => keys::Key::Char(':'),
         Key::Semicolon if shift => keys::Key::Char(':'),
         k => {
@@ -288,7 +292,7 @@ impl App {
             win_size: vec2(WIDTH, 200.0),
             anchor: None,
             mode: Mode::Overview,
-            tab: 0,
+            picked: None,
             filter: String::new(),
             focus_filter: false,
             selected: None,
@@ -530,7 +534,13 @@ impl App {
 
     fn visible_tasks(&self) -> Vec<TaskView> {
         let Some(s) = self.snap.as_ref() else { return vec![] };
-        let list = if self.filter.is_empty() { grid::tab_order(s, self.tab) } else { grid::search_order(s, &self.filter) };
+        let list = if self.filter.is_empty() {
+            let chips = grid::chips(s);
+            let picked = self.picked.clone().unwrap_or_else(|| grid::first_chip(&chips).into_iter().collect());
+            grid::chip_order(s, &chips, &picked)
+        } else {
+            grid::search_order(s, &self.filter)
+        };
         list.into_iter().cloned().collect()
     }
 
@@ -586,7 +596,7 @@ impl App {
     fn tab_kinds(&self) -> Vec<TabKind> {
         let Some(s) = self.snap.as_ref() else { return vec![] };
         let mut v = vec![TabKind::Overview];
-        v.extend((0..s.tabs.len()).map(TabKind::Grid));
+        v.push(TabKind::Tasks);
         v.push(TabKind::History);
         if s.inspection.is_some() {
             v.push(TabKind::Inspection);
@@ -601,7 +611,7 @@ impl App {
             Mode::Shelf => TabKind::Shelf,
             Mode::History | Mode::Strip(_) => TabKind::History,
             Mode::Inspection => TabKind::Inspection,
-            _ => TabKind::Grid(self.tab),
+            _ => TabKind::Tasks,
         }
     }
 
@@ -668,8 +678,7 @@ impl App {
                     }
                 }
             });
-        } else if let TabKind::Grid(i) = kind {
-            self.tab = i;
+        } else if kind == TabKind::Tasks {
             self.set_mode(Mode::Grid);
             self.shown_at = Instant::now() - Duration::from_millis(60);
         }
@@ -1217,6 +1226,14 @@ impl App {
                 self.select_tab(if act == Act::PrevTab { (cur + n - 1) % n } else { (cur + 1) % n });
             }
             Act::Tab(i) => self.select_tab(i),
+            Act::Chip(by) => {
+                if let Some(s) = self.snap.as_ref() {
+                    let chips = grid::chips(s);
+                    let picked = self.picked.clone().unwrap_or_else(|| grid::first_chip(&chips).into_iter().collect());
+                    let next = grid::step_chip(&chips, &picked, by);
+                    self.pick_chip(next, false);
+                }
+            }
             Act::Move(m) => {
                 if let Some(i) = grid::step(self.selected_pos(), self.order.len(), self.cols, m) {
                     self.select(i);
@@ -1472,7 +1489,97 @@ impl App {
         }
     }
 
+    /// Picks a chip (`None`: All); with `add`, adds it to those picked, or
+    /// takes it away again.
+    fn pick_chip(&mut self, name: Option<String>, add: bool) {
+        let first = self.snap.as_ref().and_then(|s| grid::first_chip(&grid::chips(s)));
+        let p = self.picked.get_or_insert_with(|| first.into_iter().collect());
+        match name {
+            None => p.clear(),
+            Some(n) if add => {
+                if let Some(i) = p.iter().position(|x| *x == n) {
+                    p.remove(i);
+                } else {
+                    p.push(n);
+                }
+            }
+            Some(n) => *p = vec![n],
+        }
+        self.selected = None;
+        self.shown_at = Instant::now() - Duration::from_millis(60);
+    }
+
+    /// The Tasks tab's chips: "All", each `[[tab]]`, then loose tags,
+    /// dashed. Shift+click adds one to those picked.
+    fn chips(&mut self, ui: &mut egui::Ui) {
+        if !self.filter.is_empty() {
+            return;
+        }
+        let Some(s) = self.snap.as_ref() else { return };
+        let chips = grid::chips(s);
+        if chips.is_empty() {
+            return;
+        }
+        let board = || s.tasks.iter().filter(|t| !t.shelf);
+        let all = grid::Chip { name: "All".into(), tags: vec![], configured: true, count: board().count(), failed: grid::failed(board()) };
+        let picked = self.picked.clone().unwrap_or_else(|| grid::first_chip(&chips).into_iter().collect());
+        let mut clicked = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for (c, name) in std::iter::once((&all, None)).chain(chips.iter().map(|c| (c, Some(c.name.clone())))) {
+                let on = match &name {
+                    None => picked.is_empty(),
+                    Some(n) => picked.contains(n),
+                };
+                let text = ui.painter().layout_no_wrap(c.name.clone(), mono(12.0), if on { BRIGHT } else { DIM });
+                let count = ui.painter().layout_no_wrap(if c.count > 0 { c.count.to_string() } else { String::new() }, mono(12.0), IDLE);
+                let bang = ui.painter().layout_no_wrap(if c.failed > 0 { "!".into() } else { String::new() }, mono(12.0), STOP);
+                let gap = |g: &std::sync::Arc<egui::Galley>| if g.size().x > 0.0 { g.size().x + 5.0 } else { 0.0 };
+                let size = vec2(20.0 + text.size().x + gap(&count) + gap(&bang), 22.0);
+                let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, c.spoken()));
+                let p = ui.painter();
+                let stroke = if on || resp.hovered() { ACCENT } else { BORDER };
+                if on {
+                    p.rect_filled(rect, CornerRadius::same(11), ACCENT.gamma_multiply(0.16));
+                }
+                if c.configured {
+                    p.rect_stroke(rect, CornerRadius::same(11), Stroke::new(1.0, stroke), StrokeKind::Inside);
+                } else {
+                    // A tag of its own, with no [[tab]]: a faint edge, dashed
+                    // along its straight sides.
+                    let r = rect.shrink(0.5);
+                    let top = [r.left_top() + vec2(10.0, 0.0), r.right_top() - vec2(10.0, 0.0)];
+                    let bottom = [r.left_bottom() + vec2(10.0, 0.0), r.right_bottom() - vec2(10.0, 0.0)];
+                    for line in [top, bottom] {
+                        p.extend(egui::Shape::dashed_line(&line, Stroke::new(1.0, stroke), 3.0, 2.0));
+                    }
+                    p.rect_stroke(rect, CornerRadius::same(11), Stroke::new(1.0, stroke.gamma_multiply(0.35)), StrokeKind::Inside);
+                }
+                let mut x = rect.left() + 10.0;
+                let y = rect.center().y;
+                let w = text.size().x;
+                p.galley(pos2(x, y - text.size().y / 2.0), text, if on { BRIGHT } else { DIM });
+                x += w + 5.0;
+                let cw = count.size().x;
+                p.galley(pos2(x, y - count.size().y / 2.0), count, IDLE);
+                x += if cw > 0.0 { cw + 5.0 } else { 0.0 };
+                p.galley(pos2(x, y - bang.size().y / 2.0), bang, STOP);
+                if resp.clicked() {
+                    clicked = Some((name.clone(), ui.input(|i| i.modifiers.shift)));
+                }
+            }
+        });
+        if let Some((name, shift)) = clicked {
+            self.pick_chip(name, shift);
+        }
+    }
+
     fn grid(&mut self, ui: &mut egui::Ui, max_h: f32) {
+        if self.picked.is_none() {
+            self.picked = self.snap.as_ref().map(|s| grid::first_chip(&grid::chips(s)).into_iter().collect());
+        }
+        self.chips(ui);
         let list = self.visible_tasks();
         let ids: Vec<String> = list.iter().map(|t| t.id.clone()).collect();
         // The selection follows its task. A filter always has one, so Enter
@@ -1488,7 +1595,7 @@ impl App {
             } else if self.snap.as_ref().is_none_or(|s| s.tasks.is_empty()) {
                 "No tasks yet.\nAdd `scan` paths to your config, or run `yard add` in a repo.".to_string()
             } else {
-                "Nothing on this tab.".to_string()
+                "No task has this tag.".to_string()
             };
             ui.add_space(30.0);
             ui.vertical_centered(|ui| ui.label(egui::RichText::new(msg).color(DIM)));

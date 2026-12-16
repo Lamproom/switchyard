@@ -102,6 +102,26 @@ levelbar.meter.job-bar trough, levelbar.meter.job-bar block { min-height: 2px; }
 .tile.target-behind:not(.selected) { border-color: alpha(@ba_caution, 0.7); }
 .tile.target-failed:not(.selected) { border-color: alpha(@ba_stop, 0.7); }
 
+/* ---- chips ---- */
+/* The Tasks tab's tags: one picked, or several with shift. */
+.chips button.chip {
+  background: transparent;
+  border: 1px solid @ba_border;
+  border-radius: 999px;
+  padding: 1px 10px;
+  min-height: 0;
+  box-shadow: none;
+  color: @ba_dim;
+  font-size: 12px;
+}
+.chips button.chip:hover { border-color: @ba_accent; color: @ba_fg; }
+.chips button.chip.on { background: alpha(@ba_accent, 0.16); border-color: @ba_accent; color: @ba_bright; }
+.chips button.chip.loose { border-style: dashed; }
+.chips .chip-count { color: @ba_idle; }
+.chips button.chip.on .chip-count { color: @ba_fg; }
+.chips .chip-failed { color: @ba_stop; font-weight: bold; }
+.chips flowboxchild { padding: 0; }
+
 /* ---- overview ---- */
 /* What needs you: a row per red task, missed run or unapproved schedule. */
 .need {

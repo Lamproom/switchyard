@@ -55,6 +55,7 @@ tour; this is the spec.
 | Overview | The tab the board opens on: the whole main line, what needs you, the next scheduled runs and the pinned tasks. |
 | Strip | One task's runs as bars, in History. (Also the row of recent tasks, and the main line above the tiles.) |
 | Shelf | A dense list for tasks you rarely run, CLI tools and key binds. |
+| Chip | A tag filter on the Tasks tab: a `[[tab]]`, or a tag no `[[tab]]` covers. |
 | Inspection | The optional tab with one row per repo under `inspection.roots`. |
 | Finding | One thing a repo needs from you, from one rule, at one severity: `act`, `tidy` or `info`. |
 | Family | A group of rules that read the same source: git, house rules, releases, disk, custom checks, forge. |
@@ -414,7 +415,7 @@ problem on the board.
   need root, so for them the board says the command instead. Switchyard never
   edits, enables or disables a unit.
 - **One tab.** `[[timer]]` tiles default to the tag `scheduled`, the one
-  `yard adopt cron` writes, so everything that runs on its own shares a tab;
+  `yard adopt cron` writes, so everything that runs on its own shares a chip;
   a `systemd` badge marks the ones Switchyard only watches.
 
 ### Hooks
@@ -527,6 +528,17 @@ words (`status`) and log reading (`logtail`). Their colors are bar-anchor's
   what needs you, with the red "!" while any of it failed. A log opened
   from the Overview goes back to it. `yard_core::overview` decides what both
   boards list.
+- **Tasks.** The second tab holds the tiles, under a row of chips: "All",
+  each `[[tab]]` with tags in the order written, then each tag of a task on
+  the board that no `[[tab]]` covers, by name and dashed (a passing exec's
+  tags make none). A click picks one chip, Shift+click adds one or takes it
+  away again, so Games and Checks show together; `[` and `]` step through
+  the row. Each chip counts its tasks and carries the red "!" while one of
+  them failed. The board starts on the first `[[tab]]`'s chip (on All with
+  none) and keeps what was picked while it runs. The chips wrap onto a
+  second line rather than scroll, and give way to the filter, which
+  searches every task. `yard_core::grid::chips` decides the row for both
+  boards.
 - **Disconnected.** When the daemon's socket closes the board stays up with a
   banner, dims what it last heard and refuses to run anything until it is
   connected again. A hold in progress ends. A line under the tabs (on the
@@ -1125,7 +1137,7 @@ max_height = 0.8      # how much of the monitor's height the panel may take
 gap = 8               # pixels between the bar and the panel
 open_on = "overview"  # or "last": the tab it was left on
 
-[[tab]]
+[[tab]]                  # a chip on the Tasks tab
 name = "Games"
 tags = ["games"]
 
@@ -1185,9 +1197,9 @@ big_output = "5G"     # build output size that counts as a finding
 foreign_author = "act"
 ```
 
-Overview comes first. When no `[[tab]]` is configured there is one task
-tab, "All". History follows the task tabs, then Inspection when configured,
-Shelf last.
+The tab row is fixed: Overview, Tasks, History, Inspection when
+configured, Shelf. Each `[[tab]]` is a chip on the Tasks tab, in the order
+written; one with no tags is everything, which the "All" chip always is.
 
 A command run after every finished run; see Hooks:
 
@@ -1221,7 +1233,7 @@ label = "lanternfall"                 # tile name; defaults to the id
 description = "Boot.tscn"             # tile subtitle
 dir = "."                             # relative to this file
 tags = ["games"]
-pin = 1                               # fixed position on its tabs
+pin = 1                               # fixed position among its tiles, and a letter on the Overview
 heavy = true                          # build takes the main line
 mem = "12G"                           # MemoryMax for the build unit
 idle_cpu = true                       # CPUWeight=idle + nice for the build unit
@@ -1359,15 +1371,15 @@ resolve against the task directory.
   because of use.
 - A `yard exec` run's tile comes after every configured task's, so it takes no
   other tile's letter while it is there.
-- A tab counts its tasks and marks one holding a failure with a red "!"
-  ("5 !"; the tray board still counts them, "5 ✕1"). The Overview counts
-  what needs you.
+- A tab or chip counts its tasks and marks one holding a failure with a red
+  "!" ("5 !"; the tray board's tabs still count them, "5 ✕1"). The
+  Overview counts what needs you.
 - The Overview's letters go to the pinned tasks, in `pin` order.
 - The recent strip shows the five most recently run tasks that are not pinned
-  on the current tab.
+  under the chips picked.
 - Search ranks by frecency: each run adds weight that halves every 7 days.
 - Unpinned, unscheduled tasks unused for `shelf.stale_days` are stale: they keep
-  their place on their tabs, dimmed and with a quiet "Shelf?" hint, and the
+  their place among the tiles, dimmed and with a quiet "Shelf?" hint, and the
   Shelf lists them too. Moving one there is explicit (variants menu),
   remembered in `state.json`, and reversible.
 
@@ -1454,10 +1466,11 @@ on any repo. The CLI has `yard inspect [repo] [--tag <tag>] [--json]
 | Overview | Shift + hint | open that pinned task's variants |
 | Grid | letter hint | run that tile (hold it for guarded tasks) |
 | Grid | Shift + hint | open that tile's variants |
+| Grid | `[`, `]` | the chip before or after (through All) |
 | Grid | arrows, Enter | move, run the selected tile (hold Enter for guarded tasks) |
 | Grid | Space | variants for the selected tile |
 | Every tab | `/` | filter (not in a task's strip) |
-| Every tab | Tab, Shift+Tab, 1-9 | switch tabs, 1 the Overview (Tab from the filter and a menu too; 1-9 in a log too) |
+| Every tab | Tab, Shift+Tab, 1-5 | switch tabs: 1 Overview, 2 Tasks, then History, Inspection (when configured) and Shelf (Tab from the filter and a menu too; digits in a log too) |
 | Filter | Enter | what Enter does on the tab: run the outlined tile or Shelf row, open the selected episode or repo |
 | Filter | Down | leave the filter for the tab (in the Shelf: move) |
 | Menu | arrows or `j` `k`, Enter | move, choose; hold Enter (or the row's own key, or the mouse on it) for a guarded row |

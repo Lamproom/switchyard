@@ -110,6 +110,8 @@ pub enum Act {
     PrevTab,
     /// 0-based.
     Tab(usize),
+    /// `[` and `]` on the Tasks tab: the chip before or after.
+    Chip(i32),
     Move(Move),
     RunSelected,
     MenuSelected,
@@ -283,6 +285,8 @@ fn page(ctx: Ctx, key: Key, mods: Mods) -> Act {
             Key::Enter => Act::RunSelected,
             Key::Space => Act::MenuSelected,
             Key::Char('/') => Act::FocusFilter,
+            Key::Char('[') => Act::Chip(-1),
+            Key::Char(']') => Act::Chip(1),
             Key::Char(c) if c.is_alphabetic() && mods.shift => Act::HintMenu(c),
             Key::Char(c) if c.is_alphabetic() => Act::Hint(c),
             _ => tab_key.unwrap_or(Act::Nothing),
@@ -335,10 +339,16 @@ impl Guard {
 pub fn footer_hints(page: Page, line: bool) -> &'static [(&'static str, &'static str)] {
     match page {
         Page::Overview => &[("a-z", "run pinned"), ("shift", "variants"), ("/", "filter"), ("tab", "next"), ("esc", "close")],
-        Page::Grid if line => {
-            &[("a-z", "run"), ("shift", "variants"), ("/", "filter"), ("^l", "line view"), ("tab", "next"), ("esc", "close")]
-        }
-        Page::Grid => &[("a-z", "run"), ("shift", "variants"), ("/", "filter"), ("tab", "next"), ("esc", "close")],
+        Page::Grid if line => &[
+            ("a-z", "run"),
+            ("shift", "variants"),
+            ("[ ]", "chips"),
+            ("/", "filter"),
+            ("^l", "line view"),
+            ("tab", "next"),
+            ("esc", "close"),
+        ],
+        Page::Grid => &[("a-z", "run"), ("shift", "variants"), ("[ ]", "chips"), ("/", "filter"), ("tab", "next"), ("esc", "close")],
         Page::Log => &[],
         Page::Shelf => &[("↑↓", "move"), ("↵", "run"), ("shift ↵", "man page"), ("", "type to filter"), ("tab", "next"), ("esc", "close")],
         Page::History => &[("↑↓", "move"), ("↵", "expand"), ("o", "open runs"), ("/", "filter"), ("tab", "next"), ("esc", "close")],
@@ -521,6 +531,14 @@ mod tests {
     }
 
     #[test]
+    fn brackets_step_through_the_chips() {
+        assert_eq!(press(Page::Grid, Key::Char('['), PLAIN), Act::Chip(-1));
+        assert_eq!(press(Page::Grid, Key::Char(']'), PLAIN), Act::Chip(1));
+        assert_eq!(press(Page::Overview, Key::Char(']'), PLAIN), Act::Nothing);
+        assert_eq!(act(on(Page::Grid, Focus::Filter), Key::Char(']'), PLAIN, true), Act::Text);
+    }
+
+    #[test]
     fn the_overview_runs_pinned_tasks_by_letter() {
         assert_eq!(press(Page::Overview, Key::Char('a'), PLAIN), Act::Hint('a'));
         assert_eq!(press(Page::Overview, Key::Char('a'), SHIFT), Act::HintMenu('a'));
@@ -548,7 +566,7 @@ mod tests {
             "hold ↵ to run   1-9 pick   s star   esc back"
         );
         assert!(!footer(Page::Shelf, true).contains("m man"));
-        assert_eq!(footer(Page::Grid, false), "a-z run   shift variants   / filter   tab next   esc close");
+        assert_eq!(footer(Page::Grid, false), "a-z run   shift variants   [ ] chips   / filter   tab next   esc close");
         assert_eq!(footer(Page::Shelf, false), "↑↓ move   ↵ run   shift ↵ man page   type to filter   tab next   esc close");
     }
 }

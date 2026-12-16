@@ -61,7 +61,7 @@ enum Mode {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TabKind {
     Overview,
-    Grid(usize),
+    Tasks,
     History,
     Inspection,
     Shelf,
@@ -167,7 +167,12 @@ pub struct Board {
     snap: RefCell<Option<Snapshot>>,
     tiles: RefCell<HashMap<String, Rc<Tile>>>,
     order: RefCell<Vec<String>>,
-    tab: Cell<usize>,
+    /// The chips picked on the Tasks tab, by name; none is "All". Unset
+    /// until the first snapshot says which chip comes first.
+    picked: RefCell<Option<Vec<String>>>,
+    chips: gtk::FlowBox,
+    /// What the chip row shows, so it is rebuilt only when that changes.
+    chips_shown: RefCell<Vec<String>>,
     mode: RefCell<Mode>,
     /// The selected tile's task.
     selected: RefCell<Option<String>>,
@@ -233,6 +238,22 @@ impl Board {
         grid_scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
         grid_scroller.set_propagate_natural_height(true);
         grid_scroller.set_max_content_height(560);
+        // The Tasks tab's chips, above its tiles: they wrap, never scroll.
+        let chips = gtk::FlowBox::new();
+        chips.add_css_class("chips");
+        chips.set_selection_mode(gtk::SelectionMode::None);
+        chips.set_column_spacing(6);
+        chips.set_row_spacing(6);
+        chips.set_max_children_per_line(12);
+        chips.set_homogeneous(false);
+        // Each chip as wide as its words, not a share of the row.
+        chips.set_halign(gtk::Align::Start);
+        chips.set_focusable(false);
+        chips.set_accessible_role(gtk::AccessibleRole::Group);
+        chips.update_property(&[gtk::accessible::Property::Label("Tags")]);
+        let grid_page = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        grid_page.append(&chips);
+        grid_page.append(&grid_scroller);
 
         let log = LogView::new();
 
@@ -251,7 +272,7 @@ impl Board {
         stack.set_transition_duration(if animations_enabled() { 220 } else { 0 });
         stack.set_vhomogeneous(false);
         stack.set_interpolate_size(true);
-        stack.add_named(&grid_scroller, Some("grid"));
+        stack.add_named(&grid_page, Some("grid"));
         stack.add_named(&log.root, Some("log"));
         stack.add_named(&shelf_scroller, Some("shelf"));
         let history = crate::historyview::HistoryView::new();
@@ -334,7 +355,9 @@ impl Board {
             snap: RefCell::new(None),
             tiles: RefCell::new(HashMap::new()),
             order: RefCell::new(vec![]),
-            tab: Cell::new(0),
+            picked: RefCell::new(None),
+            chips,
+            chips_shown: RefCell::new(vec![]),
             mode: RefCell::new(Mode::Grid),
             selected: RefCell::new(None),
             hints: RefCell::new(vec![]),
@@ -888,7 +911,7 @@ impl Board {
         let snap = self.snap.borrow();
         let Some(s) = snap.as_ref() else { return vec![] };
         let mut v = vec![TabKind::Overview];
-        v.extend((0..s.tabs.len()).map(TabKind::Grid));
+        v.push(TabKind::Tasks);
         v.push(TabKind::History);
         if s.inspection.is_some() {
             v.push(TabKind::Inspection);
@@ -903,7 +926,7 @@ impl Board {
             Mode::Shelf => TabKind::Shelf,
             Mode::History | Mode::Strip(_) => TabKind::History,
             Mode::Inspection => TabKind::Inspection,
-            _ => TabKind::Grid(self.tab.get()),
+            _ => TabKind::Tasks,
         }
     }
 
@@ -931,8 +954,7 @@ impl Board {
                 }
             });
             self.render_shelf();
-        } else if let TabKind::Grid(i) = kind {
-            self.tab.set(i);
+        } else if kind == TabKind::Tasks {
             *self.selected.borrow_mut() = None;
             self.set_mode(Mode::Grid);
             *self.order.borrow_mut() = vec![];
@@ -977,7 +999,13 @@ impl Board {
         let snap = self.snap.borrow();
         let Some(s) = snap.as_ref() else { return vec![] };
         let q = self.search.text().to_string();
-        let list = if q.is_empty() { grid::tab_order(s, self.tab.get()) } else { grid::search_order(s, &q) };
+        let list = if q.is_empty() {
+            let chips = grid::chips(s);
+            let picked = self.picked.borrow_mut().get_or_insert_with(|| grid::first_chip(&chips).into_iter().collect()).clone();
+            grid::chip_order(s, &chips, &picked)
+        } else {
+            grid::search_order(s, &q)
+        };
         list.into_iter().cloned().collect()
     }
 
@@ -1048,7 +1076,99 @@ impl Board {
         t.root.add_controller(click);
     }
 
+    /// The Tasks tab's chips: "All", each `[[tab]]`, then loose tags. Hidden
+    /// while a filter searches every task, or when there is nothing to pick.
+    fn render_chips(self: &Rc<Self>) {
+        let chips = match self.snap.borrow().as_ref() {
+            Some(s) => grid::chips(s),
+            None => return,
+        };
+        let picked = self.picked.borrow().clone().unwrap_or_default();
+        let (total, red) = self
+            .snap
+            .borrow()
+            .as_ref()
+            .map(|s| (s.tasks.iter().filter(|t| !t.shelf).count(), grid::failed(s.tasks.iter().filter(|t| !t.shelf))))
+            .unwrap_or((0, 0));
+        self.chips.set_visible(!chips.is_empty() && self.search.text().is_empty());
+        let mut key = vec![format!("All {total} {red} {}", picked.is_empty())];
+        key.extend(chips.iter().map(|c| format!("{} {} {} {} {}", c.name, c.count, c.failed, c.configured, picked.contains(&c.name))));
+        if *self.chips_shown.borrow() == key {
+            return;
+        }
+        *self.chips_shown.borrow_mut() = key;
+        while let Some(c) = self.chips.first_child() {
+            self.chips.remove(&c);
+        }
+        let all = grid::Chip { name: "All".into(), tags: vec![], configured: true, count: total, failed: red };
+        for (c, on, name) in std::iter::once((&all, picked.is_empty(), None))
+            .chain(chips.iter().map(|c| (c, picked.contains(&c.name), Some(c.name.clone()))))
+        {
+            let b = gtk::Button::new();
+            b.add_css_class("chip");
+            if on {
+                b.add_css_class("on");
+            }
+            if !c.configured {
+                b.add_css_class("loose");
+            }
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+            row.append(&widgets::label(&c.name, &["chip-name"]));
+            if c.count > 0 {
+                row.append(&widgets::label(&c.count.to_string(), &["chip-count"]));
+            }
+            if c.failed > 0 {
+                row.append(&widgets::label("!", &["chip-failed"]));
+            }
+            b.set_child(Some(&row));
+            b.set_focusable(false);
+            b.set_tooltip_text(Some(if name.is_some() { "shift+click adds it to the others" } else { "every task" }));
+            let pressed = if on { gtk::AccessibleTristate::True } else { gtk::AccessibleTristate::False };
+            b.update_state(&[gtk::accessible::State::Pressed(pressed)]);
+            b.update_property(&[gtk::accessible::Property::Label(&c.spoken())]);
+            let w = Rc::downgrade(self);
+            b.connect_clicked(move |b| {
+                let Some(board) = w.upgrade() else { return };
+                let shift = b
+                    .display()
+                    .default_seat()
+                    .and_then(|seat| seat.keyboard())
+                    .is_some_and(|k| k.modifier_state().contains(gdk::ModifierType::SHIFT_MASK));
+                board.pick_chip(name.clone(), shift);
+            });
+            self.chips.append(&b);
+            if let Some(fc) = b.parent() {
+                fc.set_focusable(false);
+            }
+        }
+    }
+
+    /// Picks a chip (`None`: All); with `add`, adds it to those picked, or
+    /// takes it away again.
+    fn pick_chip(self: &Rc<Self>, name: Option<String>, add: bool) {
+        {
+            let mut p = self.picked.borrow_mut();
+            let p = p.get_or_insert_with(Vec::new);
+            match name {
+                None => p.clear(),
+                Some(n) if add => {
+                    if let Some(i) = p.iter().position(|x| *x == n) {
+                        p.remove(i);
+                    } else {
+                        p.push(n);
+                    }
+                }
+                Some(n) => *p = vec![n],
+            }
+        }
+        *self.selected.borrow_mut() = None;
+        *self.order.borrow_mut() = vec![];
+        self.render_grid(true);
+        self.render_recent();
+    }
+
     fn render_grid(self: &Rc<Self>, animate: bool) {
+        self.render_chips();
         let list = self.visible_tasks();
         let ids: Vec<String> = list.iter().map(|t| t.id.clone()).collect();
         let now = now_corrected();
@@ -1102,7 +1222,7 @@ impl Board {
             } else if self.snap.borrow().as_ref().is_none_or(|s| s.tasks.is_empty()) {
                 "No tasks yet.\nAdd `scan` paths to ~/.config/switchyard/config.toml,\nor run `yard add` in a repo.".to_string()
             } else {
-                "Nothing on this tab.".to_string()
+                "No task has this tag.".to_string()
             };
             self.empty.set_text(&msg);
             self.empty.set_visible(true);
@@ -2090,6 +2210,14 @@ impl Board {
                 if let Some(kind) = widgets::step(&self.tab_kinds(), Some(self.current_tab()), by) {
                     self.select_tab(kind);
                 }
+            }
+            Act::Chip(by) => {
+                let next = {
+                    let snap = self.snap.borrow();
+                    let Some(s) = snap.as_ref() else { return };
+                    grid::step_chip(&grid::chips(s), &self.picked.borrow().clone().unwrap_or_default(), by)
+                };
+                self.pick_chip(next, false);
             }
             Act::Tab(i) => {
                 if let Some(kind) = self.tab_kinds().get(i).copied() {
