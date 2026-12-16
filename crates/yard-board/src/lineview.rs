@@ -2,7 +2,9 @@
 //! it clears, then one of two views. The train (the default) is a row of
 //! cars, the job on the line first and each waiting job after it. The
 //! timeline draws the last hour of heavy runs and the projected queue. A
-//! two-way switch in the header (or ctrl+l) flips between them.
+//! two-way switch in the header (or ctrl+l) flips between them. With places
+//! configured, the train is depots and the timeline one track per place
+//! (`depotview`).
 
 use crate::historyview::{BRIGHT, CAUTION, DIM, FG, FROST, GO, STOP};
 use bar_anchor::widgets::{self, set_status, Status};
@@ -22,7 +24,7 @@ const RIGHT_PAD: f64 = 44.0;
 /// The widest title that has to fit.
 const MAIN_LINE: &str = "Main line idle";
 
-type OpenFn = Rc<RefCell<Option<Box<dyn Fn(String)>>>>;
+pub(crate) type OpenFn = Rc<RefCell<Option<Box<dyn Fn(String)>>>>;
 
 struct CarW {
     root: gtk::Box,
@@ -43,6 +45,11 @@ pub struct LineView {
     tl_btn: gtk::Button,
     cars_scroll: gtk::ScrolledWindow,
     cars: gtk::Box,
+    depots: crate::depotview::Depots,
+    /// The train is depots: places are configured.
+    has_depots: Cell<bool>,
+    notice: gtk::Label,
+    legend: gtk::Label,
     car_ws: RefCell<Vec<CarW>>,
     car_key: RefCell<Vec<(String, Option<usize>)>>,
     timeline: gtk::Box,
@@ -107,17 +114,22 @@ impl LineView {
         chart.set_hexpand(true);
         chart.set_has_tooltip(true);
         chart.set_cursor_from_name(Some("pointer"));
-        let legend = widgets::label(
-            &format!("hatched: waiting   solid: ran   dashed: projected   ?: no clean run yet, {} guessed", line::approx(line::GUESS_SECS)),
-            &["dim", "line-legend"],
-        );
+        let legend = widgets::label(&rows_legend(), &["dim", "line-legend"]);
+        let notice = widgets::label("", &["line-notice"]);
+        notice.set_wrap(true);
+        notice.set_visible(false);
+        timeline.append(&notice);
         timeline.append(&stats);
         timeline.append(&chart);
         timeline.append(&legend);
         timeline.set_visible(false);
 
         root.append(&head);
+        let on_open: OpenFn = Rc::new(RefCell::new(None));
+        let depots = crate::depotview::Depots::new(on_open.clone());
+        depots.root.set_visible(false);
         root.append(&cars_scroll);
+        root.append(&depots.root);
         root.append(&timeline);
 
         let v = Rc::new(LineView {
@@ -130,6 +142,10 @@ impl LineView {
             tl_btn,
             cars_scroll,
             cars,
+            depots,
+            has_depots: Cell::new(false),
+            notice,
+            legend,
             car_ws: RefCell::new(vec![]),
             car_key: RefCell::new(vec![]),
             timeline,
@@ -138,7 +154,7 @@ impl LineView {
             plan: Rc::new(RefCell::new(Plan::default())),
             detail: Cell::new(false),
             idle: Cell::new(false),
-            on_open: Rc::new(RefCell::new(None)),
+            on_open,
         });
         v.wire();
         v.show_view();
@@ -159,19 +175,38 @@ impl LineView {
             }
         });
         let plan = self.plan.clone();
-        self.chart.set_draw_func(move |_, cr, w, h| draw_chart(&plan.borrow(), cr, w as f64, h as f64));
-        let plan = self.plan.clone();
-        self.chart.connect_query_tooltip(move |_, _, y, _, tip| {
+        self.chart.set_draw_func(move |_, cr, w, h| {
             let p = plan.borrow();
-            let Some(r) = row_at(&p, y as f64) else { return false };
-            tip.set_text(Some(&row_detail(r)));
+            if p.tracks.is_empty() {
+                draw_chart(&p, cr, w as f64, h as f64)
+            } else {
+                crate::depotview::draw(&p, cr, w as f64)
+            }
+        });
+        let plan = self.plan.clone();
+        self.chart.connect_query_tooltip(move |chart, x, y, _, tip| {
+            let p = plan.borrow();
+            let text = if p.tracks.is_empty() {
+                row_at(&p, y as f64).map(row_detail)
+            } else {
+                crate::depotview::hit(&p, chart.width() as f64, x as f64, y as f64).map(|h| h.1)
+            };
+            let Some(text) = text else { return false };
+            tip.set_text(Some(&text));
             true
         });
         let click = gtk::GestureClick::new();
         let plan = self.plan.clone();
         let open = self.on_open.clone();
-        click.connect_released(move |_, _, _, y| {
-            let id = row_at(&plan.borrow(), y).map(|r| r.id.clone());
+        click.connect_released(move |g, _, x, y| {
+            let p = plan.borrow();
+            let id = if p.tracks.is_empty() {
+                row_at(&p, y).map(|r| r.id.clone())
+            } else {
+                let w = g.widget().map(|w| w.width() as f64).unwrap_or(0.0);
+                crate::depotview::hit(&p, w, x, y).and_then(|h| h.0)
+            };
+            drop(p);
             if let (Some(id), Some(f)) = (id, open.borrow().as_ref()) {
                 f(id);
             }
@@ -195,7 +230,9 @@ impl LineView {
 
     fn show_view(&self) {
         let on = self.detail.get();
-        self.cars_scroll.set_visible(!on && !self.idle.get());
+        let depots = self.has_depots.get();
+        self.cars_scroll.set_visible(!on && !self.idle.get() && !depots);
+        self.depots.root.set_visible(!on && depots);
         self.timeline.set_visible(on);
         for (b, active) in [(&self.train_btn, !on), (&self.tl_btn, on)] {
             let pressed = if active { gtk::AccessibleTristate::True } else { gtk::AccessibleTristate::False };
@@ -217,8 +254,10 @@ impl LineView {
         self.root.set_visible(true);
 
         let plan = line::plan(m, &s.tasks, &s.places, now);
-        if plan.idle() != self.idle.get() {
+        let depots = !plan.depots.is_empty();
+        if plan.idle() != self.idle.get() || depots != self.has_depots.get() {
             self.idle.set(plan.idle());
+            self.has_depots.set(depots);
             self.show_view();
         }
         set_status(&self.lamp, if plan.idle() { Status::Idle } else { Status::Caution });
@@ -256,9 +295,17 @@ impl LineView {
             self.gauge.set_visible(false);
             self.set_stats(&summary);
         }
-        self.render_cars(&plan.cars);
+        if depots {
+            self.depots.update(&plan);
+        } else {
+            self.render_cars(&plan.cars);
+        }
         self.stats.set_text(&plan.stats());
-        self.chart.set_content_height((AXIS_H + plan.rows.len() as f64 * ROW_H + 4.0) as i32);
+        self.notice.set_text(&plan.notices.join("\n"));
+        self.notice.set_visible(!plan.notices.is_empty());
+        self.legend.set_text(&if plan.tracks.is_empty() { rows_legend() } else { TRACKS_LEGEND.to_string() });
+        let h = if plan.tracks.is_empty() { AXIS_H + plan.rows.len() as f64 * ROW_H + 4.0 } else { crate::depotview::height(&plan) };
+        self.chart.set_content_height(h as i32);
         *self.plan.borrow_mut() = plan;
         self.chart.queue_draw();
     }
@@ -350,6 +397,12 @@ impl LineView {
         CarW { root, what, sub, left, right, bar }
     }
 }
+
+fn rows_legend() -> String {
+    format!("hatched: waiting   solid: ran   dashed: projected   ?: no clean run yet, {} guessed", line::approx(line::GUESS_SECS))
+}
+
+const TRACKS_LEGEND: &str = "solid: ran   dashed: projected   ✕ failed   red hatch: place down   hover a bar for its job";
 
 fn row_at(p: &Plan, y: f64) -> Option<&Row> {
     if y < AXIS_H {

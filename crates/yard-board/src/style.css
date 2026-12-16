@@ -41,6 +41,53 @@
 levelbar.meter.car-bar trough, levelbar.meter.car-bar block { min-height: 3px; }
 .coupler { background: @ba_border; min-height: 2px; min-width: 10px; }
 .line-stats, .line-legend { font-size: 11.5px; }
+.line-notice { color: @ba_stop; font-size: 11.5px; }
+
+/* With places: a depot per place and here, and a platform below for a job
+   no place can take now. */
+.depot {
+  background: @ba_tile;
+  border: 1px solid @ba_border;
+  border-radius: 8px;
+  padding: 6px 9px 7px;
+  min-height: 104px;
+}
+.depot.busy { border-color: alpha(@ba_caution, 0.55); }
+.depot.down { border-color: alpha(@ba_stop, 0.6); background: mix(@ba_tile, @ba_stop, 0.07); }
+.depot .lamp { font-size: 11px; }
+.depot-name { font-weight: bold; font-size: 12.5px; }
+.depot-word { font-size: 11px; }
+.depot-word.caution { color: @ba_caution; }
+.depot-word.stop { color: @ba_stop; }
+levelbar.meter.depot-load trough, levelbar.meter.depot-load block { min-height: 4px; }
+.depot-job { margin-top: 6px; }
+.depot-job:hover .job-what { color: @ba_accent; }
+.job-what { font-weight: bold; font-size: 12.5px; }
+.depot-job.waiting .job-what { font-weight: normal; }
+.job-right { font-size: 11.5px; }
+.depot-job.long .job-right { color: @ba_stop; }
+.job-from { font-size: 11px; }
+levelbar.meter.job-bar { margin-top: 3px; }
+levelbar.meter.job-bar trough, levelbar.meter.job-bar block { min-height: 2px; }
+.depot-more { font-size: 11px; margin-top: 4px; }
+.depot-why { color: @ba_stop; margin-top: 8px; font-size: 12px; }
+.depot-why2 { margin-top: 3px; font-size: 11px; }
+.depot-ticks { margin-top: 7px; font-size: 10.5px; }
+.tick { min-width: 4px; min-height: 10px; border-radius: 1px; background: @ba_go; }
+.tick.failed { background: @ba_stop; }
+.tick.stopped { background: @ba_idle; }
+.depot-foot.stop { color: @ba_stop; }
+.platform {
+  margin-top: 7px;
+  padding: 4px 9px;
+  border: 1px dashed alpha(@ba_stop, 0.5);
+  border-radius: 7px;
+  font-size: 12px;
+}
+.platform:hover { border-color: @ba_stop; }
+.platform .ring { min-width: 6px; min-height: 6px; border-radius: 999px; border: 2px solid @ba_stop; }
+.platform .waiting-for { color: @ba_stop; }
+.platform-why { font-size: 11.5px; }
 
 /* ---- tiles ---- */
 /* Queued and waiting are quieter than building. */

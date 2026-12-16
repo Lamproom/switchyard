@@ -247,6 +247,32 @@ train:
   for what is projected. Its headline is the time waited for the line this
   hour, the worst wait, and when it clears.
 
+With places configured (see Places) the strip changes shape; without any it
+is exactly as above:
+
+- **Train: depots.** One small card per place, then one for here (always
+  shown). A place has a card while it has jobs, is down, or ran anything in
+  the last hour. Each card lists its running jobs (name, repo, elapsed, a
+  thin bar against the usual time) and then the jobs waiting for it ("next",
+  "#2 · 4:12"; two at most, then "+N waiting"), a load meter in its corner
+  (its jobs against `max_jobs`, or on a place their cores against `cores`,
+  whichever is more), "full" when the scheduler found no room there, and a
+  foot of ticks for the hour's runs (green ok, red failed) with "N this hour",
+  or "✕ 20m ago" when the latest one failed. A down place's card turns red,
+  its reason as the body with how long it has been down and when it is tried
+  again. A queued job one of whose places is down waits on a red dashed row
+  below the cards, with each lane's state ("hoarfrost full · rime down").
+- **Timeline: tracks.** One track per card instead of one row per job: solid
+  bars for runs, dashed for what is projected (each lane's queue after its
+  first job should end), a red ✕ after a failure, red hatching while a place
+  was down, and runs that overlap on lines of their own. Jobs waiting for no
+  place get a "waiting" row, hatched red from when they were asked for. A
+  place that is down adds a red line under the header with its reason.
+
+Everything else (which job, its place, exit code and first error, usual
+time, cores in use) is in each job's, bar's and foot's hover, and a click
+opens the log as a car's does.
+
 Clicking a car or a row opens that task's log. Projections use each task's
 typical run (the median of its last ten clean ones); a job with none counts
 as 5 minutes and is marked as a guess. `yard_core::line::plan` computes both
@@ -756,6 +782,8 @@ down (...), tank down (...)`.
   `waits`: for each queued job, the lanes it may take and what each said on
   the last scheduling pass ("hoarfrost full", "rime down (no_grant:
   NAS_KEY)").
+- Both boards draw the main line with places as depots and tracks (see The
+  main line): one card and one timeline track per place in use, and here.
 - History records `place` on every run (absent means here), and the sync,
   image and output stages as steps of their own around the command's.
 - `yard places` lists each place with its state, jobs, cores and memory in use

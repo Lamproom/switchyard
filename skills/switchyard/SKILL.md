@@ -144,7 +144,8 @@ names reach the job, so pass settings through those; volumes are read only
 at `$YARD_VOLUME_<NAME>`. The stderr line `yard: <place> down (<why>),
 running on <other>` says where it went; `yard: nowhere to run it: ...` with
 exit 125 means no place could take it (`yard places` shows why, and
-`--here` runs it on this machine). A job killed for memory says `killed: hit
+`--here` runs it on this machine; `--json` adds whether each is `full`, the
+cores each job uses and when it was down this hour). A job killed for memory says `killed: hit
 the <cap> memory cap on <place>`; raise `--mem` rather than retry.
 `--on <place>` picks one place.
 
