@@ -29,7 +29,7 @@ fn load(path: &str, phase: &str) -> Result<RunSpec> {
             Err(e) => {
                 let mut log = open_log(&spec)?;
                 writeln!(log, "switchyard: could not read the run's environment: {e}")?;
-                finish(&spec, path, phase, 126, false);
+                finish(&spec, path, phase, 126, false, None);
                 return Err(e).context("reading the run's environment");
             }
         }
@@ -37,7 +37,7 @@ fn load(path: &str, phase: &str) -> Result<RunSpec> {
     Ok(spec)
 }
 
-fn open_log(spec: &RunSpec) -> Result<File> {
+pub(crate) fn open_log(spec: &RunSpec) -> Result<File> {
     if let Some(d) = spec.log.parent() {
         let _ = std::fs::create_dir_all(d);
     }
@@ -45,7 +45,7 @@ fn open_log(spec: &RunSpec) -> Result<File> {
 }
 
 #[cfg(unix)]
-fn code_of(status: ExitStatus) -> i32 {
+pub(crate) fn code_of(status: ExitStatus) -> i32 {
     use std::os::unix::process::ExitStatusExt;
     match status.code() {
         Some(c) => c,
@@ -54,7 +54,7 @@ fn code_of(status: ExitStatus) -> i32 {
 }
 
 #[cfg(not(unix))]
-fn code_of(status: ExitStatus) -> i32 {
+pub(crate) fn code_of(status: ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
@@ -72,11 +72,19 @@ fn oom_killed() -> bool {
     false
 }
 
-fn finish(spec: &RunSpec, path: &str, phase: &str, code: i32, oom: bool) -> i32 {
+/// Hands the result over: in the exit file and to the daemon. `down` is a
+/// place that could not be reached, and whether the run may go elsewhere
+/// (nothing of it ran).
+pub(crate) fn finish(spec: &RunSpec, path: &str, phase: &str, code: i32, oom: bool, down: Option<(&str, bool)>) -> i32 {
     // Beside the spec, wherever that is: the environment may not be known.
     let exit = Path::new(path).with_file_name(format!("{}.{phase}.exit", spec.run));
-    let written = std::fs::write(exit, format!("{code} {}\n", oom as u8)).is_ok();
-    let told = request(&Request::Finished { run: spec.run, phase: phase.into(), code, oom }).is_ok();
+    let mut text = format!("{code} {}\n", oom as u8);
+    if let Some((why, again)) = down {
+        text.push_str(&format!("{} {}\n", if again { "down" } else { "lost" }, why.replace('\n', " ")));
+    }
+    let written = std::fs::write(exit, text).is_ok();
+    let (down, again) = (down.map(|(w, _)| w.to_string()), down.is_some_and(|d| d.1));
+    let told = request(&Request::Finished { run: spec.run, phase: phase.into(), code, oom, down, again }).is_ok();
     // The result is handed over, so the unit itself ended well: systemd drops
     // it at once, and keeps only one whose runner was killed.
     if written || told {
@@ -143,6 +151,9 @@ fn run_program(argv: &[String], out: File, err: File) -> std::io::Result<ExitSta
 
 pub fn build(path: &str) -> Result<i32> {
     let spec = load(path, "build")?;
+    if let Some(r) = spec.remote.clone() {
+        return crate::remote::run(&spec, &r, path);
+    }
     let mut log = open_log(&spec)?;
     let started = Instant::now();
     let total = spec.steps.len();
@@ -199,12 +210,12 @@ pub fn build(path: &str) -> Result<i32> {
             let why = if oom { " · out of memory" } else { "" };
             writeln!(log, "===== exit {code} · step {n} of {total} · stopped{why} =====")?;
             log.flush()?;
-            return Ok(finish(&spec, path, "build", code, oom));
+            return Ok(finish(&spec, path, "build", code, oom, None));
         }
     }
     writeln!(log, "===== build ok · {} =====", duration(started.elapsed().as_secs_f64()))?;
     log.flush()?;
-    Ok(finish(&spec, path, "build", 0, false))
+    Ok(finish(&spec, path, "build", 0, false, None))
 }
 
 struct WatchRule {
@@ -292,5 +303,5 @@ pub fn launch(path: &str) -> Result<i32> {
     writeln!(log, "===== run ended · exit {code} =====")?;
     log.flush()?;
     let oom = code != 0 && oom_killed();
-    Ok(finish(&spec, path, "launch", code, oom))
+    Ok(finish(&spec, path, "launch", code, oom, None))
 }

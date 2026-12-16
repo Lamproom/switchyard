@@ -368,6 +368,7 @@ fn listen(req: &Request) -> Result<std::sync::mpsc::Receiver<Heard>> {
 /// Exits 125 when Switchyard could not run it.
 pub fn exec(rest: &[String]) -> Result<i32> {
     let mut mem = None;
+    let mut on = None;
     let mut argv: Vec<String> = vec![];
     let mut it = rest.iter();
     while let Some(a) = it.next() {
@@ -376,6 +377,8 @@ pub fn exec(rest: &[String]) -> Result<i32> {
                 argv.extend(it.by_ref().cloned());
             }
             "--mem" | "-m" => mem = Some(it.next().ok_or_else(|| anyhow!("--mem needs a size, like 16G"))?.clone()),
+            "--on" => on = Some(it.next().ok_or_else(|| anyhow!("--on needs a place's name"))?.clone()),
+            "--here" => on = Some(yard_core::config::HERE.to_string()),
             _ => {
                 argv.push(a.clone());
                 argv.extend(it.by_ref().cloned());
@@ -383,13 +386,13 @@ pub fn exec(rest: &[String]) -> Result<i32> {
         }
     }
     if argv.is_empty() {
-        eprintln!("usage: yard exec [--mem 16G] -- <command> [args...]");
+        eprintln!("usage: yard exec [--mem 16G] [--on <place> | --here] -- <command> [args...]");
         return Ok(2);
     }
     catch_interrupts();
     let dir = std::env::current_dir()?.to_string_lossy().to_string();
     let env = caller_env(std::env::vars_os());
-    let ask = Request::Exec { dir, argv, env, mem, follow: true };
+    let ask = Request::Exec { dir, argv, env, mem, follow: true, on };
     if let Err(e) = ensure_daemon() {
         eprintln!("yard: {e:#}");
         return Ok(125);
@@ -408,6 +411,7 @@ fn exec_follow(ask: &Request) -> i32 {
     let mut lost_at: Option<Instant> = None;
     let mut out = std::io::stdout();
     let mut log: Option<(PathBuf, u64)> = None;
+    let mut aside = false;
     let mut said = String::new();
     let mut say = |why: &str| {
         if said != why {
@@ -491,7 +495,7 @@ fn exec_follow(ask: &Request) -> i32 {
                         let live = PathBuf::from(&v.log);
                         (if live.exists() { live } else { PathBuf::from(end.log.clone().unwrap_or_default()) }, 0)
                     });
-                    copy_new(&path, pos, &mut out, true);
+                    copy_new(&path, pos, &mut out, &mut std::io::stderr(), &mut aside, true);
                     let _ = out.flush();
                     return match end.outcome {
                         yard_core::model::Outcome::Ok => 0,
@@ -501,7 +505,13 @@ fn exec_follow(ask: &Request) -> i32 {
                             }
                             130
                         }
-                        yard_core::model::Outcome::Failed if end.code > 0 => end.code,
+                        yard_core::model::Outcome::Failed if end.code > 0 => {
+                            // Not the command's doing: a memory cap, a place that went away.
+                            if let Some(m) = end.message.filter(|m| m.starts_with("killed") || m.starts_with("lost ")) {
+                                eprintln!("yard: {m}");
+                            }
+                            end.code
+                        }
                         yard_core::model::Outcome::Failed => {
                             eprintln!("yard: {}", end.message.unwrap_or_else(|| "could not run the command".into()));
                             125
@@ -517,7 +527,7 @@ fn exec_follow(ask: &Request) -> i32 {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         if let Some((path, pos)) = log.as_mut() {
-            *pos = copy_new(path, *pos, &mut out, false);
+            *pos = copy_new(path, *pos, &mut out, &mut std::io::stderr(), &mut aside, false);
         }
     }
 }
@@ -540,7 +550,11 @@ fn stop_run(run: u64) -> bool {
 /// last partial line too, when `last`), leaving out the runner's own
 /// "===== step 1/1: ... =====" markers so the output reads as the command's.
 /// Returns the new position.
-fn copy_new(path: &Path, pos: u64, out: &mut impl Write, last: bool) -> u64 {
+///
+/// A run on a place writes how it got there (`===== sync =====`, `=====
+/// image =====`) and how its output came back (`===== output =====`) into the
+/// same log: those sections go to `err`, so stdout stays the command's.
+fn copy_new(path: &Path, pos: u64, out: &mut impl Write, err: &mut impl Write, aside: &mut bool, last: bool) -> u64 {
     let Ok(mut f) = std::fs::File::open(path) else { return pos };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     // A log that shrank was started over.
@@ -552,11 +566,26 @@ fn copy_new(path: &Path, pos: u64, out: &mut impl Write, last: bool) -> u64 {
     let _ = f.read_to_end(&mut buf);
     let take = if last { buf.len() } else { buf.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0) };
     for line in buf[..take].split_inclusive(|b| *b == b'\n') {
-        let _ = out.write_all(without_marker(line));
+        let text = String::from_utf8_lossy(line);
+        let t = text.trim_end();
+        if PLACE_SECTIONS.contains(&t) {
+            *aside = true;
+        } else if t.starts_with("===== ") && t.ends_with(" =====") {
+            *aside = false;
+        }
+        if *aside {
+            let _ = err.write_all(line);
+        } else {
+            let _ = out.write_all(without_marker(line));
+        }
     }
     let _ = out.flush();
+    let _ = err.flush();
     from + take as u64
 }
+
+/// The markers of a run on a place that are not its command's output.
+const PLACE_SECTIONS: [&str; 3] = ["===== sync =====", "===== image =====", "===== output ====="];
 
 /// `line` without the runner's own "===== step 1/1: ... =====" marker: the
 /// whole line when it is one, or the end of a line it was written onto (a
@@ -575,6 +604,52 @@ fn without_marker(line: &[u8]) -> &[u8] {
         }
     }
     line
+}
+
+/// `yard places [--json]`: each place with its state, jobs, cores and memory.
+pub fn places(rest: &[String]) -> Result<i32> {
+    let snap = snapshot()?;
+    if rest.iter().any(|a| a == "--json") {
+        println!("{}", serde_json::to_string_pretty(&snap.places)?);
+        return Ok(0);
+    }
+    if snap.places.is_empty() {
+        eprintln!("no places: add a [[place]] table to {}", paths::tilde(&paths::config_file()));
+        return Ok(0);
+    }
+    let p = Paint::new();
+    let w = snap.places.iter().map(|pl| pl.name.len()).max().unwrap_or(4);
+    for pl in &snap.places {
+        let lamp = match pl.state.as_str() {
+            "up" => p.c("32", "●"),
+            "down" => p.c("31", "●"),
+            _ => p.c("90", "●"),
+        };
+        let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let detail = match (pl.state.as_str(), &pl.reason) {
+            ("down", Some(r)) => {
+                let left = pl.until.map(|u| format!(", tried again in {}s", (u - snap.now).max(0.0).round())).unwrap_or_default();
+                p.c("31", &format!("{r}{left}"))
+            }
+            ("up", _) => format!(
+                "{}/{} jobs · {:.1}/{:.0} cores · {:.1}/{:.0} GB",
+                pl.jobs.len(),
+                pl.max_jobs,
+                pl.cores_used,
+                pl.cores.unwrap_or(0.0),
+                gb(pl.mem_used),
+                gb(pl.mem.unwrap_or(0))
+            ),
+            ("unknown", Some(r)) => format!("not reached since: {r}"),
+            ("unknown", None) => "not reached yet (it is, when a job wants it)".into(),
+            _ => pl.state.clone(),
+        };
+        println!("{lamp} {:w$}  {:8} {detail}  {}", pl.name, pl.state, p.c("90", &pl.host), w = w);
+        for j in &pl.jobs {
+            println!("    {j}");
+        }
+    }
+    Ok(0)
 }
 
 pub fn mark(rest: &[String]) -> Result<i32> {
@@ -1253,6 +1328,22 @@ mod tests {
         let v = |k: &str, b: &[u8]| (k.into(), std::ffi::OsString::from_vec(b.to_vec()));
         let env = caller_env([v("A", b"1"), v("BAD", b"\xff"), v("BASH_FUNC_f%%", b"() { :; }")].into_iter());
         assert_eq!(env.keys().collect::<Vec<_>>(), ["A", "BASH_FUNC_f%%"]);
+    }
+
+    #[test]
+    fn a_place_says_how_it_got_there_on_stderr() {
+        let path = std::env::temp_dir().join(format!("yard-sections-{}.log", std::process::id()));
+        let log = "===== switchyard · r · make test · now =====\n===== sync =====\n12 files\n===== image =====\nyard/r:1 is there\n\
+                   ===== step 3/4: make test =====\nok 1\n===== output =====\nwork brought back\n===== build ok · 3s =====\n";
+        std::fs::write(&path, log).unwrap();
+        let (mut out, mut err, mut aside) = (vec![], vec![], false);
+        copy_new(&path, 0, &mut out, &mut err, &mut aside, true);
+        assert_eq!(String::from_utf8(out).unwrap(), "ok 1\n");
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "===== sync =====\n12 files\n===== image =====\nyard/r:1 is there\n===== output =====\nwork brought back\n"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

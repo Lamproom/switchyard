@@ -131,6 +131,34 @@ it was stopped. Stdin is not passed through, so commands fed by a pipe or
 heredoc run directly. Inside a Switchyard task's steps (`YARD_TASK` set) run
 commands directly: queuing again would wait behind your own task.
 
+## Heavy commands on places
+
+A repo whose `.yard.toml` has a `[remote]` table sends its execs to places
+(other machines with Docker, listed as `[[place]]` in the user's config): the
+working tree, uncommitted changes included, is synced there, the command runs
+in the repo's image, its output streams back with its exit code, and
+`[remote].outputs` come back into the exec's directory, failed runs included.
+Sync, image and output notes go to stderr in `===== sync =====` style
+sections; stdout is the command's own. Only the variables `[remote].env`
+names reach the job, so pass settings through those; volumes are read only
+at `$YARD_VOLUME_<NAME>`. The stderr line `yard: <place> down (<why>),
+running on <other>` says where it went; `yard: nowhere to run it: ...` with
+exit 125 means no place could take it (`yard places` shows why, and
+`--here` runs it on this machine). A job killed for memory says `killed: hit
+the <cap> memory cap on <place>`; raise `--mem` rather than retry.
+`--on <place>` picks one place.
+
+```toml
+[remote]
+image = "docker/yard.Dockerfile"   # relative to the repo, its build context
+outputs = ["work"]                 # relative to the exec's directory
+env = ["SEED"]                     # caller variables the job gets
+volumes = ["roms"]                 # each place must offer these
+places = ["frost", "here"]         # order; "here" lets it spill to this machine
+```
+
+Places and their limits are the user's config: ask before adding one.
+
 ## Where each build is
 
 Tasks with a `target` say what each place has. To answer "is the deck

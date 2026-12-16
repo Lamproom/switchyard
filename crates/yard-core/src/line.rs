@@ -409,6 +409,7 @@ mod tests {
                 started: now - 4000.0,
                 ended: now - 3700.0,
                 outcome: Outcome::Ok,
+                place: None,
             },
             LineRun {
                 task: "exec.x.shot".into(),
@@ -417,6 +418,7 @@ mod tests {
                 started: now - 502.0,
                 ended: now - 481.0,
                 outcome: Outcome::Stopped,
+                place: None,
             },
         ];
         let tasks = vec![

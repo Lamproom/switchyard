@@ -271,6 +271,10 @@ pub struct TaskView {
     /// name: the chips a tile shows.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub repo_targets: Vec<TargetView>,
+    /// The place its run is on (an exec from a repo with `[remote]`); none
+    /// while it is here or waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
 }
 
 /// A repo's schedule that does not run before someone approved it.
@@ -331,6 +335,9 @@ pub struct MainlineView {
 pub struct LineRun {
     pub task: String,
     pub label: String,
+    /// The place it ran on; none for here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
     /// Unix seconds: asked for, started on the line, ended.
     pub asked: f64,
     pub started: f64,
@@ -491,6 +498,37 @@ pub struct Snapshot {
     pub inspection: Option<crate::inspect::InspectionCounts>,
     /// Unix seconds on the daemon's clock, so clients can correct for skew.
     pub now: f64,
+    /// Each configured place, in the order they are filled.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<PlaceView>,
+}
+
+/// A place: another machine whose Docker takes execs, as a lane of the main
+/// line.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct PlaceView {
+    pub name: String,
+    pub host: String,
+    /// "up", "down", "checking" or "unknown" (not reached yet).
+    pub state: String,
+    /// Why it is down: the first line its `ssh` or Docker said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Unix seconds: when the state was learned, and until when a down place
+    /// is skipped.
+    pub since: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<f64>,
+    /// Tasks whose runs are on it now, oldest first.
+    pub jobs: Vec<String>,
+    pub max_jobs: usize,
+    /// What its jobs may use together, and what they use (from `docker
+    /// stats`); none until it has been reached.
+    pub cores: Option<f32>,
+    pub cores_used: f32,
+    pub mem: Option<u64>,
+    pub mem_used: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

@@ -68,6 +68,9 @@ pub struct RunRecord {
     /// Who started it. Older records were all started by hand.
     #[serde(default)]
     pub trigger: Trigger,
+    /// The place it ran on; absent for here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -600,6 +603,7 @@ mod tests {
             git: Some(GitRef { sha: format!("{run:07}"), branch: "main".into(), dirty: 0 }),
             log: None,
             trigger: Trigger::Manual,
+            place: None,
         }
     }
 

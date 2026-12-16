@@ -6,6 +6,7 @@ mod cli;
 mod daemon;
 mod history;
 mod inspect;
+mod remote;
 mod runlog;
 mod runner;
 mod setup;
@@ -34,10 +35,13 @@ usage: yard <command> [args]
   ack [id]                 acknowledge failures and missed runs
   approve [id]             let a repo's schedule run unattended; without an
                            id, list the ones that wait and what they run
-  exec [--mem 16G] -- <command>
+  exec [--mem 16G] [--on <place> | --here] -- <command>
                            run a command on the main line (queued, memory
                            checked, capped) with its output here and its
-                           exit code; kept in History
+                           exit code; kept in History. From a repo with
+                           [remote] it runs on a place, in Docker
+  places [--json]          each place: up or down and why, its jobs, cores
+                           and memory
   mark <id> [--commit sha] [--failed reason]
                            record a run done outside Switchyard (a deploy
                            by hand): ok at head or sha, or failed
@@ -98,6 +102,7 @@ fn dispatch(args: &[String]) -> Result<i32> {
         "mark" => cli::mark(rest),
         "exec" => cli::exec(rest),
         "where" => cli::where_(rest),
+        "places" => cli::places(rest),
         "status" => cli::status(),
         "history" => cli::history(rest),
         "inspect" | "inspection" => cli::inspect(rest),

@@ -22,6 +22,40 @@ pub struct RunSpec {
     /// The phase's environment is in a file beside this one.
     #[serde(default)]
     pub env_file: bool,
+    /// An exec that runs on a place: the one step runs there, in Docker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteSpec>,
+}
+
+/// What the runner needs to run an exec on a place.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RemoteSpec {
+    pub place: String,
+    pub ssh: Vec<String>,
+    pub host: String,
+    pub work: String,
+    pub docker: Vec<String>,
+    /// The place user's uid, which the container runs as.
+    pub uid: Option<u32>,
+    /// rsync is there on both ends; else the tree goes as a tar.
+    pub rsync: bool,
+    /// The repository's root here, and the exec's directory inside it
+    /// ('/'-separated, empty for the root).
+    pub root: PathBuf,
+    pub rel: String,
+    /// The Dockerfile, relative to the root, and the repository's name.
+    pub image: String,
+    pub repo: String,
+    pub outputs: Vec<String>,
+    /// Names of the caller's variables the container gets.
+    pub env: Vec<String>,
+    /// Volume name and what the place mounts for it.
+    pub volumes: Vec<(String, String)>,
+    pub mem: u64,
+    pub gpu: bool,
+    /// Marks the containers this daemon started.
+    pub owner: String,
 }
 
 impl RunSpec {
@@ -98,6 +132,12 @@ pub fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     done
+}
+
+/// Asks the runner of a run on a place to stop it there: the container is
+/// stopped, its output still comes back.
+pub fn stop_file(run: u64) -> PathBuf {
+    yard_core::paths::runs_dir().join(format!("{run}.stop"))
 }
 
 pub fn spec_file(run: u64) -> PathBuf {

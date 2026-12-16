@@ -32,6 +32,98 @@ pub struct Config {
     #[serde(rename = "timer")]
     pub timers: Vec<TimerConfig>,
     pub hooks: HooksConfig,
+    /// Other machines that take execs off this one, filled in this order.
+    #[serde(rename = "place")]
+    pub places: Vec<PlaceConfig>,
+    /// What this machine offers a job that could run on a place.
+    pub here: HereConfig,
+}
+
+/// Another machine with Docker, reached over SSH, that runs execs from repos
+/// with a `[remote]` table: a lane of the main line. Nothing about it is
+/// built in; Switchyard never holds its key.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PlaceConfig {
+    pub name: String,
+    /// The command that reaches it, given the host and a command line to run
+    /// there: a plain `ssh`, or a wrapper that holds the key.
+    #[serde(default = "default_ssh")]
+    pub ssh: Vec<String>,
+    /// What `ssh` connects to ("user@192.168.1.14").
+    pub host: String,
+    /// The folder on it where runs keep their trees and output.
+    pub work: String,
+    /// How Docker is run there.
+    #[serde(default = "default_docker")]
+    pub docker: Vec<String>,
+    /// Cores its jobs may use together; default half of what Docker reports.
+    #[serde(default)]
+    pub cores: Option<f32>,
+    /// Memory its jobs may be capped at together; default half of Docker's.
+    #[serde(default)]
+    pub mem: Option<String>,
+    #[serde(default = "default_place_jobs")]
+    pub max_jobs: usize,
+    /// What a `gpu = true` job gets there ("nvidia"); none: such jobs skip it.
+    #[serde(default)]
+    pub gpu: Option<String>,
+    /// Names a repo asks for, mapped to a path on the place or an NFS export
+    /// (`nfs://host/path`), mounted read only.
+    #[serde(default)]
+    pub volumes: std::collections::BTreeMap<String, String>,
+}
+
+fn default_ssh() -> Vec<String> {
+    vec!["ssh".into()]
+}
+
+fn default_docker() -> Vec<String> {
+    vec!["docker".into()]
+}
+
+fn default_place_jobs() -> usize {
+    3
+}
+
+/// Names a place cannot take, and `here`, the name of this machine as a lane.
+pub const HERE: &str = "here";
+
+impl PlaceConfig {
+    pub fn mem_bytes(&self) -> Option<u64> {
+        self.mem.as_deref().and_then(parse_size)
+    }
+
+    /// What is wrong with it, if anything.
+    pub fn problem(&self) -> Option<String> {
+        let name_ok = !self.name.is_empty() && self.name.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
+        if !name_ok || self.name == HERE {
+            return Some(format!("place \"{}\": a name is letters, digits, '-' and '_', and not \"here\"", self.name));
+        }
+        if self.ssh.is_empty() || self.docker.is_empty() {
+            return Some(format!("place \"{}\": ssh and docker need a program", self.name));
+        }
+        if self.host.is_empty() || !self.work.starts_with('/') {
+            return Some(format!("place \"{}\": needs a host and an absolute work folder", self.name));
+        }
+        if self.mem.as_deref().is_some_and(|m| parse_size(m).is_none()) {
+            return Some(format!("place \"{}\": mem: expected a size like 48G", self.name));
+        }
+        for (v, src) in &self.volumes {
+            if !crate::manifest::valid_volume(v) || !(src.starts_with('/') || src.starts_with("nfs://")) {
+                return Some(format!("place \"{}\": volume {v}: a name maps to an absolute path or nfs://host/path", self.name));
+            }
+        }
+        None
+    }
+}
+
+/// This machine, for jobs that may run on a place or here.
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct HereConfig {
+    /// The same volume names as the places', as local paths.
+    pub volumes: std::collections::BTreeMap<String, String>,
 }
 
 /// Commands the daemon runs when something happens, through the configured
@@ -101,6 +193,8 @@ impl Default for Config {
             inspection: None,
             timers: vec![],
             hooks: HooksConfig::default(),
+            places: vec![],
+            here: HereConfig::default(),
         }
     }
 }
@@ -252,6 +346,19 @@ impl Config {
         }
     }
 
+    /// The places that can be used, in order, and what is wrong with the rest.
+    pub fn usable_places(&self) -> (Vec<PlaceConfig>, Vec<String>) {
+        let (mut ok, mut why) = (vec![], vec![]);
+        for p in &self.places {
+            match p.problem() {
+                Some(w) => why.push(w),
+                None if ok.iter().any(|o: &PlaceConfig| o.name == p.name) => why.push(format!("place \"{}\" is named twice", p.name)),
+                None => ok.push(p.clone()),
+            }
+        }
+        (ok, why)
+    }
+
     pub fn log_dir(&self) -> PathBuf {
         match &self.log_dir {
             Some(d) => paths::expand(d),
@@ -377,6 +484,46 @@ mod tests {
         cfg.scan.push(at("app-fix"));
         assert_eq!(names(&cfg), ["app", "app-fix", "bare.git", "odd", "plain", "sub"]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn places_and_here() {
+        let c: Config = toml::from_str(
+            r#"
+            [[place]]
+            name = "frost"
+            ssh = ["vault", "exec", "--", "ssh"]
+            host = "yard@10.0.0.2"
+            work = "/srv/yard"
+            docker = ["sudo", "-n", "docker"]
+            cores = 12
+            mem = "48G"
+            volumes = { roms = "nfs://10.0.0.3/roms", art = "/srv/art" }
+            [[place]]
+            name = "small"
+            host = "small"
+            work = "/yard"
+            [[place]]
+            name = "here"
+            host = "x"
+            work = "/x"
+            [[place]]
+            name = "frost"
+            host = "x"
+            work = "relative"
+            [here]
+            volumes = { roms = "~/roms" }
+        "#,
+        )
+        .unwrap();
+        let (ok, why) = c.usable_places();
+        assert_eq!(ok.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["frost", "small"]);
+        assert_eq!(
+            (ok[0].mem_bytes(), ok[0].cores, ok[1].ssh.clone(), ok[1].max_jobs),
+            (Some(48 << 30), Some(12.0), vec!["ssh".into()], 3)
+        );
+        assert_eq!(why.len(), 2, "{why:?}");
+        assert_eq!(c.here.volumes["roms"], "~/roms");
     }
 
     #[test]

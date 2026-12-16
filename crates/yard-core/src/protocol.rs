@@ -191,6 +191,12 @@ pub enum Request {
         code: i32,
         #[serde(default)]
         oom: bool,
+        /// A run on a place that could not reach it: why.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        down: Option<String>,
+        /// Nothing of it ran there, so it may go to another place.
+        #[serde(default)]
+        again: bool,
     },
     Shutdown,
     /// Runs a command on the main line as a task of its own (`yard exec`):
@@ -208,6 +214,10 @@ pub enum Request {
         mem: Option<String>,
         #[serde(default)]
         follow: bool,
+        /// Where it runs: a place's name, or `here`. None goes by the repo's
+        /// `[remote]` table: a place when it has one, else here.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<String>,
     },
     /// Records a run that happened outside Switchyard (`yard mark`): ok at
     /// `commit` (the repo's head when absent), or failed with `failed` as its

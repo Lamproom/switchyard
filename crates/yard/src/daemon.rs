@@ -1,12 +1,16 @@
 //! The daemon: one event loop that owns every task's state.
 
+mod places;
+
 use crate::approvals::Approvals;
 use crate::history::{BadState, Delivered, Due, Failure, History, Later, Missed, Saver};
-use crate::spec::{env_file, env_ok, exit_file, spec_file, unit_name, write_private, RunSpec};
+use crate::spec::{env_file, env_ok, exit_file, spec_file, stop_file, unit_name, write_private, RunSpec};
 use crate::supervise::{self, Ended, Handle, Spawn, Supervisor};
 use crate::sys;
 use crate::timers::{self, TimerState};
 use anyhow::Result;
+pub use places::ExecFrom;
+use places::{Pick, PlaceState, Room};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -15,7 +19,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
-use yard_core::config::{Config, TimerConfig};
+use yard_core::config::{Config, TimerConfig, HERE};
 use yard_core::errors::{failing_section, find_first_error, ErrorHit};
 use yard_core::history::{GitRef, RunRecord, StepTime, Trigger};
 use yard_core::inspect::{InspectionData, Signals, Status};
@@ -66,7 +70,7 @@ enum Msg {
         /// Which connection asked, numbered as they come.
         conn: u64,
         /// The repository an `exec` came from, worked out off the event loop.
-        repo: Option<String>,
+        from: Option<ExecFrom>,
     },
     /// A connection that followed a run closed.
     Closed(u64),
@@ -100,6 +104,10 @@ enum Msg {
     Timers(Vec<TimerState>),
     /// The `on_finish` hook ran: `None` when it passed, else why not.
     Hook(Option<String>),
+    /// A place was reached, or why not.
+    PlaceChecked(String, Result<crate::remote::Probe, String>),
+    /// How busy a place's jobs are, or why it could not be asked.
+    PlaceLoad(String, Result<crate::remote::Load, String>),
     Wake,
 }
 
@@ -148,6 +156,10 @@ struct Pending {
     followed: bool,
     /// The booking it keeps, which stays until the run is on its way.
     booked: Option<f64>,
+    /// The place the main line gave it; none for here.
+    place: Option<String>,
+    /// Places it went to that could not be reached, and why.
+    tried: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,6 +193,12 @@ struct RunRec {
     /// to ask for again should the daemon go before there is one.
     #[serde(skip)]
     starting: Option<Pending>,
+    /// The place it runs on; none for here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    place: Option<String>,
+    /// When its runner was asked to stop it on its place.
+    #[serde(skip)]
+    stop_asked: Option<Instant>,
 }
 
 /// `queue.json`: the main line's queue, for the daemon that comes next.
@@ -237,6 +255,12 @@ struct TaskRt {
     /// When the run was asked for that a slot found still going: the slots it
     /// keeps finding so are one gap.
     overlapped: Option<f64>,
+    /// The place its run is on.
+    place: Option<String>,
+    /// Where its run went and why, for whoever follows it.
+    note: Option<String>,
+    /// What to say instead of its exit code when it fails (a place lost).
+    why: Option<String>,
 }
 
 /// What the history needs to know about the run in flight.
@@ -261,6 +285,10 @@ struct RunMeta {
     git: Option<GitRef>,
     scheduled: bool,
     booked: Option<f64>,
+    place: Option<String>,
+    /// What a run that could not reach its place needs to queue again.
+    followed: bool,
+    tried: Vec<String>,
 }
 
 impl RunMeta {
@@ -278,6 +306,7 @@ impl TaskRt {
     }
     fn clear_live(&mut self) {
         self.run = None;
+        self.place = None;
         self.step = None;
         self.mem = None;
         self.cpu = None;
@@ -362,6 +391,14 @@ pub struct Daemon {
     timers_busy: bool,
     /// The last `on_finish` hook failure, shown as a problem until one passes.
     hook_problem: Option<String>,
+    /// Places from the config that can be used, in the order they are filled.
+    places: Vec<yard_core::config::PlaceConfig>,
+    /// What is known of each: reached or not, and its jobs' load.
+    pstate: HashMap<String, PlaceState>,
+    /// The main line's lanes on places: tasks on each, oldest first.
+    lanes: BTreeMap<String, Vec<String>>,
+    /// Marks this daemon's containers on places.
+    owner: String,
 }
 
 /// The Inspection tab's state. Idle unless `[inspection]` is configured.
@@ -454,13 +491,13 @@ fn handle_conn(stream: Stream, tx: Sender<Msg>, listener: &Listener) {
             Ok(req) => {
                 let sub = matches!(req, Request::Subscribe { .. });
                 follows |= matches!(req, Request::Follow { .. } | Request::Exec { follow: true, .. });
-                // Asks git, so not on the event loop.
-                let repo = match &req {
-                    Request::Exec { dir, .. } => Some(sys::repo_name(Path::new(dir))),
+                // Asks git and reads the repo's manifest, so not on the event loop.
+                let from = match &req {
+                    Request::Exec { dir, .. } => Some(ExecFrom::of(Path::new(dir))),
                     _ => None,
                 };
                 let Ok(s) = stream.try_clone() else { break };
-                if tx.send(Msg::Client { req, stream: s, conn, repo }).is_err() {
+                if tx.send(Msg::Client { req, stream: s, conn, from }).is_err() {
                     break;
                 }
                 if sub {
@@ -581,7 +618,15 @@ fn expected_mem(cap: u64, seen: u64, known: Option<u64>, settled: bool) -> u64 {
 /// after its build gives the line back when the build ends.
 fn line_run(r: &RunRecord) -> LineRun {
     let ended = if r.build_secs > 0.0 { (r.started + r.build_secs).min(r.ended) } else { r.ended };
-    LineRun { task: r.task.clone(), label: r.label.clone(), asked: r.requested, started: r.started, ended, outcome: r.outcome }
+    LineRun {
+        task: r.task.clone(),
+        label: r.label.clone(),
+        place: r.place.clone(),
+        asked: r.requested,
+        started: r.started,
+        ended,
+        outcome: r.outcome,
+    }
 }
 
 /// The environment every task starts from: what a desktop program needs, out
@@ -756,6 +801,10 @@ impl Daemon {
             timers_at: None,
             timers_busy: false,
             hook_problem: None,
+            places: vec![],
+            pstate: HashMap::new(),
+            lanes: BTreeMap::new(),
+            owner: crate::remote::owner(),
         }
     }
 
@@ -767,7 +816,7 @@ impl Daemon {
                 Err(_) => break,
             };
             match msg {
-                Msg::Client { req, stream, conn, repo } => self.handle(req, stream, conn, repo),
+                Msg::Client { req, stream, conn, from } => self.handle(req, stream, conn, from),
                 Msg::Closed(conn) => self.unfollow(conn),
                 Msg::Tick => self.tick(),
                 Msg::Git(r) => {
@@ -827,6 +876,8 @@ impl Daemon {
                     self.insp.cache.remove(&dir.to_string_lossy().to_string());
                     self.inspect_refresh(true);
                 }
+                Msg::PlaceChecked(name, r) => self.place_checked(&name, r),
+                Msg::PlaceLoad(name, r) => self.place_load(&name, r),
                 Msg::Wake => {}
             }
             self.flush();
@@ -880,6 +931,7 @@ impl Daemon {
             self.problems.extend(i.problems().into_iter().map(|message| Problem { file: file.clone(), message }));
         }
         self.watch = self.usable_timers();
+        self.reload_places();
         // A new tile starts as the last one of its name was left: red, if so.
         let ids: Vec<String> = self.tasks.iter().map(|t| t.id.clone()).chain(self.watch.iter().map(|w| w.id())).collect();
         for id in &ids {
@@ -997,7 +1049,7 @@ impl Daemon {
 
     // ----------------------------------------------------------- requests
 
-    fn handle(&mut self, req: Request, mut stream: Stream, conn: u64, repo: Option<String>) {
+    fn handle(&mut self, req: Request, mut stream: Stream, conn: u64, from: Option<ExecFrom>) {
         let reply = match req {
             Request::Ping => Reply::msg(format!("switchyard {}", env!("CARGO_PKG_VERSION"))),
             Request::Snapshot => Reply { ok: true, snapshot: Some(Box::new(self.snapshot())), ..Default::default() },
@@ -1149,8 +1201,8 @@ impl Daemon {
                 }
                 Reply::ok()
             }
-            Request::Finished { run, phase: _, code, oom } => {
-                self.finished(run, code, oom);
+            Request::Finished { run, phase: _, code, oom, down, again } => {
+                self.finished(run, code, oom, down.map(|d| (d, again)));
                 Reply::ok()
             }
             Request::Mark { id, commit, failed } => match self.def(&id).map(|d| d.dir.clone()) {
@@ -1165,8 +1217,9 @@ impl Daemon {
                     return;
                 }
             },
-            Request::Exec { dir, argv, env, mem, follow } => {
-                let r = self.exec(dir, argv, env, mem, repo.unwrap_or_default(), follow);
+            req @ Request::Exec { .. } => {
+                let follow = matches!(req, Request::Exec { follow: true, .. });
+                let r = self.exec(req, from);
                 if let (true, Some(run)) = (follow && r.ok, r.run) {
                     // Once its caller knows the run, a daemon that dies knows it too.
                     if self.queue_dirty {
@@ -1204,11 +1257,9 @@ impl Daemon {
         let id = self.task_of(run)?;
         let r = self.rt.get(&id)?;
         let message = match r.phase {
-            Phase::Queued => Some(match self.mainline.first() {
-                Some(cur) => format!("queued on the main line behind {cur}"),
-                None => "queued on the main line".into(),
-            }),
+            Phase::Queued => Some(self.queued_why(&id)),
             Phase::Waiting => r.message.clone(),
+            Phase::Building => r.note.clone(),
             _ => None,
         };
         let log = self.def(&id).map(|d| d.log.to_string_lossy().to_string()).unwrap_or_default();
@@ -1565,47 +1616,66 @@ impl Daemon {
         steps
     }
 
+    /// Starts what the main line has room for. The queue is FIFO per lane:
+    /// a job takes the first of its lanes with room (places in order, then
+    /// here), and one that waits holds its lanes for itself, so nothing behind
+    /// it takes them first. A job that only runs here passes one that waits
+    /// for a place.
     fn schedule(&mut self) {
-        while let Some(head) = self.queue.front().cloned() {
-            let Some(def) = self.def(&head) else {
-                self.queue.pop_front();
+        let mut held: std::collections::HashSet<String> = Default::default();
+        let mut waiting: Option<String> = None;
+        let mut i = 0;
+        while i < self.queue.len() {
+            let id = self.queue[i].clone();
+            let Some(def) = self.def(&id).cloned() else {
+                self.queue.remove(i);
+                self.queue_dirty = true;
                 continue;
             };
+            let lanes = def.place.as_ref().map(|p| p.lanes.clone()).unwrap_or_else(|| vec![HERE.to_string()]);
             // Its caller is gone; it comes back or the run is dropped shortly.
-            if self.rt.get(&head).and_then(|r| r.pending.as_ref()?.run).is_some_and(|run| self.lost.contains_key(&run)) {
-                break;
+            if self.rt.get(&id).and_then(|r| r.pending.as_ref()?.run).is_some_and(|run| self.lost.contains_key(&run)) {
+                held.extend(lanes);
+                i += 1;
+                continue;
             }
-            let mut min_free = self.cfg.mainline.min_free_bytes();
-            if !self.mainline.is_empty() {
-                if !self.can_share(&head) {
-                    break;
+            match self.pick_lane(&def, &lanes, &held) {
+                Pick::Go(lane, note) => {
+                    self.queue.remove(i);
+                    self.queue_dirty = true;
+                    let mut p = self.rt(&id).pending.take().unwrap_or_default();
+                    if lane == HERE {
+                        self.mainline.push(id.clone());
+                        p.place = None;
+                    } else {
+                        self.lanes.entry(lane.clone()).or_default().push(id.clone());
+                        p.place = Some(lane);
+                    }
+                    self.rt(&id).note = note;
+                    self.start(&def, p);
                 }
-                let running: Vec<(u64, u64)> = self.mainline.iter().map(|id| self.line_mem(id)).collect();
-                min_free = share_needs(min_free, def.mem.unwrap_or(self.cfg.mainline.mem_bytes()), &running);
+                Pick::Wait(memory) => {
+                    if let (Some(m), None) = (memory, &waiting) {
+                        waiting = Some(id.clone());
+                        let r = self.rt(&id);
+                        if r.phase != Phase::Waiting {
+                            r.set(Phase::Waiting);
+                        }
+                        r.message = Some(m);
+                        self.dirty = true;
+                    }
+                    held.extend(lanes);
+                    i += 1;
+                }
+                Pick::Nowhere(why) => {
+                    self.queue.remove(i);
+                    self.queue_dirty = true;
+                    self.nowhere(&id, why);
+                }
             }
-            let mem = sys::meminfo();
-            if mem.available < min_free {
-                if !self.mainline.is_empty() {
-                    // Sharing is a bonus: wait for the line as usual.
-                    break;
-                }
-                let r = self.rt(&head);
-                if r.phase != Phase::Waiting {
-                    r.set(Phase::Waiting);
-                }
-                r.message = Some(format!("waiting for {} free ({} available)", human(min_free), human(mem.available)));
-                self.dirty = true;
-                break;
-            }
-            self.queue.pop_front();
-            self.queue_dirty = true;
-            self.mainline.push(head.clone());
-            let p = self.rt(&head).pending.take().unwrap_or_default();
-            let def = self.def(&head).cloned().unwrap();
-            self.start(&def, p);
         }
-        // Everyone behind the head shows as queued.
-        let queue: Vec<String> = self.queue.iter().skip(1).cloned().collect();
+        // Only the one held for memory says so; the rest are queued.
+        let queue: Vec<String> = self.queue.iter().filter(|q| Some(*q) != waiting.as_ref()).cloned().collect();
         for id in queue {
             let r = self.rt(&id);
             if r.phase == Phase::Waiting {
@@ -1615,8 +1685,33 @@ impl Daemon {
         }
     }
 
+    /// Whether here has room for `head` now: the line's sharing rules and the
+    /// free-memory check.
+    fn here_room(&self, head: &TaskDef) -> Room {
+        let mut min_free = self.cfg.mainline.min_free_bytes();
+        if !self.mainline.is_empty() {
+            if !self.can_share(&head.id) {
+                return Room::Full;
+            }
+            let running: Vec<(u64, u64)> = self.mainline.iter().map(|id| self.line_mem(id)).collect();
+            min_free = share_needs(min_free, head.mem.unwrap_or(self.cfg.mainline.mem_bytes()), &running);
+        }
+        let mem = sys::meminfo();
+        if mem.available < min_free {
+            if !self.mainline.is_empty() {
+                // Sharing is a bonus: wait for the line as usual.
+                return Room::Full;
+            }
+            return Room::Memory(format!("waiting for {} free ({} available)", human(min_free), human(mem.available)));
+        }
+        Room::Go
+    }
+
     fn release_mainline(&mut self, task: &str) {
         self.mainline.retain(|t| t != task);
+        for jobs in self.lanes.values_mut() {
+            jobs.retain(|t| t != task);
+        }
     }
 
     /// Whether `head` may start beside the builds already on the main line:
@@ -1705,15 +1800,27 @@ impl Daemon {
         }
         self.history_dirty = true;
 
-        // Fresh log: keep the previous run as .1.
+        // Fresh log: keep the previous run as .1. A run that could not reach
+        // its place goes on in the log it has.
         if let Some(d) = def.log.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        if def.log.exists() {
+        let again = !p.tried.is_empty() && def.log.exists();
+        if def.log.exists() && !again {
             let _ = std::fs::rename(&def.log, def.log.with_extension("log.1"));
         }
         let run = p.run.unwrap_or_else(|| self.take_run_id());
-        {
+        if again {
+            let lane = p.place.as_deref().unwrap_or(HERE);
+            let line = format!(
+                "===== switchyard · trying again, {} · {} =====\n",
+                if lane == HERE { "here".into() } else { format!("on {lane}") },
+                local_time(at)
+            );
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&def.log) {
+                let _ = f.write_all(line.as_bytes());
+            }
+        } else {
             let mut header = format!("===== switchyard · {} · {} =====\n", def.label, local_time(at));
             if let Some(v) = &variant {
                 header.push_str(&format!("variant: {}\n", v.label));
@@ -1740,7 +1847,13 @@ impl Daemon {
             scratch: scratch.clone(),
             shell: self.shell.clone(),
             env_file: true,
+            remote: p.place.as_deref().and_then(|place| self.remote_spec(def, place)),
         };
+        if p.place.is_some() && spec.remote.is_none() {
+            self.release_mainline(&def.id);
+            self.fail_now(&def.id, format!("{} is not a place any more", p.place.as_deref().unwrap_or_default()));
+            return;
+        }
         let heavy = def.heavy && !steps.is_empty();
         let rec = RunRec {
             id: run,
@@ -1759,8 +1872,14 @@ impl Daemon {
             def: None,
             gone_since: None,
             starting: Some(p.clone()),
+            place: p.place.clone(),
+            stop_asked: None,
         };
-        let mem_cap = if heavy { Some(def.mem.unwrap_or(self.cfg.mainline.mem_bytes())) } else { def.mem };
+        let mem_cap = match &spec.remote {
+            Some(r) => Some(r.mem),
+            None if heavy => Some(def.mem.unwrap_or(self.cfg.mainline.mem_bytes())),
+            None => def.mem,
+        };
         {
             let r = self.rt(&def.id);
             r.error = None;
@@ -1780,8 +1899,12 @@ impl Daemon {
                 mem_cap,
                 scheduled: p.scheduled,
                 booked: p.booked,
+                place: p.place.clone(),
+                followed: p.followed,
+                tried: p.tried.clone(),
                 ..Default::default()
             });
+            r.place = p.place.clone();
         }
         if let Err(e) = write_private(&spec_file(run), &serde_json::to_string(&spec).unwrap_or_default()) {
             self.release_mainline(&def.id);
@@ -1873,7 +1996,8 @@ impl Daemon {
             return;
         }
         let build = rec.phase == RunPhase::Build;
-        let mem = if !build {
+        // A run on a place is capped there; here its runner only follows it.
+        let mem = if !build || rec.place.is_some() {
             None
         } else if rec.heavy {
             Some(def.mem.unwrap_or(self.cfg.mainline.mem_bytes()))
@@ -1892,6 +2016,14 @@ impl Daemon {
         env.insert("YARD_RUN".into(), rec.id.to_string());
         env.insert("YARD_SCRATCH".into(), paths::runs_dir().join(format!("{}.scratch", rec.id)).to_string_lossy().to_string());
         env.insert("YARD_LOG".into(), def.log.to_string_lossy().to_string());
+        if let (Some(place), None) = (&def.place, &rec.place) {
+            // A job that could have run on a place finds its volumes here.
+            for v in &place.remote.volumes {
+                if let Some(path) = self.cfg.here.volumes.get(v) {
+                    env.insert(format!("YARD_VOLUME_{}", v.to_uppercase()), paths::expand(path).to_string_lossy().to_string());
+                }
+            }
+        }
         env.retain(|k, v| env_ok(k, v));
         let written = write_private(&env_file(rec.id, phase_name), &serde_json::to_string(&env).unwrap_or_default());
         if let Err(e) = written {
@@ -1985,7 +2117,12 @@ impl Daemon {
                 if let Some(rec) = run.and_then(|r| self.runs.get_mut(&r)) {
                     rec.stopping = true;
                     let called_off = rec.restart.take().and_then(|p| p.booked);
-                    if rec.starting.is_none() {
+                    if rec.starting.is_none() && rec.place.is_some() {
+                        // Its runner stops the container and still brings the
+                        // output back.
+                        let _ = std::fs::write(stop_file(rec.id), "");
+                        rec.stop_asked.get_or_insert_with(Instant::now);
+                    } else if rec.starting.is_none() {
                         let h = rec.handle.clone();
                         self.sup.stop(&h);
                     }
@@ -2000,12 +2137,22 @@ impl Daemon {
         }
     }
 
-    fn finished(&mut self, run: u64, code: i32, oom: bool) {
+    fn finished(&mut self, run: u64, code: i32, oom: bool, down: Option<(String, bool)>) {
         let Some(rec) = self.runs.remove(&run) else { return };
         self.save_runs();
         let _ = std::fs::remove_file(exit_file(run, "build"));
         self.sup.forget(&rec.handle, code != 0 || rec.stopping);
         let task = rec.task.clone();
+        if let (Some(place), Some((why, again))) = (rec.place.clone(), down) {
+            self.mark_down(&place, &why);
+            if again && !rec.stopping {
+                self.requeue(rec, &place, &why);
+                self.dirty = true;
+                self.schedule();
+                return;
+            }
+            self.rt(&task).why = Some(format!("lost {place}: {why}"));
+        }
         match rec.phase {
             RunPhase::Build => self.end_build(rec, code, oom),
             RunPhase::Launch => self.end_launch(rec, code, oom),
@@ -2026,15 +2173,9 @@ impl Daemon {
     }
 
     /// `yard exec`: `argv` as a heavy task of its own on the main line.
-    fn exec(
-        &mut self,
-        dir: String,
-        argv: Vec<String>,
-        env: BTreeMap<String, String>,
-        mem: Option<String>,
-        repo: String,
-        followed: bool,
-    ) -> Reply {
+    fn exec(&mut self, req: Request, from: Option<ExecFrom>) -> Reply {
+        let Request::Exec { dir, argv, env, mem, follow: followed, on } = req else { return Reply::err("not an exec") };
+        let from = from.unwrap_or_else(|| ExecFrom::of(Path::new(&dir)));
         if argv.is_empty() {
             return Reply::err("nothing to run");
         }
@@ -2053,10 +2194,16 @@ impl Daemon {
         // even when the same command is already queued from another worktree,
         // folder or session: that one's output is not this caller's. A copy
         // takes the first number free, so History keeps one strip per copy.
+        let place = match self.placement(&from, &dir, on.as_deref()) {
+            Ok(p) => p,
+            Err(e) => return Reply::err(e),
+        };
+        let repo = from.repo;
         let taken = |id: &str| self.tasks.iter().any(|t| t.id == id) || self.rt.get(id).is_some_and(|r| r.phase.active());
         let copy = (1..).find(|n| !taken(&manifest::exec_id(&argv, &repo, *n))).unwrap_or(1);
         let run = self.take_run_id();
-        let def = manifest::exec_def(manifest::Exec { dir, argv, repo, copy, run, mem, env }, &self.cfg.log_dir());
+        let mut def = manifest::exec_def(manifest::Exec { dir, argv, repo, copy, run, mem, env }, &self.cfg.log_dir());
+        def.place = place;
         let id = def.id.clone();
         self.tasks.push(def);
         self.rt.insert(id.clone(), TaskRt { since: now(), ..Default::default() });
@@ -2068,6 +2215,7 @@ impl Daemon {
 
     fn cleanup_run(&self, run: u64) {
         let _ = std::fs::remove_file(spec_file(run));
+        let _ = std::fs::remove_file(stop_file(run));
         let _ = std::fs::remove_file(exit_file(run, "build"));
         let _ = std::fs::remove_file(exit_file(run, "launch"));
         // The runner took these; a phase that never got going left one.
@@ -2215,9 +2363,13 @@ impl Daemon {
             h.index += offset;
         }
         let total = self.rt(&def.id).step.as_ref().map(|s| s.total).unwrap_or(0);
-        let message = if oom {
-            let cap = def.mem.unwrap_or(self.cfg.mainline.mem_bytes());
-            format!("killed: hit the {} memory cap", human(cap))
+        let cap = self.rt(&def.id).meta.as_ref().and_then(|m| m.mem_cap);
+        let message = if let Some(why) = self.rt(&def.id).why.take() {
+            why
+        } else if oom {
+            let cap = cap.or(def.mem).unwrap_or(self.cfg.mainline.mem_bytes());
+            let place = self.rt(&def.id).place.clone().map(|p| format!(" on {p}")).unwrap_or_default();
+            format!("killed: hit the {} memory cap{place}", human(cap))
         } else if !build {
             if code >= 128 {
                 format!("crashed (signal {})", code - 128)
@@ -2337,6 +2489,7 @@ impl Daemon {
             git: m.git,
             log,
             trigger: if m.scheduled { Trigger::Schedule } else { Trigger::Manual },
+            place: m.place.clone(),
         };
         if def.target.is_some() {
             self.delivered(id, outcome, rec.git.as_ref(), rec.message.as_ref(), t);
@@ -2394,6 +2547,7 @@ impl Daemon {
             git: git.clone(),
             log: None,
             trigger: Trigger::Mark,
+            place: None,
         };
         crate::runlog::append(&rec);
         self.run_hook(&rec, &def.tags, &def.dir);
@@ -2507,7 +2661,8 @@ impl Daemon {
             self.refresh_timers();
         }
         self.drop_orphans();
-        if !self.queue.is_empty() && self.mainline.len() < self.cfg.mainline.max_jobs.max(1) {
+        self.tick_places();
+        if !self.queue.is_empty() {
             self.schedule();
         }
         if self.ticks.is_multiple_of(3) || self.settling.is_some() {
@@ -2643,6 +2798,7 @@ impl Daemon {
             git: None,
             log: None,
             trigger: Trigger::Schedule,
+            place: None,
         });
         self.history_rev += 1;
         self.overdue(id, at, runs, why);
@@ -2869,6 +3025,7 @@ impl Daemon {
             git: None,
             log: crate::runlog::archive_log(&log, &id, run),
             trigger: Trigger::Timer,
+            place: None,
         };
         crate::runlog::append(&rec);
         self.run_hook(&rec, &w.tags, &paths::home());
@@ -2960,6 +3117,7 @@ impl Daemon {
             watched: true,
             target: None,
             repo_targets: vec![],
+            place: None,
         }
     }
 
@@ -2968,7 +3126,14 @@ impl Daemon {
         let handle = rec.handle.clone();
         let task = rec.task.clone();
         let building = rec.phase == RunPhase::Build;
-        let usage = self.sup.poll(&handle);
+        let place = rec.place.clone();
+        let mut usage = self.sup.poll(&handle);
+        if let Some(p) = &place {
+            // What the runner uses here is nothing; the container's is the load.
+            let (cpu, mem) = self.place_usage(p, id);
+            usage.cpu = cpu.map(|c| c * 100.0);
+            usage.mem = mem;
+        }
         if usage.alive {
             if let Some(rec) = self.runs.get_mut(&id) {
                 rec.gone_since = None;
@@ -3015,10 +3180,14 @@ impl Daemon {
             RunPhase::Launch => "launch",
         };
         if let Ok(t) = std::fs::read_to_string(exit_file(rec.id, phase)) {
-            let mut it = t.split_whitespace();
+            let mut lines = t.lines();
+            let mut it = lines.next().unwrap_or_default().split_whitespace();
             let code = it.next().and_then(|c| c.parse().ok()).unwrap_or(1);
-            let oom = it.next() == Some("1") || self.sup.post_mortem(&handle) == Ended::Oom;
-            self.finished(rec.id, code, oom);
+            let oom = it.next() == Some("1") || (place.is_none() && self.sup.post_mortem(&handle) == Ended::Oom);
+            // "down <why>": its place could not be reached and nothing ran;
+            // "lost <why>": it went away while the job ran there.
+            let down = lines.next().and_then(|l| l.split_once(' ')).map(|(k, why)| (why.to_string(), k == "down"));
+            self.finished(rec.id, code, oom, down);
             return;
         }
         match self.sup.post_mortem(&handle) {
@@ -3028,9 +3197,9 @@ impl Daemon {
                     r.gone_since = None;
                 }
             }
-            Ended::Oom => self.finished(rec.id, 137, true),
-            Ended::Code(c) => self.finished(rec.id, c, false),
-            Ended::Unknown => self.finished(rec.id, if rec.stopping { 0 } else { 1 }, false),
+            Ended::Oom => self.finished(rec.id, 137, true, None),
+            Ended::Code(c) => self.finished(rec.id, c, false, None),
+            Ended::Unknown => self.finished(rec.id, if rec.stopping { 0 } else { 1 }, false, None),
         }
     }
 
@@ -3239,6 +3408,7 @@ impl Daemon {
                         v.sort_by(|a, b| a.name.cmp(&b.name));
                         v
                     },
+                    place: r.place.clone(),
                     next_label: next.map(|(n, once)| {
                         let l = yard_core::schedule::next_label(n, t);
                         if once {
@@ -3291,9 +3461,12 @@ impl Daemon {
             }
         }
         let mem = sys::meminfo();
+        // Here first, then each place's lane in order; `places` says which is where.
+        let on_line: Vec<String> =
+            self.mainline.iter().chain(self.places.iter().flat_map(|p| self.lanes.get(&p.name).into_iter().flatten())).cloned().collect();
         let mainline = MainlineView {
-            current: self.mainline.first().cloned(),
-            beside: self.mainline.iter().skip(1).cloned().collect(),
+            current: on_line.first().cloned(),
+            beside: on_line.iter().skip(1).cloned().collect(),
             queue: self.queue.iter().cloned().collect(),
             waiting_memory: self.queue.front().is_some_and(|h| self.rt.get(h).is_some_and(|r| r.phase == Phase::Waiting)),
             mem_available: mem.available,
@@ -3306,8 +3479,7 @@ impl Daemon {
             },
             current_mem: (!self.mainline.is_empty())
                 .then(|| self.mainline.iter().filter_map(|id| self.rt.get(id).and_then(|r| r.mem)).sum()),
-            asked: self
-                .mainline
+            asked: on_line
                 .iter()
                 .chain(self.queue.iter())
                 .filter_map(|id| {
@@ -3337,6 +3509,7 @@ impl Daemon {
             history_rev: self.history_rev,
             inspection: self.cfg.inspection.as_ref().map(|_| self.insp.data.as_ref().map(|d| d.counts(self.insp.rev)).unwrap_or_default()),
             now: t,
+            places: self.place_views(),
         }
     }
 
@@ -3753,12 +3926,22 @@ impl Daemon {
                 RunPhase::Build => Phase::Building,
                 RunPhase::Launch => Phase::Running,
             };
+            r.place = rec.place.clone();
             // The daemon may have gone between starting it and saying so.
             self.keep_booking(&rec.task);
-            if rec.heavy && rec.phase == RunPhase::Build && !self.mainline.contains(&rec.task) {
-                self.mainline.push(rec.task.clone());
+            if rec.heavy && rec.phase == RunPhase::Build {
+                let lane = match &rec.place {
+                    Some(p) => self.lanes.entry(p.clone()).or_default(),
+                    None => &mut self.mainline,
+                };
+                if !lane.contains(&rec.task) {
+                    lane.push(rec.task.clone());
+                }
             }
-            if rec.stopping {
+            if rec.stopping && rec.place.is_some() {
+                let _ = std::fs::write(stop_file(rec.id), "");
+                rec.stop_asked = Some(Instant::now());
+            } else if rec.stopping {
                 // The daemon may have died before this reached it.
                 self.sup.stop(&rec.handle);
             }

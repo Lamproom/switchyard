@@ -509,7 +509,8 @@ Every finished run appends one JSON line to
 `~/.local/state/switchyard/history/runs.jsonl` (outcome and exit code, the
 first error, each step's time and attempts, time in the main-line queue, peak
 memory and the cap, params and variant, the commit and branch at start, and
-its `trigger`: `manual`, `schedule`, `timer` or `mark`) and
+its `trigger`: `manual`, `schedule`, `timer` or `mark`, and the `place` a
+run went to when it was not here) and
 keeps a copy of the end of its log under `history/logs/<task>/<run>.log`, the
 20 written last per task. A run id is the milliseconds since 1970 its daemon
 started at, times a million, plus a counter, so ids grow across restarts; ids
@@ -539,7 +540,7 @@ params or opens that run's own log.
 
 ## Exec
 
-`yard exec [--mem 16G] -- <command>` puts any command on the main line, so
+`yard exec [--mem 16G] [--on <place> | --here] -- <command>` puts any command on the main line, so
 heavy work started from a terminal or by a coding agent (a test suite, an
 engine export, a release build, a batch sim) takes turns with the board's
 builds instead of running beside them. It behaves like running the command
@@ -604,53 +605,55 @@ own task.
 
 ## Places
 
-*Proposed (2026-12-16), not built yet.*
-
 A place is another machine that takes heavy work off the one you sit at: a
 NAS or a spare box with Docker, reached over SSH. Execs from a repo that opts
-in run there first, and here only when every place is full or down. The main
-line stays one queue; each place is a lane of it with its own capacity, so the
-board, History and `yard exec` work as they do for a build here.
+in run there first, and here only when every place is full or down and the
+repo allows it. The main line stays one queue; each place is a lane of it with
+its own capacity, so the board, History and `yard exec` work as they do for a
+build here.
 
 Nothing about any one machine lives in Switchyard, as with targets: the config
 names each place, how to reach it and what it offers; a repo says what its jobs
 need. Switchyard never holds a key. A place's `ssh` is the command that reaches
 it, so a credential broker, a hardware key or a plain `ssh` with an agent
-decide when it may be used.
+decide when it may be used. A place needs a POSIX shell, Docker, and rsync or
+tar; nothing of Switchyard is installed there.
 
 ### What a place is
 
 ```toml
 # ~/.config/switchyard/config.toml
 [[place]]
-name = "hoarfrost"
-ssh = ["broker", "exec", "YARD_SSH_KEY", "--", "yard-ssh"]  # default ["ssh"]
+name = "frost"
+ssh = ["vault", "exec", "NAS_KEY", "--", "ssh"]  # default ["ssh"]
 host = "yard@192.168.1.14"
-work = "/mnt/slush/yard"           # where its runs keep trees, images and output
+work = "/mnt/pool/yard"            # where its runs keep trees and output
 docker = ["sudo", "-n", "docker"]  # default ["docker"]
-cores = 16                         # what the place's jobs may use together
+cores = 16                         # what its jobs may use together
 mem = "48G"
 max_jobs = 6
 gpu = "nvidia"                     # optional: what `gpu = true` jobs need
-volumes = { roms = "nfs://192.168.1.51/mnt/Iceberg/roms" }
+volumes = { roms = "nfs://192.168.1.51/mnt/tank/roms" }
 
 [[place]]
-name = "rime"
+name = "tank"
 host = "yard@192.168.1.51"
-ssh = ["broker", "exec", "YARD_SSH_KEY", "--", "yard-ssh"]
-work = "/mnt/Iceberg/yard"
+work = "/mnt/tank/yard"
 docker = ["sudo", "-n", "docker"]
-cores = 4                          # it serves apps: a few cores, low weight
+cores = 4                          # it serves apps: a few cores
 mem = "8G"
-volumes = { roms = "/mnt/Iceberg/roms" }
+volumes = { roms = "/mnt/tank/roms" }
 
 [here]
-volumes = { roms = "~/Rime-roms" } # the same names, for a job that runs here
+volumes = { roms = "~/roms" }      # the same names, for a job that runs here
 ```
 
-Places are filled in the order listed; here is last. A volume is a name the
-place maps to something it can mount read only: a path on it, or an NFS
-export Docker mounts itself (`type=nfs`), so no host needs its own mounts.
+Places are filled in the order listed; here is last. `cores` and `mem`
+default to half of what the place's Docker reports, `max_jobs` to 3. A volume
+is a name the place maps to something it can mount read only: a path on it,
+or `nfs://host/path[?options]`, an NFS export Docker mounts itself (a named
+volume `yard-<name>-<hash>` of the local driver, `ro` added to the options),
+so no host needs its own mounts.
 
 ### What a repo opts in with
 
@@ -661,63 +664,94 @@ image = "docker/yard.Dockerfile"   # what its jobs run in; context is the repo
 volumes = ["roms"]                 # needed: a place without them is skipped
 outputs = ["work"]                 # relative to the exec's directory, synced back
 env = ["PICTURE_DISC_WORK"]        # the caller's variables a job gets; no others
-places = ["hoarfrost", "rime"]     # default: every place; add "here" to spill
+places = ["frost", "tank"]         # default: every place; add "here" to spill
 gpu = false
 ```
 
 An exec from a directory whose git root holds a `.yard.toml` with `[remote]`
-goes to a place; any other exec runs here as before, so `lowprio` needs no
-change. `yard exec --on <place>` asks for one place, `--here` keeps a job home.
+goes to a place; any other exec, and every exec while the config names no
+place, runs here as before, so `lowprio` needs no change. `yard exec --on
+<place>` asks for one place, `--here` keeps a job home. A `[remote]` table
+that cannot be used is a problem on the board, and an exec from its repo
+fails with exit 125 and the reason (`--here` still runs it).
 
 ### A run on a place
+
+The run is driven by the same runner unit as a build here (`yard __build`),
+so it is stopped, followed and adopted after a daemon restart like any other
+run. Its log has a section per stage, and `yard exec` writes the sections
+that are about getting there (`===== sync =====`, `===== image =====`,
+`===== output =====`) to stderr, leaving stdout the command's own.
 
 1. **Tree.** The exec's working tree (tracked files and untracked ones git
    doesn't ignore, so uncommitted work goes too) is synced to
    `<work>/runs/<run>/src` with rsync, hard-linked against the last run from
-   the same directory, so a second run sends only what changed. Without rsync
-   (Windows) it is a tar over the same SSH.
-2. **Image.** Tagged `yard/<repo>:<hash>` from the Dockerfile and the files it
-   copies; built on the place from the synced tree only when that tag is
-   missing, its log in the run's log under `===== image =====`.
-3. **Container.** `docker run -d` with labels `yard.run` and `yard.task`, the
-   tree at `/src` (working directory the exec's own, relative to its root),
-   each volume read only at `/volumes/<name>` with `YARD_VOLUME_<NAME>` set to
-   that path (here it is the local path), `--user` the place user's uid,
-   `--memory` and `--memory-swap` the job's cap, `--cpu-shares 2`, and only
-   the environment `[remote].env` names plus `YARD_*`. The caller's other
-   variables never leave the machine.
-4. **Follow.** `docker logs -f` streams into the run's log here, and from there
-   to `yard exec`'s stdout as now. A dropped connection reconnects and resumes
-   with `--since`. `docker inspect` gives the exit code and `OOMKilled`, so the
-   lamp still says "killed: hit 12G memory cap".
+   the same directory (`<work>/last/<hash of the directory>`), so a second run
+   sends only what changed. When either side lacks rsync it is a tar over the
+   same `ssh`, the whole tree each time.
+2. **Image.** Tagged `yard/<repo>:<hash>` from the Dockerfile and the files
+   its `COPY` and `ADD` lines take; built on the place from the synced tree
+   only when that tag is missing, its log in the run's log. The newest three
+   tags of a repo are kept.
+3. **Container.** `docker run -d --init` named `yard-<run>`, with labels
+   `yard.run`, `yard.task` and `yard.owner` (this machine and its state
+   folder), the tree at `/src` (working directory the exec's own, relative to
+   its root), each volume read only at `/volumes/<name>` with
+   `YARD_VOLUME_<NAME>` set to that path (here it is the local path),
+   `--user` the place user's uid, `--memory` and `--memory-swap` the job's
+   cap (never more than the place's `mem`), `--cpu-shares 2`, and only the
+   environment `[remote].env` names plus `YARD_RUN`, `YARD_PLACE` and
+   `HOME=/tmp`. The caller's other variables never leave the machine; the
+   ones that do go through an env file that is deleted once the container
+   starts, so they are not on a command line.
+4. **Follow.** `docker logs -f` (stdout and stderr merged as they came)
+   streams into the run's log here, and from there to `yard exec`'s stdout
+   as now. A dropped connection reconnects and resumes with `--since`; a
+   place gone for ten minutes loses the run. `docker inspect` gives the exit
+   code and `OOMKilled`, so a job killed for memory ends "killed: hit the
+   12 GB memory cap on frost".
 5. **Output.** When the container ends, `outputs` are synced back into the
-   exec's directory, failed runs included, so an agent reads what a failure
-   left. Then the container is removed; `<work>/runs/<run>` is kept for a day.
+   exec's directory, failed and stopped runs included, so an agent reads what
+   a failure left. Then the container is removed. `<work>/runs/<run>` stays
+   for a day and goes at a later run's start.
 
-Stopping is `docker stop -t 10`. A daemon that restarts finds its runs on each
-place by label and follows them again, as it re-adopts units here.
+Stopping writes `<runtime>/runs/<run>.stop`; the runner sees it, runs
+`docker stop -t 10`, still syncs the outputs back, and the run ends
+stopped. A runner that has not ended 90 seconds later is stopped as a unit.
+A container of this daemon's (by `yard.owner`) that no run knows, because
+its runner died with the machine, is removed when the place is next
+reached.
 
 ### The line with places
 
-The queue is FIFO as before. The head goes to the first place in its order
-with room by the line's own rules (`max_jobs`, cores judged from `docker
-stats` averaged over 20 seconds, memory against the place's `mem`), else to
-here if it may spill, else it waits. Jobs that only run here pass waiting
-place jobs, so a full remote never holds up a build here.
+The queue is FIFO as before. The head goes to the first of its lanes with
+room by the line's own rules: under the place's `max_jobs`, every job there
+judged, their cores (from `docker stats`, polled every 5 seconds while the
+place has jobs) plus the head's usual cores within `cores`, their memory plus
+the head's cap within `mem`. Else it goes here if it may spill, else it
+waits. A lane a job ahead of it waits for is held, so the order holds within
+each lane; jobs that only run here pass waiting place jobs, so a full place
+never holds up a build here.
 
-A place that can't be reached (SSH fails, its `ssh` command exits non-zero,
-Docker is down) is marked down with the first line of stderr ("no_grant:
-YARD_SSH_KEY") and skipped for a minute; its jobs go on to the next place.
-`yard exec` says where each run went and why on stderr: `yard: hoarfrost down
-(no_grant: YARD_SSH_KEY), running on rime`.
+A place is reached the first time a job wants it, and after it was down: one
+SSH call reads Docker's CPUs and memory, the user's uid, whether rsync is
+there, and the containers it has. A place that can't be reached (SSH fails,
+its `ssh` command exits non-zero, Docker is down) is marked down with the
+first line of stderr ("no_grant: NAS_KEY") and skipped for a minute; its jobs
+go on to the next lane. The same holds when a run's first call to the place
+fails: nothing ran, so the run goes back to the head of the queue and tries
+the next lane. `yard exec` says where each run went and why on stderr:
+`yard: frost down (no_grant: NAS_KEY), running on tank`. When every lane is
+down or none can take the job, it exits 125: `yard: nowhere to run it: frost
+down (...), tank down (...)`.
 
 ### Seeing it
 
-- The board's line strip has a lane per place that has run anything in the
-  last hour; each car and timeline row names its place, and a down place shows
-  its reason in red in its lane's header.
-- History records `place` on every run (absent means here) and the time spent
-  syncing and building the image as steps of their own.
+- The snapshot names each task's place, each line run's place, and lists
+  every place with its state, reason, jobs, cores and memory, for the
+  board's lanes to come.
+- History records `place` on every run (absent means here), and the sync,
+  image and output stages as steps of their own around the command's.
 - `yard places` lists each place with its state, jobs, cores and memory in use
   (`--json` for scripts and agents).
 
@@ -729,6 +763,10 @@ needs: the rsync and tar receivers under `work`, and `docker` with Switchyard's
 own labels, no `--privileged`, no host network, and mounts only under `work` or
 the place's volumes. That command is a short script kept by the place's owner,
 not shipped by Switchyard, since whoever may change it may bypass it.
+Not built yet: Switchyard's calls to a place are short shell lines (a
+`mkdir` and cleanup before the sync, `docker image inspect || docker build`,
+`docker run` after writing the env file), so such a guard has to accept those
+lines, or the calls have to become fixed verbs first.
 
 ## Targets
 
@@ -945,6 +983,9 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | `$XDG_RUNTIME_DIR/switchyard/runs/` | Run specs, exit files, scratch directories, and a phase's environment until its runner takes it. Mode 0700, the files that hold definitions or environments 0600. |
 | `$XDG_RUNTIME_DIR/switchyard/runs/active.json` | The runs going on, for the next daemon. |
 | `$XDG_RUNTIME_DIR/switchyard/runs/queue.json` | The main line's queue, for the next daemon. |
+| `$XDG_RUNTIME_DIR/switchyard/runs/<run>.stop` | Asks the runner of a run on a place to stop its container and bring the outputs back. |
+| `<place work>/runs/<run>/src` | On a place: a run's tree, kept a day after the run. |
+| `<place work>/last/<hash>` | On a place: a link to the last run from one directory, which rsync hard-links the next run's tree against. |
 | `$XDG_RUNTIME_DIR/switchyard/tray.lock` | Held by the running `yard-tray`, so a second launch opens its board instead. |
 
 An isolated Switchyard (a demo, a test, a development build) moves all of it:
@@ -1016,6 +1057,23 @@ binds = true          # list Hyprland key binds by description ("Label · search
 name = "didyoumean"
 desc = "spell checker"
 cmd = "dym"           # what to run when it is not the name
+
+# Places: other machines with Docker that take execs from repos with a
+# [remote] table. Filled in the order listed; see Places.
+[[place]]
+name = "frost"
+host = "yard@192.168.1.14"        # what `ssh` is given to reach it
+ssh = ["ssh"]                     # the command that reaches it (default)
+work = "/mnt/pool/yard"           # where runs keep their trees on it
+docker = ["docker"]               # how Docker runs there (default)
+cores = 8                         # default: half of Docker's CPUs
+mem = "24G"                       # default: half of Docker's memory
+max_jobs = 3
+gpu = "nvidia"                    # optional: it can take `gpu = true` jobs
+volumes = { roms = "nfs://192.168.1.51/mnt/tank/roms" }   # name -> path or nfs://
+
+[here]
+volumes = { roms = "~/roms" }     # the same names, for jobs that spill here
 
 [bar]
 icon = "●"            # text shown by `yard bar`; the CSS class carries state
@@ -1123,6 +1181,14 @@ match = '^(SCRIPT )?ERROR:'
 title = "runtime error"
 urgency = "critical"
 throttle = 15                         # seconds between notifications
+
+[remote]                              # execs from this repo run on places; see Places
+image = "docker/yard.Dockerfile"      # relative to the repo, which is its context
+volumes = ["roms"]                    # needed; a place without them is skipped
+outputs = ["work"]                    # relative to the exec's directory, synced back
+env = ["SEED"]                        # the caller's variables that go along; no others
+places = ["frost", "here"]            # in order; default every place; "here" spills
+gpu = false
 ```
 
 Commands may use `{param}` placeholders and these environment variables:
@@ -1261,6 +1327,15 @@ keep the connection open and stream that one run:
 
 A run that has already ended is answered from the history; one nobody knows
 is an error reply.
+
+`exec` takes `"on":"<place>"` (or `"here"`) for `--on` and `--here`. A run on
+a place says where it went in its `queued` and `building` messages ("frost
+down (...), running on tank"). The snapshot lists `places` (each with `name`,
+`host`, `state`: `unknown`, `checking`, `up` or `down`, `reason`, `until`,
+`jobs`, `max_jobs`, `cores`, `cores_used`, `mem`, `mem_used`), and each task
+and each run on the line carries its `place` while it has one, so a board can
+draw a lane per place. A runner's `finished` carries `down` (why it lost the
+place) and `again` (true when nothing ran there, so the run is queued again).
 
 With `[inspection]` configured:
 

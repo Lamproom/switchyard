@@ -188,6 +188,85 @@ pub struct TaskDef {
     /// see [`exec_stats`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<String>,
+    /// An exec from a repo with `[remote]`: where it may run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<Placement>,
+}
+
+/// A repo's `[remote]` table: what its execs run in on a place, and what they
+/// need there.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Remote {
+    /// The Dockerfile, relative to the repo; its context is the repo.
+    pub image: String,
+    /// Volume names a place has to offer; one without them is skipped.
+    pub volumes: Vec<String>,
+    /// Folders and files, relative to the exec's directory, synced back.
+    pub outputs: Vec<String>,
+    /// The caller's variables a job gets on a place. No others leave.
+    pub env: Vec<String>,
+    /// Where it may run, in order; every place when absent. `here` lets it
+    /// spill onto this machine when they are full or down.
+    pub places: Option<Vec<String>>,
+    pub gpu: bool,
+}
+
+impl Remote {
+    /// What is wrong with it, if anything.
+    pub fn problem(&self) -> Option<String> {
+        let relative = |p: &str| {
+            let p = p.replace('\\', "/");
+            !p.is_empty() && !p.starts_with('/') && !p.contains(':') && p.split('/').all(|c| c != "..")
+        };
+        if !relative(&self.image) {
+            return Some("[remote] image: the Dockerfile, as a path inside the repo".into());
+        }
+        if let Some(o) = self.outputs.iter().find(|o| !relative(o) || o.trim_matches(['.', '/']).is_empty()) {
+            return Some(format!("[remote] outputs: \"{o}\" should be a path inside the exec's directory"));
+        }
+        if let Some(v) = self.volumes.iter().find(|v| !valid_volume(v)) {
+            return Some(format!("[remote] volumes: \"{v}\" is not a volume name (letters, digits, '_')"));
+        }
+        if let Some(e) = self.env.iter().find(|e| e.is_empty() || e.contains(['=', '\0'])) {
+            return Some(format!("[remote] env: \"{e}\" is not a variable name"));
+        }
+        None
+    }
+}
+
+/// A volume's name: what `YARD_VOLUME_<NAME>` is made of.
+pub fn valid_volume(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 32 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Reads the `[remote]` table of the `.yard.toml` in `root`. None when there
+/// is no file or no table; an error when there is one that cannot be used.
+pub fn read_remote(root: &Path) -> Result<Option<Remote>, String> {
+    let path = root.join(MANIFEST_NAME);
+    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(None) };
+    let file = paths::tilde(&path);
+    let value: toml::Table = toml::from_str(&text).map_err(|e| format!("{file}: {}", e.to_string().trim()))?;
+    let Some(raw) = value.get("remote") else { return Ok(None) };
+    let remote: Remote = raw.clone().try_into().map_err(|e: toml::de::Error| format!("{file}: [remote]: {}", e.to_string().trim()))?;
+    match remote.problem() {
+        Some(p) => Err(format!("{file}: {p}")),
+        None => Ok(Some(remote)),
+    }
+}
+
+/// Where an exec may run, worked out when it was asked for.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Placement {
+    /// Lanes in the order they are tried: places by name, then `here` when
+    /// the job may spill onto this machine.
+    pub lanes: Vec<String>,
+    pub remote: Remote,
+    /// The repository's root, whose tree a place gets.
+    pub root: PathBuf,
+    /// Places left out from the start, and why ("rime: no volume roms").
+    pub skipped: Vec<String>,
 }
 
 impl TaskDef {
@@ -232,6 +311,7 @@ impl TaskDef {
             source: dir.to_path_buf(),
             origin: Origin::Overlay,
             stats: None,
+            place: None,
         }
     }
 
@@ -513,6 +593,8 @@ struct RawManifest {
     defaults: Option<RawTask>,
     #[serde(default)]
     task: BTreeMap<String, RawTask>,
+    /// For execs (see [`read_remote`]); checked here only to say what is wrong.
+    remote: Option<toml::Value>,
 }
 
 fn toml_value_string(v: &toml::Value) -> String {
@@ -740,6 +822,7 @@ fn resolve(id: &str, t: RawTask, ctx: &Ctx, problems: &mut Vec<Problem>) -> Opti
         source: ctx.source.to_path_buf(),
         origin: ctx.origin,
         stats: None,
+        place: None,
     })
 }
 
@@ -757,6 +840,15 @@ pub fn parse_manifest(text: &str, source: &Path, origin: Origin, log_dir: &Path,
 fn resolve_all(raw: RawManifest, source: &Path, origin: Origin, log_dir: &Path, problems: &mut Vec<Problem>) -> Vec<TaskDef> {
     let base = source.parent().unwrap_or(Path::new("/"));
     let ctx = Ctx { base, source, origin, log_dir };
+    if let Some(r) = raw.remote {
+        let why = match r.try_into::<Remote>() {
+            Ok(r) => r.problem(),
+            Err(e) => Some(format!("[remote]: {}", e.to_string().trim())),
+        };
+        if let Some(message) = why {
+            problems.push(Problem { file: paths::tilde(source), message });
+        }
+    }
     let defaults = raw.defaults.unwrap_or_default();
     raw.task.into_iter().filter_map(|(id, t)| resolve(&id, merge(t, &defaults), &ctx, problems)).collect()
 }
@@ -1229,6 +1321,39 @@ mod tests {
         assert!(m.schedule.is_none());
         assert!(m.catch_up);
         assert!(t.iter().find(|t| t.id == "typo").unwrap().schedule.is_none());
+    }
+
+    #[test]
+    fn a_remote_table_says_what_a_place_needs() {
+        let d = std::env::temp_dir().join(format!("yard-remote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(read_remote(&d), Ok(None));
+        let write = |text: &str| std::fs::write(d.join(MANIFEST_NAME), text).unwrap();
+        write("[task.build]\nsteps = ['make']\n");
+        assert_eq!(read_remote(&d), Ok(None));
+        write("[remote]\nimage = 'docker/Dockerfile'\nvolumes = ['roms']\noutputs = ['out']\nenv = ['SEED']\nplaces = ['frost', 'here']\n");
+        let r = read_remote(&d).unwrap().unwrap();
+        assert_eq!(r.image, "docker/Dockerfile");
+        assert_eq!((r.volumes, r.outputs, r.env), (vec!["roms".into()], vec!["out".into()], vec!["SEED".into()]));
+        assert_eq!(r.places, Some(vec!["frost".into(), "here".into()]));
+        assert!(!r.gpu);
+        // What cannot be used is an error for the exec and a problem on the board.
+        for (text, says) in [
+            ("[remote]\nimage = '/etc/Dockerfile'\n", "image"),
+            ("[remote]\nimage = 'Dockerfile'\noutputs = ['../up']\n", "outputs"),
+            ("[remote]\nimage = 'Dockerfile'\nvolumes = ['no-dash']\n", "volumes"),
+            ("[remote]\nimage = 'Dockerfile'\nenv = ['A=B']\n", "env"),
+            ("[remote]\nimage = 'Dockerfile'\nplace = ['frost']\n", "unknown field"),
+        ] {
+            write(text);
+            let e = read_remote(&d).unwrap_err();
+            assert!(e.contains(says), "{text}: {e}");
+            let (_, p) = parse(text);
+            assert_eq!(p.len(), 1, "{text}");
+            assert!(p[0].message.contains(says), "{text}: {p:?}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
