@@ -109,9 +109,11 @@ impl MemFrom {
             MemFrom::Learned { runs, most, like: false } => {
                 Some(format!("learned: most {} in its last {runs} good run{}", human(*most), if *runs == 1 { "" } else { "s" }))
             }
-            MemFrom::Learned { runs, most, like: true } => {
-                Some(format!("learned: most {} in {runs} runs of it with other arguments", human(*most)))
-            }
+            MemFrom::Learned { runs, most, like: true } => Some(format!(
+                "learned: most {} in {runs} run{} of it with other arguments",
+                human(*most),
+                if *runs == 1 { "" } else { "s" }
+            )),
             MemFrom::Raised { cap } => Some(format!("raised: killed at {} last time", human(*cap))),
         }
     }
@@ -582,6 +584,8 @@ mod tests {
         assert_eq!(h.mem_ask("exec.r.godot-selfplay~ee", d).0, 2 * G);
         // A manifest task has no siblings.
         assert_eq!(h.mem_ask("storefront", d), (d, MemFrom::Default));
+        let one = MemFrom::Learned { runs: 1, most: G, like: true };
+        assert_eq!(one.note().unwrap(), "learned: most 1.0 GB in 1 run of it with other arguments");
     }
 
     #[test]
