@@ -31,12 +31,33 @@ const SHORT: Duration = Duration::from_secs(60);
 /// container runs there.
 const LOST_AFTER: Duration = Duration::from_secs(600);
 
+/// What a place's commands run with when the daemon starts them (probes,
+/// polls, removals): a task's environment, `path_prepend` and
+/// `env_passthrough` included, so a wrapper named in a place's `ssh` is found
+/// as a step would find it. The daemon's own PATH is its service manager's.
+/// The runner already runs with it, so there it is never set.
+static PLACE_ENV: std::sync::RwLock<Option<BTreeMap<String, String>>> = std::sync::RwLock::new(None);
+
+/// Sets the environment place commands run with in this process.
+pub fn set_env(env: BTreeMap<String, String>) {
+    if let Ok(mut e) = PLACE_ENV.write() {
+        *e = Some(env);
+    }
+}
+
+fn place_env(c: &mut Command) {
+    if let Some(env) = PLACE_ENV.read().ok().and_then(|e| e.clone()) {
+        c.envs(env);
+    }
+}
+
 /// `script` run by the place's shell, through its `ssh` command.
 pub fn ssh(ssh: &[String], host: &str, script: &str) -> Command {
     let prog = ssh.first().cloned().unwrap_or_else(|| "ssh".into());
     #[cfg(windows)]
     let prog = crate::supervise::which(&prog).map(|p| p.to_string_lossy().to_string()).unwrap_or(prog);
     let mut c = Command::new(prog);
+    place_env(&mut c);
     c.args(ssh.iter().skip(1)).arg(host).arg(script).stdin(Stdio::null());
     #[cfg(windows)]
     {
@@ -970,6 +991,16 @@ mod tests {
         let env = container_env(&r, vars.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, ["HOME", "WANTED", "YARD_PLACE", "YARD_RUN", "YARD_VOLUME_ROMS"]);
+    }
+
+    #[test]
+    fn a_place_command_runs_with_the_task_environment() {
+        // Other tests share this process: keep their PATH, with one more entry.
+        let path = format!("/wrappers:{}", std::env::var("PATH").unwrap_or_default());
+        set_env(BTreeMap::from([("PATH".to_string(), path.clone())]));
+        let c = ssh(&["broker".into(), "exec".into()], "yard@host", "true");
+        let got = c.get_envs().find(|(k, _)| *k == "PATH").and_then(|(_, v)| v);
+        assert_eq!(got, Some(std::ffi::OsStr::new(&path)));
     }
 
     #[test]

@@ -616,7 +616,7 @@ Nothing about any one machine lives in Switchyard, as with targets: the config
 names each place, how to reach it and what it offers; a repo says what its jobs
 need. Switchyard never holds a key. A place's `ssh` is the command that reaches
 it, so a credential broker, a hardware key or a plain `ssh` with an agent
-decide when it may be used. A place needs a POSIX shell, Docker, and rsync or
+decide when it may be used. The daemon runs it with a task's environment (`path_prepend`, `env_passthrough`), so a wrapper is found as a step would find it. A place needs a POSIX shell, Docker, and rsync or
 tar; nothing of Switchyard is installed there.
 
 ### What a place is

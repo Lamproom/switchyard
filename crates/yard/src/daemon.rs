@@ -954,6 +954,7 @@ impl Daemon {
         self.plan(!self.planned);
         self.planned = true;
         self.base_env = task_env(&self.cfg, |k| std::env::var(k).ok());
+        crate::remote::set_env(self.base_env.clone());
         self.shell = if self.cfg.shell.is_empty() { supervise::default_shell() } else { self.cfg.shell.clone() };
         self.shelf = None;
         self.dirty = true;
