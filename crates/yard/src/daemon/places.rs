@@ -13,6 +13,11 @@ use yard_core::model::PlaceView;
 const DOWN_SECS: f64 = 60.0;
 /// How often a place with jobs is asked how busy they are.
 const POLL_EVERY: Duration = Duration::from_secs(5);
+/// Polls in a row a place that is up may miss and stay up. One blip (broker
+/// answering EOF, a dropped ssh) benched hoarfrost for a minute while its
+/// next poll, 5 s on, would have worked; a place that is really gone misses
+/// the next one too and goes down then.
+const MISSES_FORGIVEN: u8 = 1;
 /// How long a runner asked to stop its run on a place has before its unit is
 /// stopped (`docker stop` waits 10 seconds, then the output comes back).
 const STOP_GRACE: Duration = Duration::from_secs(90);
@@ -51,6 +56,14 @@ pub struct PlaceState {
     usage: BTreeMap<u64, (f32, u64)>,
     /// When it was down within the last hour, for the boards' timelines.
     downs: Vec<(f64, f64)>,
+    /// Polls missed in a row since it was last reached.
+    missed: u8,
+}
+
+/// Whether a missed poll leaves a place up: only one that is up, and only
+/// for its first `MISSES_FORGIVEN` misses in a row.
+fn forgive(check: &Check, missed: u8) -> bool {
+    matches!(check, Check::Up(_)) && missed <= MISSES_FORGIVEN
 }
 
 /// How many down stretches a place remembers.
@@ -330,10 +343,18 @@ impl Daemon {
         st.polled = Some(Instant::now());
         match r {
             Ok(load) => {
+                st.missed = 0;
                 st.usage = load.runs;
                 self.sweep(name, &load.containers);
             }
-            Err(why) => self.mark_down(name, &why),
+            Err(why) => {
+                st.missed = st.missed.saturating_add(1);
+                if forgive(&st.check, st.missed) {
+                    eprintln!("switchyard: place {name} missed a poll, still up: {why}");
+                } else {
+                    self.mark_down(name, &why);
+                }
+            }
         }
         self.dirty = true;
     }
@@ -358,6 +379,7 @@ impl Daemon {
         eprintln!("switchyard: place {name} is down: {why}");
         let st = self.pstate.entry(name.to_string()).or_default();
         st.since = now();
+        st.missed = 0;
         st.check = Check::Down { reason: why.to_string(), until: st.since + DOWN_SECS };
         note_down(&mut st.downs, st.since, st.since + DOWN_SECS);
         self.dirty = true;
@@ -567,5 +589,15 @@ mod tests {
         // Reached while it was not down changes nothing.
         note_up(&mut downs, 6000.0);
         assert_eq!(downs[1], (5000.0, 5060.0));
+    }
+
+    #[test]
+    fn one_missed_poll_keeps_a_place_up_and_the_second_takes_it_down() {
+        let up = Check::Up(Probe::default());
+        assert!(forgive(&up, 1));
+        assert!(!forgive(&up, 2));
+        // A place not known to be up is never kept up by a miss.
+        assert!(!forgive(&Check::Checking, 1));
+        assert!(!forgive(&Check::Down { reason: "EOF".into(), until: 0.0 }, 1));
     }
 }
