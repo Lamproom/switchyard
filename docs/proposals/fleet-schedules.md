@@ -1,7 +1,8 @@
 # Proposal: schedules and monitoring across machines
 
 Status: proposed 2026-12-16, revised the same day with Nate's answers. Every
-question is answered (see Decided at the end). Nothing is built yet.
+question is answered (see Decided at the end). Step 1 of the build order is
+done (2026-12-16); the rest is not built.
 
 Scheduled jobs and monitors are spread over four schedulers today: Switchyard
 on the desktop, TrueNAS cron on rime, Uptime Kuma on rime, and systemd timers
@@ -449,8 +450,16 @@ outside git, recorded by the copies log.
 No migration and no side-by-side running. Each piece is built, then swapped
 in for what it covers, then the old thing is deleted.
 
-1. **The rule on the desktop.** `unattended` on `[[place]]`, the `no_grant`
-   matcher, the dot-files check, the desktop's failures to Discord.
+1. **The rule on the desktop.** Done 2026-12-16: `unattended` on
+   `[[place]]`, `YARD_TRIGGER` in every run, the `no_grant` message
+   (Switchyard `0ff301b`); the nightly `grant-rule` check in dot-files; the
+   desktop's alarms to Discord through the batcher's `/yard` route, built
+   here rather than in step 4. It takes posts from the three machines'
+   addresses with no token, so no hook holds a secret. The check's first run
+   found `broker-cert-renew` asking for the private `CLOUDFLARE_API_TOKEN`
+   (Waybill f954ea71: a DNS-only token for frosty.house, before renewal
+   starts about 2027-01-30). The desktop has no direct webhook yet: while
+   rime is down its alarms reach Waybill only.
 2. **The daemon as a peer.** Headless mode, system scope, probes,
    `on_missed`, `timeout`, container tasks, links, the read-only summary.
    A musl build in the release workflow. Spec, README and skill in the same
@@ -460,8 +469,7 @@ in for what it covers, then the old thing is deleted.
 4. **rime's peer, and Kuma goes: build, swap, delete.**
    - Build: install; move every cron job in one change (the TrueNAS cron
      entries deleted in the same step, so nothing runs twice);
-     `nas-check.py` in place of `kuma-push.py`, with the exposure check; the
-     batcher's `/yard` route.
+     `nas-check.py` in place of `kuma-push.py`, with the exposure check.
    - Swap: rime's probes start posting and Kuma's app is stopped in the same
      change (its data kept), so `#alerts` never hears both. Each probe is
      tested by taking its target down on purpose.
