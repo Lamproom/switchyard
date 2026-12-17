@@ -165,7 +165,8 @@ pub mod systemd {
     pub fn available() -> bool {
         super::which("systemd-run").is_some()
             && Command::new("systemctl")
-                .args(["--user", "show-environment"])
+                .args(sys::scope_args())
+                .arg("show-environment")
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
@@ -197,7 +198,7 @@ pub mod systemd {
             // read why. The runner exits 0 once it has handed its result over,
             // so only a unit whose runner was killed fails, and `forget`
             // clears that one.
-            c.args(["--user", "--quiet"]);
+            c.args(sys::scope_args()).arg("--quiet");
             c.arg(format!("--unit={}", s.name));
             c.arg(format!("--description={}", s.description));
             c.arg(format!("--working-directory={}", s.dir.display()));
@@ -250,7 +251,7 @@ pub mod systemd {
 
         fn stop(&mut self, h: &Handle) {
             let mut c = Command::new("systemctl");
-            c.args(["--user", "stop", "--no-block", &h.name]);
+            c.args(sys::scope_args()).args(["stop", "--no-block", &h.name]);
             let _ = sys::spawn_detached(c);
         }
 
@@ -284,7 +285,7 @@ pub mod systemd {
             self.state.remove(&h.name);
             let reset = |unit: &str| {
                 let mut c = Command::new("systemctl");
-                c.args(["--user", "reset-failed", unit]);
+                c.args(sys::scope_args()).args(["reset-failed", unit]);
                 let _ = sys::spawn_detached(c);
             };
             if failed {

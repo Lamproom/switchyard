@@ -1456,8 +1456,8 @@ impl Daemon {
         // An isolated daemon (a demo, a test) must not start the user's own
         // installed board.
         #[cfg(target_os = "linux")]
-        if !paths::isolated() {
-            let has_unit = sys::systemctl_user(&["cat", "switchyard-board.service"]).is_some_and(|t| !t.is_empty());
+        if !paths::isolated() && !sys::system_scope() {
+            let has_unit = sys::systemctl_scoped(&["cat", "switchyard-board.service"]).is_some_and(|t| !t.is_empty());
             if has_unit {
                 let mut c = Command::new("systemctl");
                 c.args(["--user", "start", "switchyard-board.service"]);

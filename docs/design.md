@@ -1158,6 +1158,15 @@ talks to it; a normal daemon's tasks are not marked so. Inside a task (`YARD_TAS
 set) `yard` never starts a daemon of its own, which would end with the task's
 unit.
 
+**Headless, as a system service.** A machine with no desktop (a NAS, a
+server) runs the daemon as a system service, as root, with the three
+directories above pointing beside the binary (a pool dataset that survives
+system upgrades) and `SWITCHYARD_SCOPE=system`: its runs are then units of
+systemd's system manager (`systemd-run` and `systemctl` without `--user`),
+since no user manager runs there. Nothing in it needs a display: no board is
+started, and notifications that cannot be sent are dropped. `yard` on that
+machine finds the daemon given the same variables.
+
 ## Config reference
 
 ```toml

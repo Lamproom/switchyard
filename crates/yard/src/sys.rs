@@ -252,9 +252,28 @@ pub fn pacman_tools() -> Vec<ShelfItem> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn systemctl_user(args: &[&str]) -> Option<String> {
-    let out = Command::new("systemctl").arg("--user").args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+pub fn systemctl_scoped(args: &[&str]) -> Option<String> {
+    let out = Command::new("systemctl").args(scope_args()).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Whether this daemon's runs are units of systemd's system manager rather
+/// than the user's: `SWITCHYARD_SCOPE=system`, for a headless daemon run as
+/// a system service (a NAS, a server) where no user manager runs.
+#[cfg(target_os = "linux")]
+pub fn system_scope() -> bool {
+    static SYSTEM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SYSTEM.get_or_init(|| std::env::var("SWITCHYARD_SCOPE").is_ok_and(|v| v == "system"))
+}
+
+/// What `systemctl` and `systemd-run` are given for this daemon's manager.
+#[cfg(target_os = "linux")]
+pub fn scope_args() -> &'static [&'static str] {
+    if system_scope() {
+        &[]
+    } else {
+        &["--user"]
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -263,7 +282,7 @@ pub fn unit_properties(unit: &str, props: &[&str]) -> BTreeMap<String, String> {
     let joined = props.join(",");
     let p = format!("--property={joined}");
     args.push(&p);
-    let text = systemctl_user(&args).unwrap_or_default();
+    let text = systemctl_scoped(&args).unwrap_or_default();
     text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
