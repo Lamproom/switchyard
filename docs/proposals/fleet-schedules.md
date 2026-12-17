@@ -1,7 +1,7 @@
 # Proposal: schedules and monitoring across machines
 
 Status: proposed 2026-12-16, revised the same day with Nate's answers. Every
-question is answered (see Decided at the end). Steps 1 and 2 of the build
+question is answered (see Decided at the end). Steps 1 to 3 of the build
 order are done (2026-12-16); the rest is not built.
 
 Scheduled jobs and monitors are spread over four schedulers today: Switchyard
@@ -472,8 +472,19 @@ in for what it covers, then the old thing is deleted.
    leaves their Discord posts to the peer). Still owed by later steps: the
    boards' swarm view (step 7) and exec through peers (step 8). Released
    together once step 2 is whole.
-3. **hoarfrost's peer.** It runs nothing today, so nothing can break. Its
-   probes of rime's apps, Internet and the plos box go live here.
+3. **hoarfrost's peer.** Done 2026-12-16 with release 0.6.0: the static
+   `yard` in dataset `slush/yard-peer`, started as the system unit
+   `yard-peer` (`Restart=always`) by TrueNAS init script 1 (POSTINIT); 22
+   probes (rime, then Nginx Proxy Manager, then each app Kuma watches; the
+   batcher and the Wi-Fi guard; the internet, then the plos box's three
+   ports); a hook that posts failures, missed runs and probe changes to the
+   batcher's `/yard` route and straight to `#alerts` while rime is away. The
+   `yard` user may `sudo -n` only `yard link` and `yard link --attended`
+   besides Docker; broker's public `YARD_LINK_KEY` forces `yard link` from
+   the desktop, whose `[[peer]]` reads it with no grant and acts over the
+   attended link with `YARD_SSH_KEY`. Kuma keeps running until step 4, so a
+   rime outage is told by both until then. Its layout and source are in the
+   notes repo, `homelab/hoarfrost/yard-peer/`.
 4. **rime's peer, and Kuma goes: build, swap, delete.**
    - Build: install; move every cron job in one change (the TrueNAS cron
      entries deleted in the same step, so nothing runs twice);
