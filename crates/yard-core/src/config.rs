@@ -139,6 +139,9 @@ pub struct HooksConfig {
     /// After every finished run (ok or failed, not stopped), with `YARD_*`
     /// variables describing it.
     pub on_finish: Option<String>,
+    /// After a scheduled run that did not happen (a `missed` record), with
+    /// the same variables and `YARD_OUTCOME=missed`.
+    pub on_missed: Option<String>,
 }
 
 /// A systemd timer someone else installed, watched as a read-only tile.

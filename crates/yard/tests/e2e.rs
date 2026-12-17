@@ -1124,10 +1124,25 @@ steps = ["{s30}"]
         ),
     )
     .unwrap();
+    // `on_missed` hears of each gap once.
+    let heard = sb.root.join("missed.txt");
+    let heard_s = heard.to_string_lossy().replace('\\', "/");
+    let hook = if cfg!(windows) {
+        format!("echo %YARD_TASK% %YARD_OUTCOME% %YARD_TRIGGER% >> \"{heard_s}\"")
+    } else {
+        format!("echo \"$YARD_TASK $YARD_OUTCOME $YARD_TRIGGER\" >> '{heard_s}'")
+    };
+    let cfg = sb.root.join("config/config.toml");
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str(&format!("[hooks]\non_missed = {}\n", toml_str(&hook)));
+    std::fs::write(&cfg, text).unwrap();
     sb.start();
     let missed = |sb: &Sandbox, id: &str| outcomes(sb, id).iter().filter(|o| *o == "missed").count();
     // One record for the gap, however many slots it took.
     until("the missed runs", 15, || missed(&sb, "often") == 1 && missed(&sb, "nightly") == 1);
+    until("the on_missed hooks", 20, || std::fs::read_to_string(&heard).unwrap_or_default().lines().count() >= 2);
+    let lines = std::fs::read_to_string(&heard).unwrap();
+    assert!(lines.contains("often missed schedule") && lines.contains("nightly missed schedule"), "{lines}");
     let t = sb.task("often");
     assert_eq!(t["overdue"]["runs"], 9, "{t}");
     assert_eq!(t["phase"], "idle");

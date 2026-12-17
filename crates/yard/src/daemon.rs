@@ -102,8 +102,9 @@ enum Msg {
     InspectActed(PathBuf),
     /// Every watched timer, as just read.
     Timers(Vec<TimerState>),
-    /// The `on_finish` hook ran: `None` when it passed, else why not.
-    Hook(Option<String>),
+    /// A hook ran (`on_finish`, `on_missed`): `None` when it passed, else
+    /// why not.
+    Hook(&'static str, Option<String>),
     /// A place was reached, or why not.
     PlaceChecked(String, Result<crate::remote::Probe, String>),
     /// How busy a place's jobs are, or why it could not be asked.
@@ -394,8 +395,8 @@ pub struct Daemon {
     journals: std::collections::HashSet<String>,
     timers_at: Option<Instant>,
     timers_busy: bool,
-    /// The last `on_finish` hook failure, shown as a problem until one passes.
-    hook_problem: Option<String>,
+    /// Each hook's last failure, shown as a problem until one of it passes.
+    hook_problems: BTreeMap<&'static str, String>,
     /// Places from the config that can be used, in the order they are filled.
     places: Vec<yard_core::config::PlaceConfig>,
     /// What is known of each: reached or not, and its jobs' load.
@@ -545,6 +546,8 @@ pub fn local_time(secs: f64) -> String {
 
 /// How a hook is run.
 struct Hook {
+    /// Its key in `[hooks]`, as problems name it.
+    name: &'static str,
     shell: Vec<String>,
     cmd: String,
     env: BTreeMap<String, String>,
@@ -574,7 +577,7 @@ fn run_hook_command(h: &Hook) -> Option<String> {
     std::os::unix::process::CommandExt::process_group(&mut c, 0);
     let mut child = match c.spawn() {
         Ok(ch) => ch,
-        Err(e) => return Some(format!("hooks.on_finish could not start: {e}")),
+        Err(e) => return Some(format!("hooks.{} could not start: {e}", h.name)),
     };
     let start = Instant::now();
     let status = loop {
@@ -602,8 +605,8 @@ fn run_hook_command(h: &Hook) -> Option<String> {
     let log = paths::tilde(&h.log);
     match status {
         Some(s) if s.success() => None,
-        Some(s) => Some(format!("hooks.on_finish failed ({s}); see {log}")),
-        None => Some(format!("hooks.on_finish ran past a minute and was stopped; see {log}")),
+        Some(s) => Some(format!("hooks.{} failed ({s}); see {log}", h.name)),
+        None => Some(format!("hooks.{} ran past a minute and was stopped; see {log}", h.name)),
     }
 }
 
@@ -811,7 +814,7 @@ impl Daemon {
             journals: Default::default(),
             timers_at: None,
             timers_busy: false,
-            hook_problem: None,
+            hook_problems: BTreeMap::new(),
             places: vec![],
             pstate: HashMap::new(),
             lanes: BTreeMap::new(),
@@ -875,11 +878,12 @@ impl Daemon {
                     self.inspect_history();
                     self.inspect_assemble();
                 }
-                Msg::Hook(p) => {
-                    if self.hook_problem != p {
-                        self.hook_problem = p;
-                        self.dirty = true;
-                    }
+                Msg::Hook(name, p) => {
+                    let changed = match p {
+                        Some(p) => self.hook_problems.insert(name, p.clone()).as_ref() != Some(&p),
+                        None => self.hook_problems.remove(name).is_some(),
+                    };
+                    self.dirty |= changed;
                 }
                 Msg::Timers(states) => {
                     self.timers_busy = false;
@@ -2676,16 +2680,18 @@ impl Daemon {
         })
     }
 
-    /// Runs `hooks.on_finish` for a finished run, off the event loop, with
-    /// `YARD_*` variables describing it. Its output goes to `hooks.log`; a
-    /// failure becomes a problem on the board until a later one passes.
+    /// Runs `hooks.on_finish` for a finished run, or `hooks.on_missed` for
+    /// one that did not happen, off the event loop, with `YARD_*` variables
+    /// describing it. Its output goes to `hooks.log`; a failure becomes a
+    /// problem on the board until a later run of the same hook passes.
     fn run_hook(&self, rec: &RunRecord, tags: &[String], dir: &Path) {
-        let Some(cmd) = self.cfg.hooks.on_finish.clone().filter(|c| !c.trim().is_empty()) else { return };
-        let outcome = match rec.outcome {
-            Outcome::Ok => "ok",
-            Outcome::Failed => "failed",
-            Outcome::Stopped | Outcome::Missed => return,
+        let (name, cmd, outcome) = match rec.outcome {
+            Outcome::Ok => ("on_finish", &self.cfg.hooks.on_finish, "ok"),
+            Outcome::Failed => ("on_finish", &self.cfg.hooks.on_finish, "failed"),
+            Outcome::Missed => ("on_missed", &self.cfg.hooks.on_missed, "missed"),
+            Outcome::Stopped => return,
         };
+        let Some(cmd) = cmd.clone().filter(|c| !c.trim().is_empty()) else { return };
         let trigger = match rec.trigger {
             Trigger::Manual => "manual",
             Trigger::Schedule => "schedule",
@@ -2711,6 +2717,7 @@ impl Daemon {
             env.insert(k.to_string(), v);
         }
         let hook = Hook {
+            name,
             shell: self.shell.clone(),
             cmd,
             env,
@@ -2722,7 +2729,7 @@ impl Daemon {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let problem = run_hook_command(&hook);
-            let _ = tx.send(Msg::Hook(problem));
+            let _ = tx.send(Msg::Hook(name, problem));
             let _ = tx.send(Msg::Wake);
         });
     }
@@ -2904,7 +2911,7 @@ impl Daemon {
         };
         eprintln!("switchyard: {id}: {message}");
         let run = self.take_run_id();
-        crate::runlog::append(&RunRecord {
+        let rec = RunRecord {
             run,
             task: id.to_string(),
             label,
@@ -2928,7 +2935,11 @@ impl Daemon {
             log: None,
             trigger: Trigger::Schedule,
             place: None,
-        });
+        };
+        crate::runlog::append(&rec);
+        if let Some(def) = self.def(id) {
+            self.run_hook(&rec, &def.tags, &def.dir);
+        }
         self.history_rev += 1;
         self.overdue(id, at, runs, why);
     }
@@ -3553,7 +3564,7 @@ impl Daemon {
         let mut tasks = tasks;
         tasks.extend(self.watch.iter().map(|w| self.timer_view(w, t)));
         let mut problems = self.problems.clone();
-        if let Some(p) = &self.hook_problem {
+        for p in self.hook_problems.values() {
             problems.push(Problem { file: paths::tilde(&paths::config_file()), message: p.clone() });
         }
         for t in &self.tasks {
@@ -4231,6 +4242,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("yard-hook-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let hook = Hook {
+            name: "on_finish",
             shell: vec!["sh".into(), "-c".into()],
             cmd: "sleep 60 & echo $! > pid; wait".into(),
             env: BTreeMap::new(),

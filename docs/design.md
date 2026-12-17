@@ -441,7 +441,20 @@ The command gets the daemon's environment plus:
 | `YARD_RUN`, `YARD_STARTED`, `YARD_ENDED` | the run id and its times in unix seconds |
 | `YARD_TAGS`, `YARD_DIR` | the task's tags (space-separated) and directory |
 
-It runs off the event loop with a minute to finish (past it, the command and
+`hooks.on_missed` runs the same way for each `missed` record (one per gap,
+however many slots it took; see Overdue), with the same variables:
+`YARD_OUTCOME` is `missed`, `YARD_TRIGGER` `schedule`, and `YARD_MESSAGE`
+says which slots ("the 03:00 run did not happen: the machine was asleep").
+A job that must run can tell someone it did not, as `on_finish` tells of a
+failure.
+
+**Timeouts.** A task's `timeout` (`"90s"`, `"20m"`, `"2h"`, `"1h30m"`)
+limits its steps: past it the run is killed and fails with "ran past its 2h
+timeout", so a hung job is a failure the hooks hear of rather than a quiet
+run that holds every later slot (a slot finding it still going is missed).
+A server's `run` is not limited, only its build.
+
+Each hook runs off the event loop with a minute to finish (past it, the command and
 everything it started are killed), in the task's directory, and its output
 goes to `~/.local/state/switchyard/hooks.log`. A hook that
 exits non-zero or runs past the minute is a problem on the board until a
@@ -1135,7 +1148,7 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | `~/.local/state/switchyard/logs/<task>.log` | Default log location. The previous run is kept as `<task>.log.1`. |
 | `~/.local/state/switchyard/logs/exec/<task>.<run>.log` | One log per `yard exec` run. |
 | `~/.local/state/switchyard/timers/<id>.log` | A watched timer's last run, from the journal. |
-| `~/.local/state/switchyard/hooks.log` | What `hooks.on_finish` printed, run by run. |
+| `~/.local/state/switchyard/hooks.log` | What `hooks.on_finish` and `hooks.on_missed` printed, run by run. |
 | `~/.local/state/switchyard/inspection.json` | Inspection cache: per repo, the HEAD it was read at and per-month counts. Only with `[inspection]`. |
 | `$XDG_RUNTIME_DIR/switchyard/yard.sock` | Daemon socket (macOS: under `$TMPDIR`; Windows: `yard.port`, a localhost port and token). |
 | `$XDG_RUNTIME_DIR/switchyard/daemon.lock` | Held by the running daemon, so two started at once cannot both serve. |
@@ -1281,6 +1294,7 @@ A command run after every finished run; see Hooks:
 ```toml
 [hooks]
 on_finish = "~/.config/switchyard/bin/on-finish.sh"
+on_missed = "~/.config/switchyard/bin/on-missed.sh"   # a scheduled slot that did not happen
 ```
 
 Watched timers, one table each (Linux):
