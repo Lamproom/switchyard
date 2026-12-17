@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/hero.svg" width="100%" alt="A floating waybar of frosted pills whose Switchyard signal is amber with a 2: two builds are going. A click springs the board out of it: Projects, Deploys, Desk, History, Inspection and Shelf tabs, the main line with its memory gauge, and eight tiles. storefront finishes on the main line and android takes its place, then ledger-api fails and the signal turns red. A click on its tile opens the log on the TypeScript error, which acknowledges the failure: the signal is amber again. The error is copied with its context and the board closes.">
+  <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating waybar of frosted pills, with Neovide open on ledger-api's invoice.ts. The Switchyard signal is amber: storefront is building on the main line. A click springs the board out of it on its Overview tab: the main line with storefront on it and ledger-api and android queued behind, their train of cars over an hour's timeline, then the pinned tasks with their letters. storefront finishes and ledger-api takes the line, then fails in tsc: the signal turns red, the editor underlines minimumCharge on line 212, android takes the line, and ledger-api waits under Needs you. A click on it opens its log on the TypeScript error, which acknowledges the failure: the signal is amber again, for android. The error is copied with its context and a click outside closes the board.">
 </p>
 
 <p align="center">
