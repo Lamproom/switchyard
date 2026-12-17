@@ -160,8 +160,9 @@ commands directly: queuing again would wait behind your own task.
 ## Heavy commands on places
 
 A repo whose `.yard.toml` has a `[remote]` table sends its execs to places
-(other machines with Docker, listed as `[[place]]` in the user's config): the
-working tree, uncommitted changes included, is synced there, the command runs
+(peers with Docker, listed as `[[place]]` in the user's config, with a
+`[serve]` table in their own): the working tree, uncommitted changes
+included, goes there over the peer's attended link, the command runs
 in the repo's image, its output streams back with its exit code, and
 `[remote].outputs` come back into the exec's directory, failed runs included.
 Sync, image and output notes go to stderr in `===== sync =====` style
@@ -201,7 +202,10 @@ volumes = ["roms"]                 # each place must offer these
 places = ["frost", "here"]         # order; "here" lets it spill to this machine
 ```
 
-Places and their limits are the user's config: ask before adding one.
+Places and their limits are the user's config (`[[place]]` here, `[serve]`
+on the place): ask before adding one. A run there goes on while the link is
+down; `switchyard: lost <place> (<why>), trying again` in the log means the
+exec is waiting to reach it again, not that the job failed.
 
 ## Where each build is
 

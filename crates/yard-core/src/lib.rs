@@ -19,6 +19,7 @@ pub mod probe;
 pub mod protocol;
 pub mod schedule;
 pub mod search;
+pub mod serve;
 pub mod size;
 pub mod status;
 pub mod summary;

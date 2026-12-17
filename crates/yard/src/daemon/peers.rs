@@ -89,6 +89,8 @@ pub struct Peer {
     since: f64,
     reason: String,
     copy: Copy,
+    /// What it offers as a place: its served lane, from its last snapshot.
+    serve: Option<yard_core::model::PlaceView>,
     runs: usize,
     wire: Arc<Mutex<Wire>>,
     /// Which dial this is; events from an older one are dropped.
@@ -108,6 +110,7 @@ impl Peer {
             since: t,
             reason: String::new(),
             copy,
+            serve: None,
             runs,
             wire: Arc::new(Mutex::new(Wire::default())),
             gen: 0,
@@ -115,6 +118,20 @@ impl Peer {
             wait: RETRY.0,
             child: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// What it offers as a place, while its link is up.
+    pub fn serve(&self) -> Option<&yard_core::model::PlaceView> {
+        self.serve.as_ref().filter(|_| self.state == "up")
+    }
+
+    /// How its link stands ("connecting", "up", "down") and why.
+    pub fn state(&self) -> (&'static str, &str) {
+        (self.state, &self.reason)
+    }
+
+    pub fn state_since(&self) -> f64 {
+        self.since
     }
 
     fn hang_up(&self) {
@@ -216,6 +233,8 @@ impl Daemon {
                 }
                 p.copy = c;
                 self.dirty |= !same;
+                self.dirty |= p.serve != snap.serve;
+                p.serve = snap.serve.clone();
             }
             PeerEvent::Runs(recs, count, first) => {
                 p.runs = count;

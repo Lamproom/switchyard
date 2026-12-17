@@ -1,13 +1,19 @@
 //! The main line's lanes on places: where an exec may run, which lane a job
 //! takes, what is known of each place, and what a runner gets to run a job
 //! there. See "Places" in docs/design.md.
+//!
+//! A place is a peer: what it offers and how busy it is come from its own
+//! snapshot, read over the ordinary link (its `serve` view), and a job goes
+//! to it over the attended link. A machine with `[serve]` has a lane of its
+//! own, `served`, that runs what its peers send in Docker here: that lane is
+//! the one whose Docker this daemon asks after.
 
 use super::*;
 use crate::remote::{self, Load, Probe};
-use crate::spec::RemoteSpec;
-use yard_core::config::{PlaceConfig, HERE};
+use crate::spec::{PeerDial, RemoteSpec, Served};
+use yard_core::config::{PlaceConfig, ServeConfig, HERE, SERVED};
 use yard_core::manifest::{Placement, Remote};
-use yard_core::model::{JobMem, PlaceView};
+use yard_core::model::{JobMem, PlaceView, ServedFrom};
 
 /// How long a place that could not be reached is skipped.
 const DOWN_SECS: f64 = 60.0;
@@ -125,15 +131,17 @@ pub enum Pick {
     Nowhere(String),
 }
 
-/// What a place offers its jobs together: what the config says, or half of
-/// what its Docker has.
-fn capacity(p: &PlaceConfig, probe: &Probe) -> (f32, u64) {
+/// What the served lane offers its jobs together: what `[serve]` says, or
+/// half of what Docker has.
+fn capacity(p: &ServeConfig, probe: &Probe) -> (f32, u64) {
     (p.cores.unwrap_or((probe.cpus / 2.0).max(1.0)), p.mem_bytes().unwrap_or(probe.mem / 2))
 }
 
 impl Daemon {
     pub(super) fn reload_places(&mut self) {
-        let (ok, why) = self.cfg.usable_places();
+        let (ok, mut why) = self.cfg.usable_places();
+        let (serve, bad) = self.cfg.usable_serve();
+        why.extend(bad);
         let file = paths::tilde(&paths::config_file());
         self.problems.extend(why.into_iter().map(|message| Problem { file: file.clone(), message }));
         // A place whose config changed is reached again.
@@ -142,8 +150,18 @@ impl Daemon {
                 self.pstate.remove(&p.name);
             }
         }
-        self.pstate.retain(|k, _| ok.iter().any(|p| &p.name == k));
+        if serve != self.serve {
+            self.pstate.remove(SERVED);
+        }
+        self.pstate.retain(|k, _| k == SERVED || ok.iter().any(|p| &p.name == k));
         self.places = ok;
+        self.serve = serve;
+    }
+
+    /// Every lane but here, in the order they are shown: the served one,
+    /// then each place.
+    pub(super) fn lane_names(&self) -> Vec<String> {
+        self.serve.iter().map(|_| SERVED.to_string()).chain(self.places.iter().map(|p| p.name.clone())).collect()
     }
 
     /// Where an exec may run: None for here as always; the lanes it may take
@@ -193,10 +211,10 @@ impl Daemon {
             };
             if unattended && !p.unattended {
                 skipped.push(format!("{n} needs an attended key: scheduled work may not use it"));
-            } else if let Some(v) = remote.volumes.iter().find(|v| !p.volumes.contains_key(*v)) {
-                skipped.push(format!("{n}: no volume {v}"));
-            } else if remote.gpu && p.gpu.is_none() {
-                skipped.push(format!("{n}: no gpu"));
+            } else if let Some(why) = self.peer_serve(p).and_then(|v| lacks(v, &remote)) {
+                // What it offers is known while its link is up; else its
+                // lane says so when the job comes to it.
+                skipped.push(format!("{n}: {why}"));
             } else {
                 lanes.push(n);
             }
@@ -207,7 +225,7 @@ impl Daemon {
         if lanes.iter().any(|l| l != HERE) && !root.join(&remote.image).is_file() {
             return Err(format!("{}: [remote] image {} is not there", file(), remote.image));
         }
-        Ok(Some(Placement { lanes, remote, root, skipped }))
+        Ok(Some(Placement { lanes, remote, root, skipped, served: None }))
     }
 
     /// The first of a job's lanes with room. One a job ahead waits for is
@@ -264,23 +282,104 @@ impl Daemon {
         }
     }
 
-    /// Whether a place can take `head` now, by the line's own rules: under
-    /// its `max_jobs`, every job there judged, their cores (from `docker
-    /// stats`) and memory with the head's under what it offers.
+    /// Whether a lane other than here can take `head` now.
     fn place_room(&mut self, name: &str, head: &TaskDef) -> Room {
+        if name == SERVED {
+            self.served_room(head)
+        } else {
+            self.peer_room(name, head)
+        }
+    }
+
+    /// What a place's peer says of itself as a place: its served lane, read
+    /// over the ordinary link. None while that is not known.
+    fn peer_serve(&self, p: &PlaceConfig) -> Option<&PlaceView> {
+        self.peers.iter().find(|q| q.cfg.name == p.peer_name())?.serve()
+    }
+
+    /// Whether a place can take `head` now, from what its peer last said: its
+    /// link is up, it takes execs, it has what the job needs, and by the
+    /// line's own rules its jobs (with this machine's that it has not shown
+    /// yet) and the head fit its `max_jobs`, cores and memory.
+    fn peer_room(&mut self, name: &str, head: &TaskDef) -> Room {
         let Some(cfg) = self.places.iter().find(|p| p.name == name).cloned() else {
             return Room::Down("not in the config".into());
         };
-        let probe = match self.pstate.get(name).map(|s| s.check.clone()).unwrap_or_default() {
+        // Its attended link failed a moment ago (no grant, say).
+        if let Some(Check::Down { reason, until }) = self.pstate.get(name).map(|s| &s.check) {
+            if now() < *until {
+                return Room::Down(reason.clone());
+            }
+        }
+        let Some(peer) = self.peers.iter().find(|q| q.cfg.name == cfg.peer_name()) else {
+            return Room::Down(format!("no peer {}", cfg.peer_name()));
+        };
+        match peer.state() {
+            ("connecting", _) => return Room::Checking,
+            ("up", _) => {}
+            (_, why) => return Room::Down(if why.is_empty() { "unreachable".into() } else { why.to_string() }),
+        }
+        let Some(v) = peer.serve().cloned() else {
+            return Room::Down("takes no execs: no [serve] in its config".into());
+        };
+        if v.state == "down" {
+            return Room::Down(v.reason.clone().unwrap_or_else(|| "its Docker is down".into()));
+        }
+        if let Some(why) = head.place.as_ref().and_then(|p| lacks(&v, &p.remote)) {
+            return Room::Down(why);
+        }
+        // This machine's jobs it has not shown yet: started since it last said.
+        let unseen: Vec<String> = self
+            .lanes
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(|j| {
+                let run = self.rt.get(*j).and_then(|r| r.run);
+                !v.from.values().any(|f| f.owner == self.owner && Some(f.run) == run)
+            })
+            .cloned()
+            .collect();
+        let jobs = v.jobs.len() + unseen.len();
+        if jobs >= v.max_jobs.max(1) {
+            return Room::Full;
+        }
+        if jobs == 0 {
+            return Room::Go;
+        }
+        let busiest = |id: &str| self.history.busiest(&self.stats_of(id)).unwrap_or(0.0);
+        if let Some(cores) = v.cores {
+            let load = v.cores_used + unseen.iter().map(|j| busiest(j)).sum::<f32>() + busiest(&head.id);
+            if load > cores {
+                return Room::Full;
+            }
+        }
+        if let Some(mem) = v.mem {
+            let asked = v.mem_asked + unseen.iter().map(|j| self.line_mem(j).0).sum::<u64>();
+            if asked.saturating_add(self.mem_ask(head).0.min(mem)) > mem {
+                return Room::Full;
+            }
+        }
+        Room::Go
+    }
+
+    /// Whether the served lane can take `head` now, by the line's own rules:
+    /// under its `max_jobs`, every job there judged, their cores (from
+    /// `docker stats`) and memory with the head's under what it offers.
+    fn served_room(&mut self, head: &TaskDef) -> Room {
+        let Some(cfg) = self.serve.clone() else {
+            return Room::Down("no [serve] in the config".into());
+        };
+        let probe = match self.pstate.get(SERVED).map(|s| s.check.clone()).unwrap_or_default() {
             Check::Up(p) => p,
             Check::Checking => return Room::Checking,
             Check::Down { reason, until } if now() < until => return Room::Down(reason),
             _ => {
-                self.check_place(&cfg);
+                self.check_served(&cfg);
                 return Room::Checking;
             }
         };
-        let jobs = self.lanes.get(name).cloned().unwrap_or_default();
+        let jobs = self.lanes.get(SERVED).cloned().unwrap_or_default();
         if jobs.len() >= cfg.max_jobs.max(1) {
             return Room::Full;
         }
@@ -308,9 +407,10 @@ impl Daemon {
         Room::Go
     }
 
-    /// Reaches a place, off the event loop.
-    fn check_place(&mut self, cfg: &PlaceConfig) {
-        let st = self.pstate.entry(cfg.name.clone()).or_default();
+    /// Asks this machine's Docker what it has for the served lane, off the
+    /// event loop.
+    fn check_served(&mut self, cfg: &ServeConfig) {
+        let st = self.pstate.entry(SERVED.to_string()).or_default();
         if st.busy {
             return;
         }
@@ -320,7 +420,7 @@ impl Daemon {
         let (tx, cfg, owner) = (self.tx.clone(), cfg.clone(), self.owner.clone());
         std::thread::spawn(move || {
             let r = remote::probe(&cfg, &owner);
-            let _ = tx.send(Msg::PlaceChecked(cfg.name.clone(), r));
+            let _ = tx.send(Msg::PlaceChecked(SERVED.to_string(), r));
         });
     }
 
@@ -367,17 +467,17 @@ impl Daemon {
         self.dirty = true;
     }
 
-    /// Removes this daemon's containers on a place that no run of it knows:
-    /// left by a runner that died, or that could not remove its own.
+    /// Removes the served lane's containers that no run here knows: left by
+    /// a runner that died, or that could not remove its own.
     fn sweep(&mut self, name: &str, containers: &[(String, String)]) {
         let gone: Vec<String> = containers
             .iter()
             .filter(|(c, _)| remote::run_of(c).is_none_or(|run| !self.runs.contains_key(&run)))
             .map(|(c, _)| c.clone())
             .collect();
-        let Some(cfg) = self.places.iter().find(|p| p.name == name).cloned() else { return };
+        let Some(cfg) = self.serve.clone().filter(|_| name == SERVED) else { return };
         if !gone.is_empty() {
-            eprintln!("switchyard: removing {} from {name}: no run follows them", gone.join(", "));
+            eprintln!("switchyard: removing {} from the served lane: no run follows them", gone.join(", "));
             std::thread::spawn(move || remote::remove(&cfg, &gone));
         }
     }
@@ -463,113 +563,181 @@ impl Daemon {
         for h in late {
             self.sup.stop(&h);
         }
-        for p in self.places.clone() {
-            if self.lanes.get(&p.name).is_none_or(|j| j.is_empty()) {
-                continue;
-            }
-            let st = self.pstate.entry(p.name.clone()).or_default();
-            if st.busy || st.polled.is_some_and(|t| t.elapsed() < POLL_EVERY) {
-                continue;
-            }
-            st.busy = true;
-            let (tx, owner) = (self.tx.clone(), self.owner.clone());
-            std::thread::spawn(move || {
-                let r = remote::poll(&p, &owner);
-                let _ = tx.send(Msg::PlaceLoad(p.name.clone(), r));
-            });
+        // A place's load is its peer's to read; only the served lane is
+        // this machine's own Docker.
+        let Some(p) = self.serve.clone() else { return };
+        if self.lanes.get(SERVED).is_none_or(|j| j.is_empty()) {
+            return;
         }
+        let st = self.pstate.entry(SERVED.to_string()).or_default();
+        if st.busy || st.polled.is_some_and(|t| t.elapsed() < POLL_EVERY) {
+            return;
+        }
+        st.busy = true;
+        let (tx, owner) = (self.tx.clone(), self.owner.clone());
+        std::thread::spawn(move || {
+            let r = remote::poll(&p, &owner);
+            let _ = tx.send(Msg::PlaceLoad(SERVED.to_string(), r));
+        });
     }
 
-    /// A run's cores and memory on its place, as last read.
+    /// A run's cores and memory on its place, as last read: here for the
+    /// served lane, from the peer's own view for a place.
     pub(super) fn place_usage(&self, place: &str, run: u64) -> (Option<f32>, Option<u64>) {
-        match self.pstate.get(place).and_then(|s| s.usage.get(&run)) {
-            Some((cpu, mem)) => (Some(*cpu), Some(*mem)),
-            None => (None, None),
+        if place == SERVED {
+            return match self.pstate.get(place).and_then(|s| s.usage.get(&run)) {
+                Some((cpu, mem)) => (Some(*cpu), Some(*mem)),
+                None => (None, None),
+            };
         }
+        let Some(v) = self.places.iter().find(|p| p.name == place).and_then(|p| self.peer_serve(p)) else { return (None, None) };
+        let Some(task) = v.from.iter().find(|(_, f)| f.owner == self.owner && f.run == run).map(|(t, _)| t) else {
+            return (None, None);
+        };
+        (v.job_cores.get(task).copied(), v.job_mem.get(task).map(|m| m.used))
     }
 
     pub(super) fn place_views(&self) -> Vec<PlaceView> {
-        self.places
-            .iter()
-            .map(|p| {
-                let st = self.pstate.get(&p.name);
-                let check = st.map(|s| s.check.clone()).unwrap_or_default();
-                let (state, reason, until, probe) = match check {
-                    Check::Unknown => ("unknown", None, None, None),
-                    Check::Checking => ("checking", None, None, None),
-                    Check::Up(probe) => ("up", None, None, Some(probe)),
-                    Check::Down { reason, until } if until > now() => ("down", Some(reason), Some(until), None),
-                    Check::Down { reason, .. } => ("unknown", Some(reason), None, None),
-                };
-                let ours: Vec<u64> = self.runs.values().filter(|r| r.place.as_deref() == Some(&p.name)).map(|r| r.id).collect();
-                let job_cores = self
-                    .runs
-                    .values()
-                    .filter(|r| r.place.as_deref() == Some(&p.name))
-                    .filter_map(|r| Some((r.task.clone(), st?.usage.get(&r.id)?.0)))
-                    .collect();
-                let jobs = self.lanes.get(&p.name).cloned().unwrap_or_default();
-                let t = now();
-                // From 0.0: an empty float sum is -0.0.
-                let usage = |f: &dyn Fn(&(f32, u64)) -> f64| -> f64 {
-                    st.map(|s| ours.iter().filter_map(|r| s.usage.get(r)).map(f).fold(0.0, |a, b| a + b)).unwrap_or(0.0)
-                };
-                let cap = probe.as_ref().map(|pr| capacity(p, pr));
-                let job_mem: BTreeMap<String, JobMem> = jobs
-                    .iter()
-                    .filter_map(|j| {
-                        let r = self.rt.get(j)?;
-                        let m = r.meta.as_ref()?;
-                        Some((j.clone(), JobMem { asked: m.mem_cap.unwrap_or(0), used: r.mem.unwrap_or(0), peak: m.peak.unwrap_or(0) }))
-                    })
-                    .collect();
-                PlaceView {
-                    name: p.name.clone(),
-                    host: p.host.clone(),
-                    state: state.into(),
-                    reason,
-                    since: st.map(|s| s.since).unwrap_or(0.0),
-                    until,
-                    full: jobs.len() >= p.max_jobs.max(1) || (!self.queue.is_empty() && self.full.contains(&p.name)),
-                    jobs,
-                    max_jobs: p.max_jobs,
-                    job_cores,
-                    downs: st
-                        .map(|s| s.downs.iter().filter(|d| d.1 >= t - yard_core::line::WINDOW_SECS).map(|d| (d.0, d.1.min(t))).collect())
-                        .unwrap_or_default(),
-                    cores: cap.map(|c| c.0).or(p.cores),
-                    cores_used: usage(&|u| u.0 as f64) as f32,
-                    mem: cap.map(|c| c.1).or(p.mem_bytes()),
-                    mem_used: usage(&|u| u.1 as f64) as u64,
-                    mem_asked: job_mem.values().map(|m| m.asked).sum(),
-                    job_mem,
-                }
+        self.serve_view().into_iter().chain(self.places.iter().map(|p| self.peer_place_view(p))).collect()
+    }
+
+    /// The memory each job on a lane asked for and uses, by task.
+    fn job_mem(&self, jobs: &[String]) -> BTreeMap<String, JobMem> {
+        jobs.iter()
+            .filter_map(|j| {
+                let r = self.rt.get(j)?;
+                let m = r.meta.as_ref()?;
+                Some((j.clone(), JobMem { asked: m.mem_cap.unwrap_or(0), used: r.mem.unwrap_or(0), peak: m.peak.unwrap_or(0) }))
             })
             .collect()
     }
 
-    /// What the runner gets to run `def` on `place`.
-    pub(super) fn remote_spec(&self, def: &TaskDef, place: &str) -> Option<RemoteSpec> {
-        let cfg = self.places.iter().find(|p| p.name == place)?;
-        let pl = def.place.as_ref()?;
-        let probe = match self.pstate.get(place).map(|s| &s.check) {
-            Some(Check::Up(p)) => Some(p.clone()),
-            _ => None,
+    /// The served lane as this machine's peers read it, and its own board.
+    pub(super) fn serve_view(&self) -> Option<PlaceView> {
+        let p = self.serve.as_ref()?;
+        let st = self.pstate.get(SERVED);
+        let check = st.map(|s| s.check.clone()).unwrap_or_default();
+        let (state, reason, until, probe) = match check {
+            Check::Unknown => ("unknown", None, None, None),
+            Check::Checking => ("checking", None, None, None),
+            Check::Up(probe) => ("up", None, None, Some(probe)),
+            Check::Down { reason, until } if until > now() => ("down", Some(reason), Some(until), None),
+            Check::Down { reason, .. } => ("unknown", Some(reason), None, None),
         };
-        let mem = probe.as_ref().map(|p| capacity(cfg, p).1).or(cfg.mem_bytes()).unwrap_or(u64::MAX);
+        let ours: Vec<&RunRec> = self.runs.values().filter(|r| r.place.as_deref() == Some(SERVED)).collect();
+        let job_cores = ours.iter().filter_map(|r| Some((r.task.clone(), st?.usage.get(&r.id)?.0))).collect();
+        let jobs = self.lanes.get(SERVED).cloned().unwrap_or_default();
+        let t = now();
+        // From 0.0: an empty float sum is -0.0.
+        let usage = |f: &dyn Fn(&(f32, u64)) -> f64| -> f64 {
+            st.map(|s| ours.iter().filter_map(|r| s.usage.get(&r.id)).map(f).fold(0.0, |a, b| a + b)).unwrap_or(0.0)
+        };
+        let cap = probe.as_ref().map(|pr| capacity(p, pr));
+        let job_mem = self.job_mem(&jobs);
+        let from = jobs
+            .iter()
+            .filter_map(|j| {
+                let s = self.def(j)?.place.as_ref()?.served.as_ref()?;
+                Some((j.clone(), ServedFrom { owner: s.from_owner.clone(), run: s.from_run }))
+            })
+            .collect();
+        Some(PlaceView {
+            name: SERVED.into(),
+            host: String::new(),
+            state: state.into(),
+            reason,
+            since: st.map(|s| s.since).unwrap_or(0.0),
+            until,
+            full: jobs.len() >= p.max_jobs.max(1) || (!self.queue.is_empty() && self.full.contains(SERVED)),
+            jobs,
+            max_jobs: p.max_jobs,
+            job_cores,
+            downs: st
+                .map(|s| s.downs.iter().filter(|d| d.1 >= t - yard_core::line::WINDOW_SECS).map(|d| (d.0, d.1.min(t))).collect())
+                .unwrap_or_default(),
+            cores: cap.map(|c| c.0).or(p.cores),
+            cores_used: usage(&|u| u.0 as f64) as f32,
+            mem: cap.map(|c| c.1).or(p.mem_bytes()),
+            mem_used: usage(&|u| u.1 as f64) as u64,
+            mem_asked: job_mem.values().map(|m| m.asked).sum(),
+            job_mem,
+            volumes: p.volumes.keys().cloned().collect(),
+            gpu: p.gpu.clone(),
+            from,
+        })
+    }
+
+    /// A place as its peer says it stands, with this machine's own jobs on it.
+    fn peer_place_view(&self, p: &PlaceConfig) -> PlaceView {
+        let peer = self.peers.iter().find(|q| q.cfg.name == p.peer_name());
+        let st = self.pstate.get(&p.name);
+        let t = now();
+        let jobs = self.lanes.get(&p.name).cloned().unwrap_or_default();
+        let theirs = peer.and_then(|q| q.serve());
+        let (mut state, mut reason, mut until) = match (peer.map(|q| q.state()), theirs) {
+            (None, _) => ("down".to_string(), Some(format!("no peer {}", p.peer_name())), None),
+            (Some(("connecting", _)), _) => ("checking".into(), None, None),
+            (Some(("up", _)), None) => ("down".into(), Some("takes no execs: no [serve] in its config".into()), None),
+            (Some(("up", _)), Some(v)) => (if v.state == "down" { "down" } else { "up" }.to_string(), v.reason.clone(), v.until),
+            (Some((_, why)), _) => ("down".into(), Some(why.to_string()), None),
+        };
+        if let Some(Check::Down { reason: why, until: u }) = st.map(|s| &s.check) {
+            if *u > t {
+                (state, reason, until) = ("down".into(), Some(why.clone()), Some(*u));
+            }
+        }
+        // Its numbers are the peer's, every machine's jobs together; the
+        // cores and memory by task are this machine's own jobs there.
+        let mine = |task: &str| -> Option<&String> {
+            let run = self.rt.get(task).and_then(|r| r.run)?;
+            theirs?.from.iter().find(|(_, f)| f.owner == self.owner && f.run == run).map(|(k, _)| k)
+        };
+        let job_cores = jobs.iter().filter_map(|j| Some((j.clone(), *theirs?.job_cores.get(mine(j)?)?))).collect();
+        let mut job_mem = self.job_mem(&jobs);
+        for (j, m) in job_mem.iter_mut() {
+            if let Some(used) = mine(j).and_then(|k| theirs?.job_mem.get(k)) {
+                m.used = used.used;
+            }
+        }
+        PlaceView {
+            name: p.name.clone(),
+            host: peer.map(|q| q.cfg.host.clone()).unwrap_or_default(),
+            state,
+            reason,
+            since: st.map(|s| s.since).filter(|_| until.is_some()).or(peer.map(|q| q.state_since())).unwrap_or(0.0),
+            until,
+            full: theirs.is_some_and(|v| v.full)
+                || jobs.len() >= theirs.map(|v| v.max_jobs.max(1)).unwrap_or(usize::MAX)
+                || (!self.queue.is_empty() && self.full.contains(&p.name)),
+            max_jobs: theirs.map(|v| v.max_jobs).unwrap_or(0),
+            job_cores,
+            downs: st
+                .map(|s| s.downs.iter().filter(|d| d.1 >= t - yard_core::line::WINDOW_SECS).map(|d| (d.0, d.1.min(t))).collect())
+                .unwrap_or_default(),
+            cores: theirs.and_then(|v| v.cores),
+            cores_used: theirs.map(|v| v.cores_used).unwrap_or(0.0),
+            mem: theirs.and_then(|v| v.mem),
+            mem_used: theirs.map(|v| v.mem_used).unwrap_or(0),
+            mem_asked: theirs.map(|v| v.mem_asked).unwrap_or_else(|| job_mem.values().map(|m| m.asked).sum()),
+            job_mem,
+            jobs,
+            volumes: theirs.map(|v| v.volumes.clone()).unwrap_or_default(),
+            gpu: theirs.and_then(|v| v.gpu.clone()),
+            from: BTreeMap::new(),
+        }
+    }
+
+    /// What the runner gets to run `def` on `place`: for a place, its peer
+    /// to send it to; for the served lane, what this machine runs it with.
+    pub(super) fn remote_spec(&self, def: &TaskDef, place: &str) -> Option<RemoteSpec> {
+        let pl = def.place.as_ref()?;
         let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let rel = real(&def.dir)
             .strip_prefix(real(&pl.root))
             .map(|r| r.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect::<Vec<_>>().join("/"))
             .unwrap_or_default();
-        Some(RemoteSpec {
+        let mut spec = RemoteSpec {
             place: place.to_string(),
-            ssh: cfg.ssh.clone(),
-            host: cfg.host.clone(),
-            work: cfg.work.clone(),
-            docker: cfg.docker.clone(),
-            uid: probe.as_ref().and_then(|p| p.uid),
-            rsync: probe.as_ref().is_some_and(|p| p.rsync) && supervise::which("rsync").is_some(),
             root: pl.root.clone(),
             rel,
             image: pl.remote.image.clone(),
@@ -577,14 +745,58 @@ impl Daemon {
             outputs: pl.remote.outputs.clone(),
             caches: pl.remote.caches.clone(),
             also: pl.remote.also.clone(),
-            cache_key: if pl.remote.caches.is_empty() { String::new() } else { remote::cache_key(&pl.root) },
             env: pl.remote.env.clone(),
-            volumes: pl.remote.volumes.iter().filter_map(|v| Some((v.clone(), cfg.volumes.get(v)?.clone()))).collect(),
-            mem: self.mem_ask(def).0.min(mem),
             gpu: pl.remote.gpu,
             owner: self.owner.clone(),
-        })
+            ..Default::default()
+        };
+        if place == SERVED {
+            let cfg = self.serve.as_ref()?;
+            let job = pl.served.as_ref()?;
+            let probe = match self.pstate.get(SERVED).map(|s| &s.check) {
+                Some(Check::Up(p)) => Some(p.clone()),
+                _ => None,
+            };
+            let mem = probe.as_ref().map(|p| capacity(cfg, p).1).or(cfg.mem_bytes()).unwrap_or(u64::MAX);
+            spec.place = job.place.clone();
+            spec.repo = job.repo.clone();
+            spec.rel = job.rel.clone();
+            spec.cache_key = job.cache_key.clone();
+            spec.volumes = pl.remote.volumes.iter().filter_map(|v| Some((v.clone(), cfg.volumes.get(v)?.clone()))).collect();
+            spec.mem = self.mem_ask(def).0.min(mem);
+            spec.served = Some(Served {
+                work: cfg.work.clone(),
+                docker: cfg.docker.clone(),
+                uid: cfg.uid,
+                gpu: cfg.gpu.clone(),
+                stage: job.stage.clone(),
+                tag: job.tag.clone(),
+            });
+            return Some(spec);
+        }
+        let cfg = self.places.iter().find(|p| p.name == place)?;
+        let peer = self.peers.iter().find(|q| q.cfg.name == cfg.peer_name())?;
+        let mem = self.peer_serve(cfg).and_then(|v| v.mem).unwrap_or(u64::MAX);
+        spec.cache_key = if pl.remote.caches.is_empty() { String::new() } else { crate::dispatch::cache_key(&pl.root) };
+        spec.volumes = pl.remote.volumes.iter().map(|v| (v.clone(), String::new())).collect();
+        spec.mem = self.mem_ask(def).0.min(mem);
+        spec.peer = Some(PeerDial {
+            name: peer.cfg.name.clone(),
+            attended: peer.cfg.attended.clone()?,
+            host: peer.cfg.host.clone(),
+            yard: peer.cfg.yard.clone(),
+            from: self.machine.clone(),
+        });
+        Some(spec)
     }
+}
+
+/// Why a place that offers `v` cannot take a job with `remote`, if it can't.
+fn lacks(v: &PlaceView, remote: &Remote) -> Option<String> {
+    if let Some(vol) = remote.volumes.iter().find(|n| !v.volumes.contains(n)) {
+        return Some(format!("no volume {vol}"));
+    }
+    (remote.gpu && v.gpu.is_none()).then(|| "no gpu".to_string())
 }
 
 #[cfg(test)]

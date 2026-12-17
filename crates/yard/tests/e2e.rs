@@ -2442,25 +2442,7 @@ fn a_command_that_starts_the_daemon_still_ends() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("good"), "{out:?}");
 }
 
-/// Runs the "remote" command here: `ssh [-l user] [-o opt] host command...`.
-/// A host with "bad" in its name is a place whose key broker said no.
-#[cfg(target_os = "linux")]
-const FAKE_SSH: &str = r#"#!/bin/sh
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -l|-o|-p|-i|-F) shift 2 ;;
-    -*) shift ;;
-    *) break ;;
-  esac
-done
-host="$1"; shift
-case "$host" in *bad*) echo "no_grant: YARD_SSH_KEY" >&2; exit 255 ;; esac
-# A place that answers a probe and then drops the connection.
-case "$host:$*" in *flaky*mkdir*) echo "Connection reset by peer" >&2; exit 255 ;; esac
-exec sh -c "$*"
-"#;
-
-/// Docker as far as a place needs it: containers are process trees under
+/// Docker as far as the served lane needs it: containers are process trees under
 /// `S`, their logs timestamped as `docker logs --timestamps` has them. A
 /// container that exits 137 with a cap under 100 MB was killed for memory.
 #[cfg(target_os = "linux")]
@@ -2552,58 +2534,130 @@ fn write_script(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// A link's `ssh` that runs `yard link` with `to`'s folders, as a forced
+/// command on that machine would.
+#[cfg(target_os = "linux")]
+fn link_to(from: &Sandbox, to: &Sandbox, name: &str) -> PathBuf {
+    let fake = from.root.join(name);
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nshift\nexport SWITCHYARD_CONFIG_DIR='{}' SWITCHYARD_STATE_DIR='{}' SWITCHYARD_RUNTIME_DIR='{}'\nexec sh -c \"$1\"\n",
+            to.root.join("config").display(),
+            to.root.join("state").display(),
+            to.root.join("run").display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fake
+}
+
+/// Two daemons: A sends execs from a repo with `[remote]` to its place
+/// `frost`, which is B, over B's attended link. B stages the tree, runs the
+/// job in its served lane (Docker here is a fake), keeps its log in its own
+/// History and holds its outputs until A collects them. On A it behaves as a
+/// run here would.
 #[test]
 #[cfg(target_os = "linux")]
-fn an_exec_from_a_repo_with_remote_runs_on_a_place() {
-    let mut sb = Sandbox::new("places");
-    let bin = sb.root.join("bin");
+fn an_exec_from_a_repo_with_remote_runs_on_a_peer() {
+    let mut b = Sandbox::new("serve-b");
+    let mut a = Sandbox::new("serve-a");
+    let bin = b.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let docker_state = sb.root.join("docker");
-    write_script(&bin.join("fake-ssh"), FAKE_SSH);
+    let docker_state = b.root.join("docker");
     write_script(&bin.join("fake-docker"), &FAKE_DOCKER.replace("@STATE@", &docker_state.to_string_lossy()));
-    let places = format!(
-        r#"
-[[place]]
-name = "bad"
-host = "yard@bad"
-ssh = ["{b}/fake-ssh"]
-docker = ["{b}/fake-docker"]
-work = "{r}/bad"
-volumes = {{ roms = "/srv/roms" }}
-
-[[place]]
-name = "frost"
-host = "yard@frost"
-ssh = ["{b}/fake-ssh"]
-docker = ["{b}/fake-docker"]
-work = "{r}/frost"
-cores = 4
-mem = "1G"
-volumes = {{ roms = "/srv/roms" }}
-
-[[place]]
-name = "flaky"
-host = "yard@flaky"
-ssh = ["{b}/fake-ssh"]
-docker = ["{b}/fake-docker"]
-work = "{r}/flaky"
-volumes = {{ roms = "/srv/roms" }}
-"#,
-        b = bin.display(),
-        r = sb.root.display()
-    );
-    let config = sb.root.join("config/config.toml");
-    let text = std::fs::read_to_string(&config).unwrap().replace("[mainline]", &format!("{places}\n[mainline]"));
+    let config = b.root.join("config/config.toml");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str(&format!(
+        "[serve]\nwork = \"{}\"\ndocker = [\"{}\"]\ncores = 4\nmem = \"1G\"\nvolumes = {{ roms = \"/srv/roms\" }}\n",
+        b.root.join("served").display(),
+        bin.join("fake-docker").display()
+    ));
     std::fs::write(&config, text).unwrap();
-    sb.stop_daemon();
-    sb.start();
+    b.stop_daemon();
+    b.start();
+
+    // A sender may name nothing outside the stage it opened and its own
+    // cache folder: B refuses such a job before anything runs.
+    {
+        use std::io::{BufRead, Write};
+        let mut c = b.cmd().args(["link", "--attended"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut stdin = c.stdin.take().unwrap();
+        let mut out = std::io::BufReader::new(c.stdout.take().unwrap()).lines();
+        let mut ask = |line: String| -> Value {
+            writeln!(stdin, "{line}").unwrap();
+            serde_json::from_str(&out.next().unwrap().unwrap()).unwrap()
+        };
+        let r = ask(r#"{"cmd":"serve_stage","key":"probe","files":[]}"#.into());
+        let stage = r["stage"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+        assert_eq!(ask(format!(r#"{{"cmd":"serve_staged","stage":"{stage}"}}"#))["ok"], true);
+        let job = |extra: Value| {
+            let mut j = serde_json::json!({"stage": stage, "argv": ["true"], "image": "Dockerfile", "tag": "yard/x:1", "mem": 1000000});
+            for (k, v) in extra.as_object().unwrap() {
+                j[k] = v.clone();
+            }
+            serde_json::json!({"cmd": "serve_exec", "job": j}).to_string()
+        };
+        use serde_json::json;
+        for (extra, why) in [
+            (json!({"stage": "../x"}), "no stage"),
+            (json!({"rel": "../.."}), "bad folder"),
+            (json!({"image": "/etc/passwd"}), "bad image"),
+            (json!({"caches": ["target"], "cache_key": ".."}), "bad cache key"),
+            (json!({"caches": ["../../etc"], "cache_key": "k"}), "bad cache"),
+            (json!({"also": ["inside"]}), "bad also"),
+            (json!({"volumes": ["root"]}), "no volume root"),
+            (json!({"gpu": true}), "no gpu"),
+        ] {
+            let r = ask(job(extra.clone()));
+            assert!(r["error"].as_str().unwrap_or("").contains(why), "{extra}: {r}");
+        }
+        drop(stdin);
+        let _ = c.wait();
+    }
+
+    let to_b = link_to(&a, &b, "to-b");
+    let to_a = link_to(&a, &a, "to-a");
+    let refused = a.root.join("no-grant");
+    write_script(
+        &refused,
+        "#!/bin/sh\necho '{\"error\":\"no_grant\",\"names\":[\"YARD_SSH_KEY\"],\"ask_human\":\"broker grant YARD_SSH_KEY --for 1h\"}' >&2\nexit 77\n",
+    );
+    let peer = |name: &str, ssh: &Path, attended: &Path| {
+        format!(
+            "[[peer]]\nname = \"{name}\"\nssh = [\"{}\"]\nhost = \"{name}.example\"\nyard = \"{YARD}\"\nattended = [\"{}\"]\n\n",
+            ssh.display(),
+            attended.display()
+        )
+    };
+    let config = a.root.join("config/config.toml");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    // `bad` is B too, but its attended key needs a grant nobody gave;
+    // `plain` is A itself, which takes no execs.
+    text.push_str(&peer("bee", &to_b, &to_b));
+    text.push_str(&peer("bad", &to_b, &refused));
+    text.push_str(&peer("plain", &to_a, &to_a));
+    text.push_str("[[place]]\nname = \"bad\"\n\n[[place]]\nname = \"frost\"\npeer = \"bee\"\n\n[[place]]\nname = \"plain\"\n");
+    std::fs::write(&config, text).unwrap();
+    a.stop_daemon();
+    a.start();
+    let places = |a: &Sandbox| -> Value {
+        let o = a.cmd().args(["places", "--json"]).output().unwrap();
+        serde_json::from_slice(&o.stdout).unwrap_or(Value::Null)
+    };
+    until("the places' peers linked", 30, || {
+        let p = places(&a);
+        p[1]["state"] == "up" && p[2]["reason"].as_str().is_some_and(|r| r.contains("takes no execs"))
+    });
 
     // A repo that runs its execs on a place.
-    let repo = sb.root.join("work/game");
+    let repo = a.root.join("work/game");
     std::fs::create_dir_all(repo.join("tools")).unwrap();
     std::fs::write(
         repo.join(".yard.toml"),
-        "[remote]\nimage = \"Dockerfile\"\noutputs = [\"out\"]\nenv = [\"WANTED\"]\nvolumes = [\"roms\"]\n",
+        "[remote]\nimage = \"Dockerfile\"\noutputs = [\"out\"]\nenv = [\"WANTED\"]\nvolumes = [\"roms\"]\nplaces = [\"bad\", \"frost\"]\n",
     )
     .unwrap();
     std::fs::write(repo.join("Dockerfile"), "FROM alpine\n").unwrap();
@@ -2617,7 +2671,7 @@ volumes = {{ roms = "/srv/roms" }}
     assert!(git(&repo, &["init"]) && git(&repo, &["add", "."]) && git(&repo, &["commit", "-m", "init"]));
     std::fs::write(repo.join("note.txt"), "first note\n").unwrap();
     let exec = |args: &[&str]| {
-        sb.cmd().current_dir(repo.join("tools")).env("WANTED", "yes").env("SECRET", "s").arg("exec").args(args).output().unwrap()
+        a.cmd().current_dir(repo.join("tools")).env("WANTED", "yes").env("SECRET", "s").arg("exec").args(args).output().unwrap()
     };
 
     // It goes to the first place that can be reached, says so, and behaves
@@ -2630,20 +2684,27 @@ volumes = {{ roms = "/srv/roms" }}
     assert!(out.contains("in tools on frost"), "{out}");
     assert!(out.contains("WANTED=yes SECRET=none ROMS=/volumes/roms"), "{out}");
     assert!(out.contains("first note") && out.contains("to-stderr"), "{out}");
-    assert!(!out.contains("=====") && err.contains("===== image ====="), "{out}\n{err}");
+    assert!(!out.contains("=====") && err.contains("===== image =====") && err.contains("sent to frost"), "{out}\n{err}");
     assert_eq!(std::fs::read_to_string(repo.join("tools/out/r.txt")).unwrap(), "result\n");
+
+    // B keeps it in its own History, from A.
+    let h: Value = serde_json::from_slice(&b.cmd().args(["history", "--json"]).output().unwrap().stdout).unwrap();
+    let theirs = &h["records"][0];
+    assert_eq!((theirs["place"].as_str(), theirs["code"].as_i64()), (Some("served"), Some(3)), "{h}");
+    assert!(theirs["label"].as_str().unwrap_or_default().contains("(from "), "{h}");
 
     // An exec inside a scheduled run never takes a place reached with a
     // person's key: none of these is marked `unattended`.
-    let o = sb.cmd().current_dir(repo.join("tools")).env("YARD_TRIGGER", "schedule").args(["exec", "--", "true"]).output().unwrap();
+    let o = a.cmd().current_dir(repo.join("tools")).env("YARD_TRIGGER", "schedule").args(["exec", "--", "true"]).output().unwrap();
     assert_ne!(o.status.code(), Some(0), "{o:?}");
     assert!(String::from_utf8_lossy(&o.stderr).contains("frost needs an attended key: scheduled work may not use it"), "{o:?}");
 
-    // What was changed and not committed is what the next run sees, and the
-    // image is built once.
+    // What was changed and not committed is what the next run sees, only
+    // that goes over, and the image is built once.
     std::fs::write(repo.join("note.txt"), "second note\n").unwrap();
     let o = exec(&["--", "sh", "job.sh"]);
     assert!(String::from_utf8_lossy(&o.stdout).contains("second note"), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains(", 1 sent to frost"), "{o:?}");
     assert_eq!(std::fs::read_to_string(docker_state.join("builds")).unwrap().lines().count(), 1);
 
     // Killed for memory, and said so.
@@ -2657,65 +2718,59 @@ volumes = {{ roms = "/srv/roms" }}
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("exit 3") && err.contains("after a process in it hit the 50 MB memory cap on frost"), "{o:?}");
     assert!(!err.contains("killed: hit"), "{o:?}");
-    // --here runs it here, --on a place that is down says why.
+    // --here runs it here; --on a place that is down, or takes no execs,
+    // says why.
     let o = exec(&["--here", "--", "sh", "-c", "echo \"here:${YARD_PLACE:-none}\""]);
     assert!(String::from_utf8_lossy(&o.stdout).contains("here:none"), "{o:?}");
     let o = exec(&["--on", "bad", "--", "true"]);
     assert_eq!(o.status.code(), Some(125), "{o:?}");
     assert!(String::from_utf8_lossy(&o.stderr).contains("bad down (no_grant: YARD_SSH_KEY)"), "{o:?}");
-
-    // A place that can be reached but drops the run before anything of it ran
-    // hands it on to the next one; with none left, it says why.
-    let remote = std::fs::read_to_string(repo.join(".yard.toml")).unwrap();
-    std::fs::write(repo.join(".yard.toml"), format!("{remote}places = [\"flaky\", \"frost\"]\n")).unwrap();
-    let o = exec(&["--", "sh", "-c", "echo handed-on"]);
-    assert_eq!(o.status.code(), Some(0), "{o:?}");
-    assert!(String::from_utf8_lossy(&o.stdout).contains("handed-on"), "{o:?}");
-    assert!(String::from_utf8_lossy(&o.stderr).contains("flaky down (Connection reset by peer)"), "{o:?}");
-    std::fs::write(repo.join(".yard.toml"), format!("{remote}places = [\"flaky\"]\n")).unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    let o = exec(&["--", "sh", "-c", "echo nowhere"]);
+    let o = exec(&["--on", "plain", "--", "true"]);
     assert_eq!(o.status.code(), Some(125), "{o:?}");
-    assert!(String::from_utf8_lossy(&o.stderr).contains("nowhere to run it: flaky down (Connection reset by peer)"), "{o:?}");
-    std::fs::write(repo.join(".yard.toml"), remote).unwrap();
+    assert!(String::from_utf8_lossy(&o.stderr).contains("plain down (takes no execs: no [serve] in its config)"), "{o:?}");
 
     // History knows where each ran; `yard places` what each place is.
-    let h = sb.cmd().args(["history", "--json"]).output().unwrap();
-    let h: Value = serde_json::from_slice(&h.stdout).unwrap();
+    let h: Value = serde_json::from_slice(&a.cmd().args(["history", "--json"]).output().unwrap().stdout).unwrap();
     let recs = h["records"].as_array().unwrap();
     let oom = recs.iter().find(|r| r["code"] == 137).unwrap();
     assert_eq!(oom["message"], "killed: hit the 50 MB memory cap on frost", "{oom}");
-    assert_eq!(recs.iter().filter(|r| r["place"] == "frost").count(), 5, "{h}");
+    assert_eq!(recs.iter().filter(|r| r["place"] == "frost").count(), 4, "{h}");
     let steps: Vec<&str> = recs[0]["steps"].as_array().unwrap().iter().filter_map(|s| s["name"].as_str()).collect();
     assert_eq!(steps, ["sync", "image", "sh job.sh", "output"], "{h}");
-    let p = sb.cmd().args(["places", "--json"]).output().unwrap();
-    let p: Value = serde_json::from_slice(&p.stdout).unwrap();
+    let p = places(&a);
     let states: Vec<&str> = p.as_array().unwrap().iter().filter_map(|p| p["state"].as_str()).collect();
     assert_eq!(states, ["down", "up", "down"], "{p}");
     assert_eq!(p[0]["reason"], "no_grant: YARD_SSH_KEY");
+    assert_eq!(p[1]["volumes"][0], "roms", "{p}");
     // The boards' timelines learn when a place was down.
     assert_eq!(p[0]["downs"].as_array().map(|d| d.len()), Some(1), "{p}");
     assert!(p[1].get("downs").is_none(), "{p}");
 
-    // A run goes on through a daemon restart, and is followed to its end.
-    let child = sb
+    // A run goes on while the place's daemon restarts, and while this one
+    // does, and is followed to its end.
+    let child = a
         .cmd()
         .current_dir(&repo)
-        .args(["exec", "--", "sh", "-c", "echo before; sleep 4; echo after"])
+        .args(["exec", "--", "sh", "-c", "echo before; sleep 6; echo after"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    sb.wait_for("exec.game.echo-before", &["building"], 30);
+    a.wait_for("exec.game.echo-before", &["building"], 30);
     std::thread::sleep(Duration::from_millis(1500));
-    sb.stop_daemon();
-    sb.start();
+    b.stop_daemon();
+    b.start();
+    a.stop_daemon();
+    a.start();
     let o = child.wait_with_output().unwrap();
     assert_eq!(o.status.code(), Some(0), "{o:?}");
-    assert!(String::from_utf8_lossy(&o.stdout).contains("after"), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("before") && out.contains("after"), "{o:?}");
+    assert_eq!(out.matches("before").count(), 1, "{o:?}");
 
-    // Stopping one stops its container, and what it left still comes back.
-    let child = sb
+    // Stopping one stops its container there, and what it left still comes
+    // back.
+    let child = a
         .cmd()
         .current_dir(&repo)
         .args(["exec", "--", "sh", "-c", "mkdir -p out; echo partial > out/p.txt; sleep 30"])
@@ -2723,19 +2778,22 @@ volumes = {{ roms = "/srv/roms" }}
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let t = sb.wait_for("exec.game.mkdir-out", &["building"], 30);
+    let t = a.wait_for("exec.game.mkdir-out", &["building"], 30);
     until("the container to start", 20, || std::fs::read_dir(docker_state.join("c")).is_ok_and(|d| d.count() > 0));
-    // The snapshot has the cores it uses there, from `docker stats`.
+    // The snapshot has the cores it uses there, from B's `docker stats`.
     let id = t["id"].as_str().unwrap().to_string();
-    until("its cores on frost", 20, || {
-        let snap: Value = serde_json::from_str(&sb.request(r#"{"cmd":"snapshot"}"#).unwrap()).unwrap_or(Value::Null);
+    until("its cores on frost", 30, || {
+        let snap: Value = serde_json::from_str(&a.request(r#"{"cmd":"snapshot"}"#).unwrap()).unwrap_or(Value::Null);
         snap["snapshot"]["places"][1]["job_cores"][&id].as_f64() == Some(0.5)
     });
     std::thread::sleep(Duration::from_millis(500));
-    let _ = sb.cmd().args(["stop", t["id"].as_str().unwrap()]).output();
+    let _ = a.cmd().args(["stop", &id]).output();
     let o = child.wait_with_output().unwrap();
     assert_eq!(o.status.code(), Some(130), "{o:?}");
     assert_eq!(std::fs::read_to_string(repo.join("out/p.txt")).unwrap(), "partial\n");
-    // Every container it started is gone.
+    // Every container it started is gone, and what was collected is let go.
     until("the containers to go", 10, || std::fs::read_dir(docker_state.join("c")).is_ok_and(|d| d.count() == 0));
+    let collected =
+        std::fs::read_dir(b.root.join("served/runs")).unwrap().flatten().filter(|e| e.path().join("collected").exists()).count();
+    assert!(collected >= 6, "{collected}");
 }

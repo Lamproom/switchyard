@@ -318,6 +318,10 @@ pub struct Placement {
     pub root: PathBuf,
     /// Places left out from the start, and why ("rime: no volume roms").
     pub skipped: Vec<String>,
+    /// An exec another machine sent (the served lane): where its tree is
+    /// staged and whose it is. Its environment is the task's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub served: Option<Box<crate::serve::ServeJob>>,
 }
 
 impl TaskDef {

@@ -597,6 +597,10 @@ pub struct Snapshot {
     /// its host name).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub machine: String,
+    /// This machine as a place (`[serve]`): its `served` lane, which its
+    /// peers read to choose where an exec goes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serve: Option<PlaceView>,
 }
 
 /// Another machine's daemon, as its link shows it.
@@ -720,6 +724,23 @@ pub struct PlaceView {
     /// oldest first; a stretch still going ends now.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub downs: Vec<(f64, f64)>,
+    /// The volume names it offers, and its GPU.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<String>,
+    /// For the `served` lane: whose run each of its jobs is, by task.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub from: BTreeMap<String, ServedFrom>,
+}
+
+/// The machine a served job came from, and its run there.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct ServedFrom {
+    /// The requester's daemon, as it marks its own (`yard.owner`).
+    pub owner: String,
+    pub run: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

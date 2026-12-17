@@ -3,6 +3,7 @@
 mod peers;
 mod places;
 mod probes;
+mod serve;
 mod summary;
 pub use summary::summary_json;
 
@@ -13,6 +14,7 @@ use crate::supervise::{self, Ended, Handle, Spawn, Supervisor};
 use crate::sys;
 use crate::timers::{self, TimerState};
 use anyhow::Result;
+pub use peers::link_command;
 pub use places::ExecFrom;
 use places::{Pick, PlaceState, Room};
 use serde::{Deserialize, Serialize};
@@ -426,6 +428,10 @@ pub struct Daemon {
     waits: HashMap<String, Vec<String>>,
     /// Marks this daemon's containers on places.
     owner: String,
+    /// This machine as a place: what it offers its peers' execs.
+    serve: Option<yard_core::config::ServeConfig>,
+    /// Served runs that ended killed for memory, for their senders to ask.
+    served_oom: std::collections::HashSet<u64>,
 }
 
 /// The Inspection tab's state. Idle unless `[inspection]` is configured.
@@ -860,6 +866,8 @@ impl Daemon {
             full: Default::default(),
             waits: HashMap::new(),
             owner: crate::remote::owner(),
+            serve: None,
+            served_oom: Default::default(),
         }
     }
 
@@ -1317,6 +1325,8 @@ impl Daemon {
                 }
                 Reply::ok()
             }
+            Request::ServeExec { job } => self.serve_exec(*job),
+            Request::ServePoll { run, offset } => self.serve_poll(run, offset),
             Request::Finished { run, phase: _, code, oom, down, again } => {
                 self.finished(run, code, oom, down.map(|d| (d, again)));
                 Reply::ok()
@@ -2280,6 +2290,12 @@ impl Daemon {
         let _ = std::fs::remove_file(exit_file(run, "build"));
         self.sup.forget(&rec.handle, code != 0 || rec.stopping);
         let task = rec.task.clone();
+        if oom && rec.place.as_deref() == Some(yard_core::config::SERVED) {
+            if self.served_oom.len() > 1000 {
+                self.served_oom.clear();
+            }
+            self.served_oom.insert(run);
+        }
         if let (Some(place), Some((why, again))) = (rec.place.clone(), down) {
             self.mark_down(&place, &why);
             if again && !rec.stopping {
@@ -2341,7 +2357,7 @@ impl Daemon {
         if let Some(p) = place.as_ref().filter(|p| p.lanes.iter().any(|l| l != HERE)) {
             let mapped: Vec<PathBuf> =
                 p.remote.volumes.iter().filter_map(|v| self.cfg.here.volumes.get(v)).map(|l| paths::expand(l)).collect();
-            if let Some(why) = crate::remote::stranded(&argv, &dir, &p.root, &p.remote.also, &mapped) {
+            if let Some(why) = crate::dispatch::stranded(&argv, &dir, &p.root, &p.remote.also, &mapped) {
                 return Reply::err(format!(
                     "{why}. A place gets only the repo, its [remote] also folders and volumes, and sends back only its outputs: \
                      move it into the repo, or run it here with --here (LOWPRIO_HERE=1 for lowprio)"
@@ -3706,7 +3722,7 @@ impl Daemon {
         let mem = sys::meminfo();
         // Here first, then each place's lane in order; `places` says which is where.
         let on_line: Vec<String> =
-            self.mainline.iter().chain(self.places.iter().flat_map(|p| self.lanes.get(&p.name).into_iter().flatten())).cloned().collect();
+            self.mainline.iter().chain(self.lane_names().iter().flat_map(|p| self.lanes.get(p).into_iter().flatten())).cloned().collect();
         let mainline = MainlineView {
             current: on_line.first().cloned(),
             beside: on_line.iter().skip(1).cloned().collect(),
@@ -3734,7 +3750,7 @@ impl Daemon {
             recent: self.line_runs.iter().filter(|r| r.ended >= t - yard_core::line::WINDOW_SECS).cloned().collect(),
             max_jobs: self.cfg.mainline.max_jobs,
             full: self.mainline.len() >= self.cfg.mainline.max_jobs.max(1) || (!self.queue.is_empty() && self.full.contains(HERE)),
-            waits: if self.places.is_empty() {
+            waits: if self.places.is_empty() && self.serve.is_none() {
                 BTreeMap::new()
             } else {
                 self.queue
@@ -3770,6 +3786,7 @@ impl Daemon {
             probes: self.probe_views(),
             peers: self.peer_views(),
             machine: self.machine.clone(),
+            serve: self.serve_view(),
         }
     }
 

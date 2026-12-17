@@ -239,6 +239,19 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<String>,
     },
+    /// Takes an exec another machine sent, its tree already staged by the
+    /// link (`yard link --attended`): a run of its own in the `served` lane.
+    /// The reply's `task` and `run` name it here.
+    ServeExec {
+        job: Box<crate::serve::ServeJob>,
+    },
+    /// How a served run stands: its log from `offset` on, and its end once
+    /// the log is all read.
+    ServePoll {
+        run: u64,
+        #[serde(default)]
+        offset: u64,
+    },
     /// Records a run that happened outside Switchyard (`yard mark`): ok at
     /// `commit` (the repo's head when absent), or failed with `failed` as its
     /// message.
@@ -281,6 +294,15 @@ pub struct Reply {
     /// What `log` asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<crate::logtail::LogChunk>,
+    /// The stage a link opened for a tree (`serve_stage`), and which of its
+    /// files to send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub want: Option<Vec<usize>>,
+    /// What `serve_poll` asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served: Option<Box<crate::serve::ServedPoll>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

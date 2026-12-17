@@ -178,7 +178,7 @@ pub fn git_info(dir: &Path) -> Option<GitInfo> {
 /// the repository's name, or `root`'s own name when there is no main
 /// checkout to find.
 pub fn repo_name(root: &Path) -> String {
-    let main = crate::remote::main_root(root);
+    let main = crate::dispatch::main_root(root);
     let at = main.as_deref().unwrap_or(root);
     at.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "root".into())
 }

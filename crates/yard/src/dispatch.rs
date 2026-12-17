@@ -1,0 +1,1050 @@
+//! An exec sent to a place: the runner on the machine that asks. The place
+//! is a peer, reached over its attended link (one SSH session for the whole
+//! run while nothing drops): the tree goes over as files the peer lacks
+//! (`serve_stage`, `serve_put`), the peer takes the job (`serve_exec`) and
+//! runs it in its own served lane, and this runner asks after it
+//! (`serve_poll`), copying its log into the run's log here, until it ends.
+//! Then what it left comes back (`serve_collect`) and the peer may let it go
+//! (`serve_release`). A link that drops is dialed again; the run goes on
+//! there meanwhile, and its output waits for the next link. See "A run on a
+//! place" in docs/design.md; the peer's side is [`crate::remote`] and
+//! [`crate::stage`].
+
+use crate::spec::{PeerDial, RemoteSpec, RunSpec};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use yard_core::protocol::{request, Reply, Request};
+use yard_core::serve::{b64, rel_ok, unb64, ChunkLine, FileEntry, LinkVerb, ServeJob, CHUNK};
+
+/// How long a run there may be out of reach before it counts as lost here.
+/// A night's sleep or a grant that lapsed is shorter; the run goes on there
+/// all the same, and what it leaves waits there for a week.
+const LOST_AFTER: Duration = Duration::from_secs(24 * 3600);
+/// How long a stopped run waits to reach the place to say so before it ends
+/// here without it.
+const STOP_REACH: Duration = Duration::from_secs(30);
+/// How often a run there is asked after while its log is quiet.
+const POLL: Duration = Duration::from_millis(500);
+/// How long an answer may take: a big tree is linked file by file.
+const ANSWER: Duration = Duration::from_secs(300);
+
+/// What the runner has done so far, for a runner that picks the run up again.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct State {
+    stage: Option<String>,
+    /// The run there, once it took the job.
+    run: Option<u64>,
+    /// How much of its log is copied here.
+    offset: u64,
+    step: Option<usize>,
+}
+
+/// Why a stage did not go on.
+enum Stop {
+    /// The place could not be reached or would not take it: nothing ran, the
+    /// run may go elsewhere.
+    Down(String),
+    /// It failed with this code.
+    Code(i32),
+    /// Stopped from the board or the CLI.
+    Stopped,
+}
+
+/// One attended link to the place's peer.
+struct Link {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Receiver<String>,
+    said: Arc<Mutex<Vec<String>>>,
+}
+
+impl Link {
+    fn dial(d: &PeerDial) -> Result<Link, String> {
+        let mut child = crate::daemon::link_command(&d.attended, &d.host, &d.yard, true)
+            .spawn()
+            .map_err(|e| format!("could not run {}: {e}", d.attended.first().map(String::as_str).unwrap_or("ssh")))?;
+        let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
+            return Err("no pipes to ssh".into());
+        };
+        let (tx, lines) = channel();
+        std::thread::spawn(move || {
+            for l in BufReader::new(stdout).lines() {
+                let Ok(l) = l else { break };
+                if tx.send(l).is_err() {
+                    break;
+                }
+            }
+        });
+        let said = Arc::new(Mutex::new(vec![]));
+        let s = said.clone();
+        std::thread::spawn(move || {
+            for l in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Ok(mut s) = s.lock() {
+                    s.push(l);
+                }
+            }
+        });
+        Ok(Link { child, stdin, lines, said })
+    }
+
+    /// Why the link is gone: what ssh or broker said ("no_grant:
+    /// YARD_SSH_KEY"), else how it ended.
+    fn why(&mut self) -> String {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(2) && matches!(self.child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let said = self.said.lock().map(|s| s.clone()).unwrap_or_default();
+        match said.iter().map(|l| l.trim()).find(|l| !l.is_empty()) {
+            Some(l) => crate::remote::plain(l),
+            None => match self.child.try_wait() {
+                Ok(Some(s)) => format!("the attended link ended (exit {})", crate::runner::code_of(s)),
+                _ => "the attended link gave no answer".into(),
+            },
+        }
+    }
+
+    fn send<T: Serialize>(&mut self, v: &T) -> Result<(), String> {
+        let line = serde_json::to_string(v).unwrap_or_default();
+        let sent = self.stdin.write_all(line.as_bytes()).and_then(|()| self.stdin.write_all(b"\n")).and_then(|()| self.stdin.flush());
+        sent.map_err(|_| self.why())
+    }
+
+    /// The next line it says.
+    fn line(&mut self, wait: Duration) -> Result<String, String> {
+        loop {
+            match self.lines.recv_timeout(wait) {
+                Ok(l) if l.trim().is_empty() => continue,
+                Ok(l) => return Ok(l),
+                Err(RecvTimeoutError::Timeout) => return Err("the place gave no answer".into()),
+                Err(RecvTimeoutError::Disconnected) => return Err(self.why()),
+            }
+        }
+    }
+
+    /// The answer to what was just asked. Err when the link failed; an
+    /// answer that says no is still an answer.
+    fn answer(&mut self, wait: Duration) -> Result<Reply, String> {
+        let l = self.line(wait)?;
+        serde_json::from_str(&l).map_err(|e| format!("it answered something else ({e})"))
+    }
+
+    fn ask<T: Serialize>(&mut self, v: &T, wait: Duration) -> Result<Reply, String> {
+        self.send(v)?;
+        self.answer(wait)
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// What a peer from before execs went over links says to them.
+fn too_old(e: &str) -> bool {
+    e.starts_with("bad request") || e.contains("may not ask that")
+}
+
+/// The link to the place, dialed again as often as it drops, for as long as
+/// the run there may be out of reach.
+struct Reach<'a> {
+    d: &'a PeerDial,
+    place: &'a str,
+    link: Option<Link>,
+    lost: Option<Instant>,
+    wait: Duration,
+    said: Option<String>,
+}
+
+impl<'a> Reach<'a> {
+    fn new(d: &'a PeerDial, place: &'a str) -> Reach<'a> {
+        Reach { d, place, link: None, lost: None, wait: Duration::from_secs(5), said: None }
+    }
+
+    /// Asks over the link, dialing it first when there is none.
+    fn ask<T: Serialize>(&mut self, v: &T, wait: Duration) -> Result<Reply, String> {
+        if self.link.is_none() {
+            self.link = Some(Link::dial(self.d)?);
+        }
+        let Some(l) = self.link.as_mut() else { return Err("no link".into()) };
+        let r = l.ask(v, wait);
+        if r.is_err() {
+            self.link = None;
+        } else {
+            self.lost = None;
+            self.wait = Duration::from_secs(5);
+        }
+        r
+    }
+
+    /// The link failed: waits to try again, or says the run is lost (or,
+    /// stopped, ends here without the place's word).
+    fn lost(&mut self, why: String, log: &mut File, stop: &Path) -> Result<(), Stop> {
+        self.link = None;
+        let since = *self.lost.get_or_insert_with(Instant::now);
+        if since.elapsed() > LOST_AFTER {
+            return Err(Stop::Down(why));
+        }
+        if stop.exists() && since.elapsed() > STOP_REACH {
+            let _ = writeln!(log, "switchyard: stopped here; on {} it goes on until it ends, and what it leaves waits there", self.place);
+            return Err(Stop::Stopped);
+        }
+        if self.said.as_deref() != Some(why.as_str()) {
+            let _ = writeln!(log, "switchyard: lost {} ({why}), trying again", self.place);
+            let _ = log.flush();
+            self.said = Some(why);
+        }
+        let until = Instant::now() + self.wait;
+        while Instant::now() < until && !(stop.exists() && since.elapsed() > STOP_REACH) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        self.wait = (self.wait * 2).min(Duration::from_secs(60));
+        Ok(())
+    }
+}
+
+/// Runs the exec on its place: sync, image and command there, output.
+pub fn run(spec: &RunSpec, r: &RemoteSpec, path: &str) -> Result<i32> {
+    let Some(d) = r.peer.clone() else { anyhow::bail!("a run on a place with no peer to send it to") };
+    let mut log = crate::runner::open_log(spec)?;
+    let stop = Path::new(path).with_file_name(format!("{}.stop", spec.run));
+    let state_file = spec.scratch.join("remote.json");
+    let mut state: State = std::fs::read_to_string(&state_file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let step = spec.steps.first().cloned();
+    let argv = step.and_then(|s| s.argv).unwrap_or_default();
+    let total = if r.outputs.is_empty() { 3 } else { 4 };
+    let started = Instant::now();
+    let progress = |index: usize, name: &str| {
+        let _ = request(&Request::Progress { run: spec.run, index, total, name: name.into(), attempt: 1 });
+    };
+    let save = |state: &State| {
+        let _ = std::fs::write(&state_file, serde_json::to_string(state).unwrap_or_default());
+    };
+    let end = |log: &mut File, code: i32, oom: bool, step: usize| -> Result<i32> {
+        let _ = std::fs::remove_file(&state_file);
+        if code == 0 {
+            writeln!(log, "===== build ok · {} =====", yard_core::model::duration(started.elapsed().as_secs_f64()))?;
+        } else {
+            let why = crate::runner::out_of_memory(code, oom);
+            writeln!(log, "===== exit {code} · step {step} of {total} · stopped{why} =====")?;
+        }
+        log.flush()?;
+        Ok(crate::runner::finish(spec, path, "build", code, oom, None))
+    };
+    let down = |log: &mut File, why: &str, again: bool| -> Result<i32> {
+        let _ = std::fs::remove_file(&state_file);
+        writeln!(log, "switchyard: {} {}: {why}", r.place, if again { "down" } else { "lost" })?;
+        log.flush()?;
+        Ok(crate::runner::finish(spec, path, "build", if again { 0 } else { 1 }, false, Some((why, again))))
+    };
+    let mut reach = Reach::new(&d, &r.place);
+
+    let run = match state.run {
+        Some(run) => {
+            writeln!(log, "switchyard: following run {run} on {} again", r.place)?;
+            run
+        }
+        None => {
+            writeln!(log, "===== sync =====")?;
+            log.flush()?;
+            progress(1, "sync");
+            match send(spec, r, &d, &argv, &mut reach, &mut log, &stop) {
+                Ok((stage, run)) => {
+                    state.stage = Some(stage);
+                    state.run = Some(run);
+                    save(&state);
+                    run
+                }
+                Err(Stop::Down(why)) => return down(&mut log, &why, true),
+                Err(Stop::Code(c)) => return end(&mut log, c, false, 1),
+                Err(Stop::Stopped) => return end(&mut log, 143, false, 1),
+            }
+        }
+    };
+    let stage = state.stage.clone().unwrap_or_default();
+
+    let (mut code, oom) = match follow(r, run, &mut reach, &mut log, &stop, &mut state, &save, &progress) {
+        Ok(x) => x,
+        Err(Stop::Down(why)) => return down(&mut log, &why, false),
+        Err(Stop::Code(c)) => (c, false),
+        Err(Stop::Stopped) => return end(&mut log, 143, false, 3),
+    };
+    let mut last = 3;
+    if !r.outputs.is_empty() {
+        writeln!(log, "===== output =====")?;
+        log.flush()?;
+        progress(4, "output");
+        last = 4;
+        loop {
+            match collect(r, &stage, &mut reach, &log) {
+                Ok(Ok(())) => break,
+                Ok(Err(why)) => {
+                    writeln!(log, "switchyard: could not bring the output back: {why}")?;
+                    if code == 0 {
+                        code = 1;
+                    }
+                    break;
+                }
+                Err(why) => match reach.lost(why, &mut log, &stop) {
+                    Ok(()) => continue,
+                    Err(Stop::Down(why)) => return down(&mut log, &why, false),
+                    Err(_) => break,
+                },
+            }
+        }
+    }
+    // What it left may go now; if this does not reach it, it goes in a week.
+    let _ = reach.ask(&LinkVerb::ServeRelease { stage }, Duration::from_secs(30));
+    end(&mut log, code, oom, if code == 0 { last } else { 3 })
+}
+
+/// The files of the tree and its `also` folders as the place stages them.
+fn entries(r: &RemoteSpec) -> Result<(Vec<FileEntry>, Vec<PathBuf>, Vec<String>), String> {
+    let files = tree_files(&r.root)?;
+    let mut out = vec![];
+    let mut from = vec![];
+    let mut add = |dir: &Path, f: &str, to: String| {
+        let p = dir.join(f);
+        let Ok(m) = std::fs::symlink_metadata(&p) else { return };
+        let link =
+            m.file_type().is_symlink().then(|| std::fs::read_link(&p).map(|t| t.to_string_lossy().replace('\\', "/")).unwrap_or_default());
+        out.push(FileEntry {
+            path: to,
+            size: if link.is_some() { 0 } else { m.len() },
+            mtime: crate::stage::mtime_ns(&m),
+            mode: crate::stage::mode(&m),
+            link,
+        });
+        from.push(p);
+    };
+    for f in &files {
+        add(&r.root, f, format!("src/{f}"));
+    }
+    for (here, name, _) in alsos(&r.root, &r.also) {
+        for f in also_files(&here)? {
+            add(&here, &f, format!("also/{name}/{f}"));
+        }
+    }
+    Ok((out, from, files))
+}
+
+/// Sends the tree and hands the job over: the stage it is in and the run
+/// there.
+#[allow(clippy::too_many_arguments)]
+fn send(
+    spec: &RunSpec,
+    r: &RemoteSpec,
+    d: &PeerDial,
+    argv: &[String],
+    reach: &mut Reach,
+    log: &mut File,
+    stop: &Path,
+) -> Result<(String, u64), Stop> {
+    let failed = |log: &mut File, e: String| {
+        let _ = writeln!(log, "switchyard: {e}");
+        Stop::Code(1)
+    };
+    let (files, from, tree) = entries(r).map_err(|e| failed(log, e))?;
+    let t = Instant::now();
+    let key = format!("{:016x}", crate::remote::fnv(format!("{}\n{}", r.owner, r.root.display()).as_bytes()));
+    let refused = |e: String| if too_old(&e) { format!("its Switchyard takes no execs yet ({e}): update it") } else { e };
+    let a = reach.ask(&LinkVerb::ServeStage { key, files: files.clone() }, ANSWER).map_err(Stop::Down)?;
+    let (Some(stage), Some(want)) = (a.stage.clone(), a.want.clone()) else {
+        return Err(Stop::Down(refused(a.error.unwrap_or_else(|| "it did not open a stage".into()))));
+    };
+    let Some(link) = reach.link.as_mut() else { return Err(Stop::Down("no link".into())) };
+    let mut bytes = 0u64;
+    for i in &want {
+        let (Some(f), Some(p)) = (files.get(*i), from.get(*i)) else { continue };
+        if stop.exists() {
+            return Err(Stop::Stopped);
+        }
+        let mut file = File::open(p).map_err(|e| failed(log, format!("{}: {e}", p.display())))?;
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            let mut got = 0;
+            while got < CHUNK {
+                match file.read(&mut buf[got..]) {
+                    Ok(0) => break,
+                    Ok(k) => got += k,
+                    Err(e) => return Err(failed(log, format!("{}: {e}", p.display()))),
+                }
+            }
+            let end = got < CHUNK;
+            bytes += got as u64;
+            let put = LinkVerb::ServePut { stage: stage.clone(), path: f.path.clone(), data: b64(&buf[..got]), end };
+            link.send(&put).map_err(Stop::Down)?;
+            if end {
+                break;
+            }
+        }
+    }
+    let a = link.ask(&LinkVerb::ServeStaged { stage: stage.clone() }, ANSWER).map_err(Stop::Down)?;
+    if !a.ok {
+        return Err(Stop::Down(a.error.unwrap_or_else(|| "the tree did not arrive whole".into())));
+    }
+    let _ = writeln!(
+        log,
+        "{} files, {} sent to {} ({}) in {:.1}s",
+        files.len(),
+        want.len(),
+        r.place,
+        yard_core::size::human(bytes),
+        t.elapsed().as_secs_f64()
+    );
+    // The caller's variables the job gets: those `[remote].env` names, and
+    // Switchyard's own (the place sets its own run's).
+    let env = std::env::vars()
+        .filter(|(k, _)| (k.starts_with("YARD_") && !matches!(k.as_str(), "YARD_SCRATCH" | "YARD_LOG")) || r.env.contains(k))
+        .collect();
+    let job = ServeJob {
+        stage: stage.clone(),
+        from: d.from.clone(),
+        place: r.place.clone(),
+        from_owner: r.owner.clone(),
+        from_run: spec.run,
+        repo: r.repo.clone(),
+        argv: argv.to_vec(),
+        env,
+        mem: r.mem,
+        image: r.image.replace('\\', "/"),
+        tag: image_tag(r, &tree),
+        rel: r.rel.clone(),
+        outputs: r.outputs.clone(),
+        caches: r.caches.clone(),
+        cache_key: r.cache_key.clone(),
+        also: r.also.clone(),
+        volumes: r.volumes.iter().map(|(v, _)| v.clone()).collect(),
+        gpu: r.gpu,
+    };
+    let a = link.ask(&Request::ServeExec { job: Box::new(job) }, ANSWER).map_err(Stop::Down)?;
+    match (a.ok, a.run) {
+        (true, Some(run)) => {
+            let _ = writeln!(log, "{} took it as {} (run {run})", r.place, a.task.unwrap_or_default());
+            Ok((stage, run))
+        }
+        _ => Err(Stop::Down(refused(a.error.unwrap_or_else(|| "it did not take the job".into())))),
+    }
+}
+
+/// Copies the log of the run there into the log here as it comes, leaving
+/// out its own header and end line (this runner writes its own), until it
+/// ended: its exit code, and whether it was killed for memory.
+#[allow(clippy::too_many_arguments)]
+fn follow(
+    r: &RemoteSpec,
+    run: u64,
+    reach: &mut Reach,
+    log: &mut File,
+    stop: &Path,
+    state: &mut State,
+    save: &dyn Fn(&State),
+    progress: &dyn Fn(usize, &str),
+) -> Result<(i32, bool), Stop> {
+    let mut partial: Vec<u8> = vec![];
+    let mut asked_stop = false;
+    let mut said: Option<String> = None;
+    let mut saved = Instant::now();
+    loop {
+        if stop.exists() && !asked_stop {
+            match reach.ask(&Request::StopRun { run }, Duration::from_secs(30)) {
+                Ok(_) => {
+                    asked_stop = true;
+                    let _ = writeln!(log, "switchyard: stopping it on {}", r.place);
+                }
+                Err(why) => {
+                    reach.lost(why, log, stop)?;
+                    continue;
+                }
+            }
+        }
+        let a = match reach.ask(&Request::ServePoll { run, offset: state.offset }, Duration::from_secs(60)) {
+            Ok(a) => a,
+            Err(why) => {
+                reach.lost(why, log, stop)?;
+                continue;
+            }
+        };
+        let Some(p) = a.served else {
+            let e = a.error.unwrap_or_default();
+            let _ = writeln!(log, "switchyard: the run is gone from {} ({e})", r.place);
+            return Err(Stop::Code(1));
+        };
+        let bytes = unb64(&p.log).unwrap_or_default();
+        state.offset = p.offset;
+        partial.extend_from_slice(&bytes);
+        let cut = partial.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+        let whole: Vec<u8> = partial.drain(..cut).collect();
+        for (index, name) in relay(log, &whole) {
+            if Some(index) != state.step {
+                state.step = Some(index);
+                progress(index, &name);
+            }
+        }
+        if p.phase != "building" && p.phase != "done" && p.message != said {
+            if let Some(m) = &p.message {
+                let _ = writeln!(log, "switchyard: on {}: {m}", r.place);
+            }
+            said = p.message.clone();
+        }
+        let _ = log.flush();
+        if saved.elapsed() > Duration::from_secs(5) {
+            save(state);
+            saved = Instant::now();
+        }
+        if let Some(end) = p.end {
+            let _ = relay(log, &partial);
+            if !partial.is_empty() && !partial.ends_with(b"\n") {
+                let _ = writeln!(log);
+            }
+            if end.code < 0 {
+                // It never ran there.
+                let _ = writeln!(log, "switchyard: on {}: {}", r.place, end.message.unwrap_or_default());
+                return Ok((125, false));
+            }
+            return Ok((end.code, end.oom));
+        }
+        if bytes.is_empty() {
+            std::thread::sleep(POLL);
+        }
+    }
+}
+
+/// Writes the lines of the run's log there into the log here, but its
+/// header and end line; the steps it began, by their markers.
+fn relay(log: &mut File, bytes: &[u8]) -> Vec<(usize, String)> {
+    let mut steps = vec![];
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        let t = String::from_utf8_lossy(line);
+        let t = t.trim_end();
+        if t.starts_with("===== switchyard · ")
+            || t.starts_with("===== build ok · ")
+            || (t.starts_with("===== exit ") && t.ends_with(" ====="))
+        {
+            continue;
+        }
+        if t == "===== image =====" {
+            steps.push((2, "image".to_string()));
+        } else if let Some((n, name)) =
+            t.strip_prefix("===== step ").and_then(|r| r.strip_suffix(" =====")).and_then(|r| r.split_once(": "))
+        {
+            if let Some(i) = n.split('/').next().and_then(|i| i.parse().ok()) {
+                steps.push((i, name.to_string()));
+            }
+        }
+        let _ = log.write_all(line);
+    }
+    steps
+}
+
+/// Brings back what the run left. Err when the link failed (to be tried
+/// again); Ok(Err) when the place could not send it.
+fn collect(r: &RemoteSpec, stage: &str, reach: &mut Reach, log: &File) -> Result<Result<(), String>, String> {
+    let here: PathBuf = if r.rel.is_empty() { r.root.clone() } else { r.root.join(&r.rel) };
+    if reach.link.is_none() {
+        reach.link = Some(Link::dial(reach.d)?);
+    }
+    let Some(link) = reach.link.as_mut() else { return Err("no link".into()) };
+    let ask = LinkVerb::ServeCollect { stage: stage.into(), rel: r.rel.clone(), outputs: r.outputs.clone() };
+    if let Err(e) = link.send(&ask) {
+        reach.link = None;
+        return Err(e);
+    }
+    let mut open: Option<(String, File)> = None;
+    let mut wrote = vec![];
+    loop {
+        let line = match link.line(ANSWER) {
+            Ok(l) => l,
+            Err(e) => {
+                reach.link = None;
+                return Err(e);
+            }
+        };
+        if !line.starts_with("{\"file\"") {
+            let a: Reply = serde_json::from_str(&line).map_err(|e| format!("it answered something else ({e})"))?;
+            if !a.ok {
+                return Ok(Err(a.error.unwrap_or_default()));
+            }
+            break;
+        }
+        let Ok(ChunkLine { file: c }) = serde_json::from_str::<ChunkLine>(&line) else { continue };
+        if !rel_ok(&c.path) {
+            return Ok(Err(format!("{}: not a path inside the run's folder", c.path)));
+        }
+        let to = here.join(&c.path);
+        let r = (|| -> std::io::Result<()> {
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if c.dir {
+                return std::fs::create_dir_all(&to);
+            }
+            if let Some(target) = &c.link {
+                let _ = std::fs::remove_file(&to);
+                return crate::stage::symlink(target, &to);
+            }
+            if open.as_ref().is_none_or(|(p, _)| *p != c.path) {
+                if std::fs::symlink_metadata(&to).is_ok_and(|m| m.file_type().is_symlink()) {
+                    std::fs::remove_file(&to)?;
+                }
+                open = Some((c.path.clone(), File::create(&to)?));
+            }
+            if let Some((_, f)) = open.as_mut() {
+                f.write_all(&unb64(&c.data).unwrap_or_default())?;
+            }
+            if c.end {
+                if let Some((_, f)) = open.take() {
+                    set_mode(&f, c.mode);
+                    let t = std::time::UNIX_EPOCH + Duration::from_nanos(c.mtime.max(0) as u64);
+                    let _ = f.set_modified(t);
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = r {
+            return Ok(Err(format!("{}: {e}", c.path)));
+        }
+        if c.end {
+            let top = c.path.split('/').next().unwrap_or_default().to_string();
+            if !wrote.contains(&top) {
+                wrote.push(top);
+            }
+        }
+    }
+    if wrote.is_empty() {
+        let _ = writeln!(&mut &*log, "nothing to bring back: {} not there", r.outputs.join(", "));
+    } else {
+        let _ = writeln!(&mut &*log, "{} brought back into {}", wrote.join(", "), yard_core::paths::tilde(&here));
+    }
+    Ok(Ok(()))
+}
+
+#[cfg(unix)]
+fn set_mode(f: &File, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if mode != 0 {
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(mode & 0o777));
+    }
+}
+
+/// Windows has no permission bits to set.
+#[cfg(not(unix))]
+fn set_mode(_f: &File, _mode: u32) {}
+
+/// Each folder of `[remote].also`: where it is here, its name in the stage,
+/// and where it is mounted in the container.
+fn alsos(root: &Path, also: &[String]) -> Vec<(PathBuf, String, String)> {
+    also.iter()
+        .filter_map(|a| {
+            let (name, inside) = crate::remote::also_name(a)?;
+            // A worktree kept elsewhere (under the repo, in /tmp) has no
+            // siblings: the folder is then where it is from the main checkout.
+            Some((also_here(root, a), name, inside))
+        })
+        .collect()
+}
+
+/// Where a folder of `[remote].also` is on this machine: beside the repo, or
+/// for a worktree kept away from its siblings, beside its main checkout.
+fn also_here(root: &Path, also: &str) -> PathBuf {
+    let here = root.join(also);
+    if here.exists() {
+        return here;
+    }
+    main_root(root).map(|m| m.join(also)).filter(|m| m.exists()).unwrap_or(here)
+}
+
+/// `path` with `.` and `..` worked out by name, as the container sees it.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Top folders a job may name by absolute path on a place too: the image has
+/// its own.
+const SYSTEM_DIRS: &[&str] = &["usr", "bin", "sbin", "lib", "lib32", "lib64", "libexec", "etc", "dev", "proc", "sys"];
+
+/// Why a job's command would not work on a place, if it names a path that
+/// does not go there: an absolute path into a folder of this machine (a
+/// binary or data copied to /tmp, or the repo itself by its path here, which
+/// is `/src` there), or a relative one that climbs out of the repo anywhere
+/// but into an `also` folder. A program or argument is read whole, and the
+/// value of `--flag=path`; a script (`sh -c '...'`) is read for absolute
+/// paths only. A path whose top folder this machine lacks (`/^re/` in awk)
+/// is no path; on Windows a drive or UNC path (`C:\...`) is always this
+/// machine's. A path inside one of `mapped`, the local folders of the
+/// volumes the job asks for, passes: the job finds that data on the place's
+/// volume, and a tool may map such a path onto it (`YARD_VOLUME_<NAME>`).
+pub fn stranded(argv: &[String], dir: &Path, root: &Path, also: &[String], mapped: &[PathBuf]) -> Option<String> {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| lexical(p));
+    let (dir, root) = (real(dir), real(root));
+    let mapped: Vec<PathBuf> = mapped.iter().flat_map(|m| [lexical(m), real(m)]).collect();
+    let alsos: Vec<PathBuf> = also.iter().flat_map(|a| [lexical(&root.join(a)), real(&also_here(&root, a))]).collect();
+    let check = |c: &str, script: bool| -> Option<String> {
+        // On Windows `/usr` has no drive and is not absolute, and `C:\...`
+        // does not start with `/`: both are this machine's paths.
+        let unix = c.strip_prefix('/');
+        if unix.is_some() || Path::new(c).is_absolute() {
+            if let Some(rest) = unix {
+                let top = rest.split('/').next().unwrap_or_default();
+                if top.is_empty() || SYSTEM_DIRS.contains(&top) || !Path::new("/").join(top).is_dir() {
+                    return None;
+                }
+            }
+            // Its canonical form too, when it exists: on Windows the repo is
+            // canonical (`\\?\C:\...`, long names) and the path may not be.
+            let p = lexical(Path::new(c));
+            let ps = [real(&p), p];
+            if ps.iter().any(|p| mapped.iter().any(|m| p.starts_with(m))) {
+                return None;
+            }
+            if let Some(inside) = ps.iter().find_map(|p| p.strip_prefix(&root).ok()) {
+                let rel = inside.to_string_lossy().replace('\\', "/");
+                return Some(format!(
+                    "{c} names the repo by its path on this machine, where a place has it at /src: give it relative to the repo{}",
+                    if rel.is_empty() { String::new() } else { format!(" ({rel})") }
+                ));
+            }
+            return Some(format!("{c} is on this machine only"));
+        }
+        if script || !(c == ".." || c.starts_with("../") || (cfg!(windows) && c.starts_with("..\\"))) {
+            return None;
+        }
+        let p = lexical(&dir.join(c));
+        if p.starts_with(&root) || alsos.iter().any(|a| p.starts_with(a)) {
+            return None;
+        }
+        Some(format!("{c} leads out of the repo, to {}, which is on this machine only", p.display()))
+    };
+    for a in argv {
+        if a.contains(char::is_whitespace) {
+            let split = |ch: char| ch.is_whitespace() || ";|&()<>'\"`=,".contains(ch);
+            if let Some(why) = a.split(split).find_map(|t| check(t, true)) {
+                return Some(why);
+            }
+            continue;
+        }
+        let value = a.strip_prefix('-').and_then(|f| f.split_once('=')).map(|(_, v)| v);
+        if let Some(why) = check(a, false).or_else(|| value.and_then(|v| check(v, false))) {
+            return Some(why);
+        }
+    }
+    None
+}
+
+/// The files of a folder of `[remote].also`, relative to it: as git sees its
+/// repository (tracked, and untracked but not ignored) when it is in one,
+/// else every file in it.
+fn also_files(dir: &Path) -> Result<Vec<String>, String> {
+    let dir = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let top = Command::new("git").arg("-C").arg(&dir).args(["rev-parse", "--show-toplevel"]).stderr(Stdio::null()).output();
+    if let Some(top) = top.ok().filter(|o| o.status.success()) {
+        let top = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+        let top = std::fs::canonicalize(&top).unwrap_or(top);
+        if let Ok(prefix) = dir.strip_prefix(&top) {
+            let prefix = prefix.to_string_lossy().replace('\\', "/");
+            let files = tree_files(&top)?;
+            if prefix.is_empty() {
+                return Ok(files);
+            }
+            let lead = format!("{prefix}/");
+            return Ok(files.into_iter().filter_map(|f| f.strip_prefix(&lead).map(String::from)).collect());
+        }
+    }
+    let mut out = vec![];
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        for e in std::fs::read_dir(dir.join(&rel)).map_err(|e| format!("{}: {e}", dir.join(&rel).display()))?.flatten() {
+            let r = rel.join(e.file_name());
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push(r),
+                Ok(_) => out.push(r.to_string_lossy().replace('\\', "/")),
+                Err(_) => {}
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The name of a repository's folder of caches on a place: its main
+/// checkout's folder name and a hash of its git folder, so a clone and its
+/// worktrees share one and two clones of the same name don't.
+pub fn cache_key(root: &Path) -> String {
+    let common = git_common(root);
+    let name = if common.file_name().is_some_and(|n| n == ".git") { common.parent() } else { Some(common.as_path()) }
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().trim_end_matches(".git").to_lowercase())
+        .unwrap_or_default();
+    let name = crate::remote::slug(&name);
+    let name = name.trim_matches(['.', '-']);
+    format!("{}-{:08x}", if name.is_empty() { "repo" } else { name }, crate::remote::fnv(common.to_string_lossy().as_bytes()) as u32)
+}
+
+/// The main checkout of the repository `root` is in, a worktree's included:
+/// the folder that holds its shared `.git`. None for a bare one.
+pub fn main_root(root: &Path) -> Option<PathBuf> {
+    let common = git_common(root);
+    if common.file_name().is_some_and(|n| n == ".git") {
+        common.parent().map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
+/// The git folder a repository's checkouts share, canonical.
+fn git_common(root: &Path) -> PathBuf {
+    let dotgit = root.join(".git");
+    let common = if dotgit.is_dir() {
+        dotgit
+    } else {
+        // A worktree: `.git` names its folder in the main one, whose
+        // `commondir` leads back to the shared git folder.
+        let gitdir = std::fs::read_to_string(&dotgit)
+            .ok()
+            .and_then(|t| t.lines().find_map(|l| l.strip_prefix("gitdir:").map(|g| root.join(g.trim()))));
+        match gitdir {
+            Some(g) => match std::fs::read_to_string(g.join("commondir")) {
+                Ok(c) => g.join(c.trim()),
+                Err(_) => g,
+            },
+            None => dotgit,
+        }
+    };
+    std::fs::canonicalize(&common).unwrap_or(common)
+}
+
+/// The files that make the tree: tracked ones and untracked ones git does
+/// not ignore, as they are on disk now.
+fn tree_files(root: &Path) -> Result<Vec<String>, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("git ls-files: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let mut files: Vec<String> = out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|f| !f.is_empty())
+        .map(|f| String::from_utf8_lossy(f).to_string())
+        // Deleted but not staged, and submodules: nothing to send.
+        .filter(|f| root.join(f).symlink_metadata().is_ok_and(|m| !m.is_dir()))
+        .collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// The image tag for this tree: its Dockerfile and the files it copies.
+fn image_tag(r: &RemoteSpec, files: &[String]) -> String {
+    let text = std::fs::read_to_string(r.root.join(&r.image)).unwrap_or_default();
+    let mut h = crate::remote::fnv(text.as_bytes());
+    let sources = copied(&text);
+    for f in files {
+        let wanted = sources.iter().any(|s| s.is_empty() || f == s || f.starts_with(&format!("{s}/")));
+        if wanted {
+            let body = std::fs::read(r.root.join(f)).unwrap_or_default();
+            h = crate::remote::fnv(&[h.to_le_bytes().as_slice(), f.as_bytes(), &[0], &body].concat());
+        }
+    }
+    let repo: String = r
+        .repo
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '-' })
+        .collect::<String>()
+        .trim_matches(['.', '_', '-'])
+        .to_string();
+    format!("yard/{}:{h:016x}", if repo.is_empty() { "repo" } else { &repo })
+}
+
+/// What a Dockerfile's COPY and ADD lines take from the context, as paths
+/// relative to it ("" for all of it). A wildcard counts from the folder it
+/// is in.
+fn copied(dockerfile: &str) -> Vec<String> {
+    let mut out = vec![];
+    let joined = dockerfile.replace("\\\r\n", " ").replace("\\\n", " ");
+    for line in joined.lines() {
+        let line = line.trim();
+        let mut words = line.split_whitespace();
+        let Some(inst) = words.next() else { continue };
+        if !inst.eq_ignore_ascii_case("copy") && !inst.eq_ignore_ascii_case("add") {
+            continue;
+        }
+        let rest: Vec<&str> = words.collect();
+        if rest.iter().any(|w| w.starts_with("--from")) {
+            continue;
+        }
+        let args: Vec<String> = if rest.first().is_some_and(|w| w.starts_with('[')) {
+            serde_json::from_str(&rest.join(" ")).unwrap_or_default()
+        } else {
+            rest.iter().filter(|w| !w.starts_with("--")).map(|w| w.to_string()).collect()
+        };
+        for src in args.iter().take(args.len().saturating_sub(1)) {
+            let src = src.trim_start_matches("./");
+            let cut = src.find(['*', '?', '[']).map(|i| src[..i].rsplit_once('/').map(|(d, _)| d).unwrap_or("")).unwrap_or(src);
+            out.push(cut.trim_end_matches('/').trim_start_matches('.').to_string());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_dockerfile_copies() {
+        let f = "FROM alpine\nCOPY requirements.txt /app/\nCOPY --from=build /out /out\nADD [\"tools/a b\", \"/t\"]\nCOPY --chown=1 src/*.py \\\n  lib/ /app/\nRUN make\n";
+        assert_eq!(copied(f), ["requirements.txt", "tools/a b", "src", "lib"]);
+        assert_eq!(copied("FROM x\nCOPY . /src\n"), [""]);
+    }
+
+    #[test]
+    fn a_peers_log_comes_over_without_its_header_and_end() {
+        let d = std::env::temp_dir().join(format!("yard-relay-{}", std::process::id()));
+        let mut f = File::create(&d).unwrap();
+        let steps = relay(&mut f, b"===== switchyard \xc2\xb7 game \xc2\xb7 make (from desk) \xc2\xb7 now =====\n===== image =====\nyard/game:1 is there\n===== step 3/4: make =====\nok\n===== exit 2 \xc2\xb7 step 3 of 4 \xc2\xb7 stopped =====\n");
+        drop(f);
+        assert_eq!(steps, [(2, "image".to_string()), (3, "make".to_string())]);
+        assert_eq!(std::fs::read_to_string(&d).unwrap(), "===== image =====\nyard/game:1 is there\n===== step 3/4: make =====\nok\n");
+        let _ = std::fs::remove_file(&d);
+        assert!(too_old("bad request: unknown variant `serve_stage`") && too_old("a link may not ask that"));
+    }
+
+    #[test]
+    fn a_clone_and_its_worktrees_share_their_caches() {
+        let d = std::env::temp_dir().join(format!("yard-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let main = d.join("My Game");
+        std::fs::create_dir_all(main.join(".git/worktrees/wt")).unwrap();
+        std::fs::write(main.join(".git/worktrees/wt/commondir"), "../..\n").unwrap();
+        let wt = d.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", main.join(".git/worktrees/wt").display())).unwrap();
+        let key = cache_key(&main);
+        assert!(key.starts_with("my-game-"), "{key}");
+        assert_eq!(cache_key(&wt), key);
+        let other = d.join("other/My Game");
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        assert_ne!(cache_key(&other), key);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_sibling_folder_goes_where_its_path_leads_from_src() {
+        let d = std::env::temp_dir().join(format!("yard-also-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        // Outside git: every file in it.
+        std::fs::create_dir_all(d.join("db/database/maps")).unwrap();
+        std::fs::write(d.join("db/database/maps/a.json"), "{}").unwrap();
+        std::fs::write(d.join("db/database/top.json"), "{}").unwrap();
+        assert_eq!(also_files(&d.join("db/database")).unwrap(), ["maps/a.json", "top.json"]);
+        // In a repository: what git would send, relative to the folder.
+        // The pre-push hook runs this suite under wine, which has no git.
+        if Command::new("git").arg("--version").output().is_err() {
+            eprintln!("skipped the rest: no git to run");
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+        let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(d.join("db")).args(args).output().unwrap().status.success());
+        git(&["init", "-q"]);
+        std::fs::write(d.join("db/.gitignore"), "*.tmp\n").unwrap();
+        std::fs::write(d.join("db/database/skip.tmp"), "x").unwrap();
+        std::fs::write(d.join("db/README"), "x").unwrap();
+        assert_eq!(also_files(&d.join("db/database")).unwrap(), ["maps/a.json", "top.json"]);
+
+        let also = alsos(&d.join("game"), &["../db/database".into(), "data".into()]);
+        assert_eq!(also.len(), 1);
+        assert_eq!((also[0].1.as_str(), also[0].2.as_str()), ("db__database", "/db/database"));
+        assert_eq!(also[0].0, d.join("game/../db/database"));
+        // A worktree away from its siblings finds them from the main checkout.
+        std::fs::create_dir_all(d.join("game/.git/worktrees/w")).unwrap();
+        std::fs::write(d.join("game/.git/worktrees/w/commondir"), "../..\n").unwrap();
+        let wt = d.join("away/w");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", d.join("game/.git/worktrees/w").display())).unwrap();
+        let also = alsos(&wt, &["../db/database".into()]);
+        assert_eq!(std::fs::canonicalize(&also[0].0).unwrap(), std::fs::canonicalize(d.join("db/database")).unwrap());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_command_naming_paths_a_place_lacks_is_stranded() {
+        let d = std::env::temp_dir().join(format!("yard-stranded-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("game/src")).unwrap();
+        std::fs::create_dir_all(d.join("db/database")).unwrap();
+        let root = d.join("game");
+        let also = vec!["../db/database".to_string()];
+        let v = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let st = |args: &[&str], dir: &Path| stranded(&v(args), dir, &root, &also, &[]);
+        // What goes along: the tree, its also folders, the image's own folders.
+        assert_eq!(st(&["cargo", "test", "--", "--test-threads", "4"], &root), None);
+        assert_eq!(st(&["target/release/game", "--content", "../db/database", "--out", "out/x"], &root), None);
+        assert_eq!(st(&["../game/run.sh", "--content=../../db/database/maps"], &root.join("src")), None);
+        assert_eq!(st(&["/usr/bin/env", "sh", "-c", "make > /dev/null 2>&1; awk '/^x/' f"], &root), None);
+        assert_eq!(st(&["sh", "-c", "../db/database/x; cd .. && ls"], &root), None);
+        // What does not: a copy in /tmp, the repo by its path here, a sibling.
+        let tmp = std::env::temp_dir().join("game-a54b9a39").display().to_string();
+        assert!(st(&[&tmp, "bot"], &root).unwrap().starts_with(&format!("{tmp} is on this machine only")));
+        let flag = format!("--content={tmp}");
+        assert!(st(&["game", &flag], &root).unwrap().contains("on this machine only"));
+        let script = format!("game bot --out sweep-out/a > {tmp}/log");
+        assert!(st(&["sh", "-c", &script], &root).unwrap().contains("on this machine only"));
+        let inside = root.join("src").display().to_string();
+        let real = std::fs::canonicalize(&root).unwrap().join("src").display().to_string();
+        let why = st(&[&real], &root).or_else(|| st(&[&inside], &root)).unwrap();
+        assert!(why.contains("at /src: give it relative to the repo (src)"), "{why}");
+        assert!(st(&["game", "--content", "../other/db"], &root).unwrap().contains("leads out of the repo"));
+        // A volume's folder here passes: the job maps it onto the volume.
+        let rig = d.join("rime/enemies/rig/a.blend").display().to_string();
+        assert!(st(&["blender", "--", &rig], &root).is_some());
+        assert_eq!(stranded(&v(&["blender", "--", &rig]), &root, &root, &also, &[d.join("rime/enemies")]), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_tag_changes_with_what_the_image_copies_only() {
+        let d = std::env::temp_dir().join(format!("yard-tag-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("docker")).unwrap();
+        std::fs::write(d.join("docker/Dockerfile"), "FROM alpine\nCOPY req.txt /r\n").unwrap();
+        std::fs::write(d.join("req.txt"), "a").unwrap();
+        std::fs::write(d.join("main.c"), "x").unwrap();
+        let r = RemoteSpec { root: d.clone(), image: "docker/Dockerfile".into(), repo: "My Repo".into(), ..Default::default() };
+        let files = vec!["main.c".to_string(), "req.txt".to_string()];
+        let t1 = image_tag(&r, &files);
+        assert!(t1.starts_with("yard/my-repo:"), "{t1}");
+        std::fs::write(d.join("main.c"), "y").unwrap();
+        assert_eq!(image_tag(&r, &files), t1);
+        std::fs::write(d.join("req.txt"), "b").unwrap();
+        assert_ne!(image_tag(&r, &files), t1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

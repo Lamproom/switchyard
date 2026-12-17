@@ -47,21 +47,20 @@ pub struct ContainerSpec {
     pub owner: String,
 }
 
-/// What the runner needs to run an exec on a place.
+/// What the runner needs to run an exec on a place. On the machine that
+/// asked for it, `peer` says where to send it; on the place itself, `served`
+/// says what runs it here.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RemoteSpec {
+    /// The place's name, as the machine that asked for it calls it.
     pub place: String,
-    pub ssh: Vec<String>,
-    pub host: String,
-    pub work: String,
-    pub docker: Vec<String>,
-    /// The place user's uid, which the container runs as.
-    pub uid: Option<u32>,
-    /// rsync is there on both ends; else the tree goes as a tar.
-    pub rsync: bool,
-    /// The repository's root here, and the exec's directory inside it
-    /// ('/'-separated, empty for the root).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<PeerDial>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub served: Option<Served>,
+    /// The repository's root (on the place, the stage's `src`), and the
+    /// exec's directory inside it ('/'-separated, empty for the root).
     pub root: PathBuf,
     pub rel: String,
     /// The Dockerfile, relative to the root, and the repository's name.
@@ -69,7 +68,7 @@ pub struct RemoteSpec {
     pub repo: String,
     pub outputs: Vec<String>,
     /// Folders, relative to the root, kept on the place between runs, and the
-    /// name of the repository's folder of them there ([`crate::remote::cache_key`]).
+    /// name of the repository's folder of them there ([`crate::dispatch::cache_key`]).
     pub caches: Vec<String>,
     pub cache_key: String,
     /// Folders outside the repo, relative to the root, sent with the tree and
@@ -77,12 +76,38 @@ pub struct RemoteSpec {
     pub also: Vec<String>,
     /// Names of the caller's variables the container gets.
     pub env: Vec<String>,
-    /// Volume name and what the place mounts for it.
+    /// Volume name and what the place mounts for it (on the machine that
+    /// asks, the name alone: the place maps it).
     pub volumes: Vec<(String, String)>,
     pub mem: u64,
     pub gpu: bool,
     /// Marks the containers this daemon started.
     pub owner: String,
+}
+
+/// How the machine that asks reaches the place: its peer's attended link.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PeerDial {
+    pub name: String,
+    pub attended: Vec<String>,
+    pub host: String,
+    pub yard: String,
+    /// This machine's name, which the place shows the job as coming from.
+    pub from: String,
+}
+
+/// What the place runs a served exec with: its `[serve]` table, and the
+/// stage the link put the tree in.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Served {
+    pub work: String,
+    pub docker: Vec<String>,
+    pub uid: Option<u32>,
+    pub gpu: Option<String>,
+    pub stage: String,
+    pub tag: String,
 }
 
 impl RunSpec {

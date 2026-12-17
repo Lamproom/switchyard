@@ -35,6 +35,8 @@ pub struct Config {
     /// Other machines that take execs off this one, filled in this order.
     #[serde(rename = "place")]
     pub places: Vec<PlaceConfig>,
+    /// This machine takes execs from its peers; `None` takes none.
+    pub serve: Option<ServeConfig>,
     /// What this machine offers a job that could run on a place.
     pub here: HereConfig,
     /// Serve the read-only summary over HTTP; `None` serves nothing.
@@ -93,44 +95,43 @@ impl PeerConfig {
     }
 }
 
-/// Another machine with Docker, reached over SSH, that runs execs from repos
-/// with a `[remote]` table: a lane of the main line. Nothing about it is
-/// built in; Switchyard never holds its key.
+/// Another machine's Switchyard that takes execs from repos with a `[remote]`
+/// table: a lane of the main line. A place is a peer: execs go to it over the
+/// peer's attended link, and what it offers (its work folder, Docker, cores,
+/// memory, volumes) is its own `[serve]` table, read live over the link.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PlaceConfig {
     pub name: String,
-    /// The command that reaches it, given the host and a command line to run
-    /// there: a plain `ssh`, or a wrapper that holds the key.
-    #[serde(default = "default_ssh")]
-    pub ssh: Vec<String>,
-    /// What `ssh` connects to ("user@192.168.1.14").
-    pub host: String,
-    /// The folder on it where runs keep their trees and output.
-    pub work: String,
-    /// How Docker is run there.
-    #[serde(default = "default_docker")]
-    pub docker: Vec<String>,
-    /// Cores its jobs may use together; default half of what Docker reports.
+    /// The `[[peer]]` that is this place; default the place's own name.
     #[serde(default)]
-    pub cores: Option<f32>,
-    /// Memory its jobs may be capped at together; default half of Docker's.
-    #[serde(default)]
-    pub mem: Option<String>,
-    #[serde(default = "default_place_jobs")]
-    pub max_jobs: usize,
-    /// What a `gpu = true` job gets there ("nvidia"); none: such jobs skip it.
-    #[serde(default)]
-    pub gpu: Option<String>,
-    /// Names a repo asks for, mapped to a path on the place or an NFS export
-    /// (`nfs://host/path`), mounted read only.
-    #[serde(default)]
-    pub volumes: std::collections::BTreeMap<String, String>,
+    pub peer: Option<String>,
     /// Scheduled work may run here: the way in needs no person (no broker
     /// grant). Off by default, so a place reached with an attended key only
     /// takes execs somebody is there for.
     #[serde(default)]
     pub unattended: bool,
+    // What a place said of itself before it was a peer. Read so a config
+    // from then still loads, and named as a problem: it is the peer's own
+    // `[serve]` table now.
+    #[serde(default)]
+    ssh: Option<toml::Value>,
+    #[serde(default)]
+    host: Option<toml::Value>,
+    #[serde(default)]
+    work: Option<toml::Value>,
+    #[serde(default)]
+    docker: Option<toml::Value>,
+    #[serde(default)]
+    cores: Option<toml::Value>,
+    #[serde(default)]
+    mem: Option<toml::Value>,
+    #[serde(default)]
+    max_jobs: Option<toml::Value>,
+    #[serde(default)]
+    gpu: Option<toml::Value>,
+    #[serde(default)]
+    volumes: Option<toml::Value>,
 }
 
 fn default_ssh() -> Vec<String> {
@@ -147,30 +148,111 @@ fn default_place_jobs() -> usize {
 
 /// Names a place cannot take, and `here`, the name of this machine as a lane.
 pub const HERE: &str = "here";
+/// The lane on a machine with `[serve]` that its peers' execs run in.
+pub const SERVED: &str = "served";
 
 impl PlaceConfig {
+    /// A place on the peer of the same name.
+    pub fn new(name: &str) -> PlaceConfig {
+        PlaceConfig {
+            name: name.into(),
+            peer: None,
+            unattended: false,
+            ssh: None,
+            host: None,
+            work: None,
+            docker: None,
+            cores: None,
+            mem: None,
+            max_jobs: None,
+            gpu: None,
+            volumes: None,
+        }
+    }
+
+    /// The `[[peer]]` it is.
+    pub fn peer_name(&self) -> &str {
+        self.peer.as_deref().unwrap_or(&self.name)
+    }
+
+    /// Keys left from before a place was a peer.
+    pub fn old_keys(&self) -> Vec<&'static str> {
+        [
+            ("ssh", self.ssh.is_some()),
+            ("host", self.host.is_some()),
+            ("work", self.work.is_some()),
+            ("docker", self.docker.is_some()),
+            ("cores", self.cores.is_some()),
+            ("mem", self.mem.is_some()),
+            ("max_jobs", self.max_jobs.is_some()),
+            ("gpu", self.gpu.is_some()),
+            ("volumes", self.volumes.is_some()),
+        ]
+        .into_iter()
+        .filter(|(_, set)| *set)
+        .map(|(k, _)| k)
+        .collect()
+    }
+
+    /// What keeps it from being used, if anything.
+    pub fn problem(&self) -> Option<String> {
+        let name_ok = !self.name.is_empty() && self.name.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
+        if !name_ok || self.name == HERE || self.name == SERVED {
+            return Some(format!("place \"{}\": a name is letters, digits, '-' and '_', and not \"here\" or \"served\"", self.name));
+        }
+        None
+    }
+}
+
+/// This machine as a place: it takes execs its peers send over their
+/// attended links, and runs them in Docker in its own `served` lane.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ServeConfig {
+    /// Where runs keep their trees, caches and held output.
+    pub work: String,
+    /// How Docker is run.
+    #[serde(default = "default_docker")]
+    pub docker: Vec<String>,
+    /// Who the containers run as; default the daemon's own user.
+    #[serde(default)]
+    pub uid: Option<u32>,
+    /// Cores its jobs may use together; default half of what Docker reports.
+    #[serde(default)]
+    pub cores: Option<f32>,
+    /// Memory its jobs may be capped at together; default half of Docker's.
+    #[serde(default)]
+    pub mem: Option<String>,
+    #[serde(default = "default_place_jobs")]
+    pub max_jobs: usize,
+    /// What a `gpu = true` job gets ("nvidia"); none: such jobs go elsewhere.
+    #[serde(default)]
+    pub gpu: Option<String>,
+    /// Names a repo asks for, mapped to a path here or an NFS export
+    /// (`nfs://host/path`), mounted read only.
+    #[serde(default)]
+    pub volumes: std::collections::BTreeMap<String, String>,
+}
+
+impl ServeConfig {
     pub fn mem_bytes(&self) -> Option<u64> {
         self.mem.as_deref().and_then(parse_size)
     }
 
     /// What is wrong with it, if anything.
     pub fn problem(&self) -> Option<String> {
-        let name_ok = !self.name.is_empty() && self.name.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
-        if !name_ok || self.name == HERE {
-            return Some(format!("place \"{}\": a name is letters, digits, '-' and '_', and not \"here\"", self.name));
+        if self.docker.is_empty() {
+            return Some("[serve]: docker needs a program".into());
         }
-        if self.ssh.is_empty() || self.docker.is_empty() {
-            return Some(format!("place \"{}\": ssh and docker need a program", self.name));
-        }
-        if self.host.is_empty() || !self.work.starts_with('/') {
-            return Some(format!("place \"{}\": needs a host and an absolute work folder", self.name));
+        if !self.work.starts_with('/') {
+            return Some("[serve]: work needs an absolute folder".into());
         }
         if self.mem.as_deref().is_some_and(|m| parse_size(m).is_none()) {
-            return Some(format!("place \"{}\": mem: expected a size like 48G", self.name));
+            return Some("[serve]: mem: expected a size like 48G".into());
         }
         for (v, src) in &self.volumes {
             if !crate::manifest::valid_volume(v) || !(src.starts_with('/') || src.starts_with("nfs://")) {
-                return Some(format!("place \"{}\": volume {v}: a name maps to an absolute path or nfs://host/path", self.name));
+                return Some(format!("[serve]: volume {v}: a name maps to an absolute path or nfs://host/path"));
             }
         }
         None
@@ -259,6 +341,7 @@ impl Default for Config {
             timers: vec![],
             hooks: HooksConfig::default(),
             places: vec![],
+            serve: None,
             here: HereConfig::default(),
             summary: None,
             peers: vec![],
@@ -425,16 +508,44 @@ impl Config {
     }
 
     /// The places that can be used, in order, and what is wrong with the rest.
+    /// Each is a peer with an attended link: execs go over it.
     pub fn usable_places(&self) -> (Vec<PlaceConfig>, Vec<String>) {
         let (mut ok, mut why) = (vec![], vec![]);
+        let (peers, _) = self.usable_peers();
         for p in &self.places {
+            let old = p.old_keys();
+            if !old.is_empty() {
+                why.push(format!(
+                    "place \"{}\": {} belong to the peer's own [serve] table now (see Places); remove them here",
+                    p.name,
+                    old.join(", ")
+                ));
+            }
+            let peer = peers.iter().find(|q| q.name == p.peer_name());
             match p.problem() {
                 Some(w) => why.push(w),
                 None if ok.iter().any(|o: &PlaceConfig| o.name == p.name) => why.push(format!("place \"{}\" is named twice", p.name)),
+                None if peer.is_none() => {
+                    why.push(format!("place \"{}\": no [[peer]] named \"{}\" to send its execs to", p.name, p.peer_name()))
+                }
+                None if peer.is_some_and(|q| q.attended.is_none()) => {
+                    why.push(format!("place \"{}\": peer \"{}\" has no attended command, which execs go over", p.name, p.peer_name()))
+                }
                 None => ok.push(p.clone()),
             }
         }
         (ok, why)
+    }
+
+    /// The `[serve]` table when it can be used, and what is wrong with it.
+    pub fn usable_serve(&self) -> (Option<ServeConfig>, Option<String>) {
+        match &self.serve {
+            Some(s) => match s.problem() {
+                Some(w) => (None, Some(w)),
+                None => (Some(s.clone()), None),
+            },
+            None => (None, None),
+        }
     }
 
     /// The peers that can be linked, and what is wrong with the rest.
@@ -582,43 +693,69 @@ mod tests {
     }
 
     #[test]
-    fn places_and_here() {
+    fn places_are_peers_and_serve_is_what_a_place_offers() {
         let c: Config = toml::from_str(
             r#"
             [[place]]
             name = "frost"
-            ssh = ["vault", "exec", "--", "ssh"]
+            [[place]]
+            name = "small"
+            peer = "tank"
+            unattended = true
+            [[place]]
+            name = "here"
+            [[place]]
+            name = "frost"
+            [[place]]
+            name = "lone"
+            [[place]]
+            name = "readonly"
+            [[place]]
+            name = "old"
             host = "yard@10.0.0.2"
             work = "/srv/yard"
+            volumes = { roms = "/srv/roms" }
+            [[peer]]
+            name = "frost"
+            host = "yard@10.0.0.2"
+            attended = ["ssh"]
+            [[peer]]
+            name = "tank"
+            host = "yard@10.0.0.3"
+            attended = ["ssh"]
+            [[peer]]
+            name = "readonly"
+            host = "x"
+            [[peer]]
+            name = "old"
+            host = "x"
+            attended = ["ssh"]
+            [serve]
+            work = "/srv/yard"
             docker = ["sudo", "-n", "docker"]
+            uid = 3000
             cores = 12
             mem = "48G"
             volumes = { roms = "nfs://10.0.0.3/roms", art = "/srv/art" }
-            [[place]]
-            name = "small"
-            host = "small"
-            work = "/yard"
-            [[place]]
-            name = "here"
-            host = "x"
-            work = "/x"
-            [[place]]
-            name = "frost"
-            host = "x"
-            work = "relative"
             [here]
             volumes = { roms = "~/roms" }
         "#,
         )
         .unwrap();
         let (ok, why) = c.usable_places();
-        assert_eq!(ok.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["frost", "small"]);
-        assert_eq!(
-            (ok[0].mem_bytes(), ok[0].cores, ok[1].ssh.clone(), ok[1].max_jobs),
-            (Some(48 << 30), Some(12.0), vec!["ssh".into()], 3)
-        );
-        assert_eq!(why.len(), 2, "{why:?}");
+        assert_eq!(ok.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["frost", "small", "old"]);
+        assert_eq!((ok[1].peer_name(), ok[1].unattended), ("tank", true));
+        assert_eq!(why.len(), 5, "{why:?}");
+        assert!(why[0].contains("not \"here\""), "{why:?}");
+        assert!(why[2].contains("no [[peer]] named \"lone\""), "{why:?}");
+        assert!(why[3].contains("no attended command"), "{why:?}");
+        assert!(why[4].starts_with("place \"old\": host, work, volumes belong to the peer's own [serve] table"), "{why:?}");
+        let (serve, bad) = c.usable_serve();
+        let serve = serve.unwrap();
+        assert_eq!((serve.mem_bytes(), serve.cores, serve.uid, serve.max_jobs, bad), (Some(48 << 30), Some(12.0), Some(3000), 3, None));
         assert_eq!(c.here.volumes["roms"], "~/roms");
+        let c: Config = toml::from_str("[serve]\nwork = \"rel\"\n").unwrap();
+        assert!(c.usable_serve().1.unwrap().contains("absolute"));
     }
 
     #[test]

@@ -9,10 +9,12 @@ use anyhow::Result;
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 use yard_core::protocol::{request, Reply, Request, SubKind, VERSION};
+use yard_core::serve::{Chunk, ChunkLine, LinkVerb};
 
 /// What a link may ask. A read-only link reads state, History and logs; an
 /// attended one (`--attended`, the key that needs a person) may also start,
-/// stop and acknowledge.
+/// stop and acknowledge, and take execs (`serve_exec`, `serve_poll` and the
+/// stage verbs this end answers itself).
 pub fn allowed(req: &Request, attended: bool) -> Result<(), String> {
     let read = matches!(
         req,
@@ -23,15 +25,66 @@ pub fn allowed(req: &Request, attended: bool) -> Result<(), String> {
             | Request::Runs { .. }
             | Request::Log { .. }
     );
-    let control =
-        matches!(req, Request::Run { .. } | Request::RunAt { .. } | Request::Stop { .. } | Request::StopRun { .. } | Request::Ack { .. });
+    let control = matches!(
+        req,
+        Request::Run { .. }
+            | Request::RunAt { .. }
+            | Request::Stop { .. }
+            | Request::StopRun { .. }
+            | Request::Ack { .. }
+            | Request::ServeExec { .. }
+            | Request::ServePoll { .. }
+    );
     if read || (attended && control) {
         Ok(())
     } else if control {
-        Err("this link only reads: running, stopping and acknowledging go over an attended link".into())
+        Err("this link only reads: running, stopping, acknowledging and execs go over an attended link".into())
     } else {
         Err("a link may not ask that".into())
     }
+}
+
+/// Answers a stage verb here: the tree an exec brings, and the output it
+/// takes back. Lines that are not the answer (collected files) go out
+/// through `say` first.
+fn serve_verb(v: LinkVerb, stager: &mut Option<Result<crate::stage::Stager, String>>, say: &mut dyn FnMut(&str) -> bool) -> Option<Reply> {
+    let s = match stager.get_or_insert_with(|| {
+        let (cfg, _) = yard_core::config::Config::load();
+        match cfg.usable_serve() {
+            (Some(s), _) => Ok(crate::stage::Stager::new(s)),
+            (None, Some(why)) => Err(format!("this machine takes no execs: {why}")),
+            (None, None) => Err("this machine takes no execs: its config has no [serve] table".into()),
+        }
+    }) {
+        Ok(s) => s,
+        Err(e) => {
+            // A piece of a file gets no answer, even a refusal.
+            return (!matches!(v, LinkVerb::ServePut { .. })).then(|| Reply::err(e.clone()));
+        }
+    };
+    let done = |r: Result<(), String>| match r {
+        Ok(()) => Reply::ok(),
+        Err(e) => Reply::err(e),
+    };
+    Some(match v {
+        LinkVerb::ServeStage { key, files } => match s.stage(&key, files) {
+            Ok((stage, want)) => Reply { stage: Some(stage), want: Some(want), ..Reply::ok() },
+            Err(e) => Reply::err(e),
+        },
+        LinkVerb::ServePut { stage, path, data, end } => {
+            s.put(&stage, &path, &data, end);
+            return None;
+        }
+        LinkVerb::ServeStaged { stage } => done(s.staged(&stage)),
+        LinkVerb::ServeCollect { stage, rel, outputs } => {
+            let mut send = |c: Chunk| say(&serde_json::to_string(&ChunkLine { file: c }).unwrap_or_default());
+            match s.collect(&stage, &rel, &outputs, &mut send) {
+                Ok(n) => Reply::msg(format!("{n} files")),
+                Err(e) => Reply::err(e),
+            }
+        }
+        LinkVerb::ServeRelease { stage } => done(s.release(&stage)),
+    })
 }
 
 /// Runs until the other end hangs up.
@@ -47,9 +100,23 @@ pub fn serve(args: &[String]) -> Result<i32> {
         o.write_all(line.as_bytes()).and_then(|()| o.write_all(b"\n")).and_then(|()| o.flush()).is_ok()
     };
     let err = |m: String| serde_json::to_string(&Reply { version: Some(VERSION), ..Reply::err(m) }).unwrap_or_default();
+    let mut stager = None;
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(v) = LinkVerb::decode(&line) {
+            let reply = if attended {
+                serve_verb(v, &mut stager, &mut |l: &str| say(&out, l))
+            } else {
+                (!matches!(v, LinkVerb::ServePut { .. })).then(|| Reply::err("this link only reads: execs go over an attended link"))
+            };
+            if let Some(r) = reply {
+                if !say(&out, &serde_json::to_string(&r).unwrap_or_default()) {
+                    break;
+                }
+            }
             continue;
         }
         let req: Request = match serde_json::from_str(&line) {
@@ -123,5 +190,9 @@ mod tests {
         let exec =
             Request::Exec { dir: "/".into(), argv: vec!["true".into()], env: Default::default(), mem: None, follow: false, on: None };
         assert!(allowed(&exec, true).is_err());
+        // An exec from another machine comes as a served one, attended only.
+        let served = Request::ServeExec { job: Box::default() };
+        assert!(allowed(&served, true).is_ok() && allowed(&served, false).is_err());
+        assert!(allowed(&Request::ServePoll { run: 1, offset: 0 }, true).is_ok());
     }
 }
