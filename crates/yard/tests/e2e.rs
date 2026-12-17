@@ -90,7 +90,7 @@ notify = "never"
 
 [task.heavy-a]
 heavy = true
-steps = ["{s2}"]
+steps = ["{s6}"]
 
 [task.heavy-b]
 heavy = true
