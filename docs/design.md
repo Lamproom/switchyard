@@ -1330,6 +1330,7 @@ shelf = false                         # start on the Shelf
 rerun = "restart"                     # a click while it runs; "ignore" leaves it running
 schedule = "03:00"                    # also run on its own; see Schedules
 catch_up = true                       # run a missed slot once the daemon is back
+timeout = "2h"                        # kill the steps past this and fail; "90s", "20m", "1h30m"
 target = "deck"                       # what this task delivers the repo to; see Targets
 
 [task.lanternfall.retry]              # retry a step that crashed
@@ -1430,7 +1431,7 @@ pkill -USR1 -f wallpaper.sh
 ```
 
 Recognized keys: `id`, `label`, `desc`, `tags`, `alt` (adds a variant),
-`heavy`, `confirm`, `pin`, `shelf`, `schedule`, `catch_up`.
+`heavy`, `confirm`, `pin`, `shelf`, `schedule`, `catch_up`, `timeout`.
 
 ## Error matchers
 

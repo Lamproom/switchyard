@@ -199,6 +199,9 @@ struct RunRec {
     /// When its runner was asked to stop it on its place.
     #[serde(skip)]
     stop_asked: Option<Instant>,
+    /// It ran past its task's `timeout` and was killed: it fails, saying so.
+    #[serde(default)]
+    timed_out: bool,
 }
 
 /// `queue.json`: the main line's queue, for the daemon that comes next.
@@ -1901,6 +1904,7 @@ impl Daemon {
             starting: Some(p.clone()),
             place: p.place.clone(),
             stop_asked: None,
+            timed_out: false,
         };
         let (ask, from) = self.mem_ask(def);
         let mem_cap = match &spec.remote {
@@ -2172,6 +2176,8 @@ impl Daemon {
 
     fn finished(&mut self, run: u64, code: i32, oom: bool, down: Option<(String, bool)>) {
         let Some(rec) = self.runs.remove(&run) else { return };
+        // Killed for its timeout, it failed however its steps ended.
+        let code = if rec.timed_out && code == 0 { 124 } else { code };
         self.save_runs();
         let _ = std::fs::remove_file(exit_file(run, "build"));
         self.sup.forget(&rec.handle, code != 0 || rec.stopping);
@@ -2746,6 +2752,7 @@ impl Daemon {
             self.save_runs();
         }
         self.scan_captures();
+        self.mind_timeouts(t);
         self.fire_due(t);
         self.mind_the_clock(t);
         // Watched timers: every 30 seconds, every 2 while one is running.
@@ -2855,6 +2862,33 @@ impl Daemon {
             }
         }
         self.dirty = true;
+    }
+
+    /// Kills the steps of every run past its task's `timeout`. It fails with
+    /// that as its reason; it is not a stop, so hooks and alarms hear of it.
+    fn mind_timeouts(&mut self, t: f64) {
+        let over: Vec<(u64, String, f64)> = self
+            .runs
+            .values()
+            .filter(|r| r.phase == RunPhase::Build && !r.stopping && !r.timed_out && r.starting.is_none())
+            .filter_map(|r| {
+                let limit = self.def(&r.task)?.timeout?;
+                (t - r.started > limit).then(|| (r.id, r.task.clone(), limit))
+            })
+            .collect();
+        for (run, task, limit) in over {
+            self.rt(&task).why = Some(format!("ran past its {} timeout", manifest::span_text(limit)));
+            let Some(rec) = self.runs.get_mut(&run) else { continue };
+            rec.timed_out = true;
+            if rec.place.is_some() {
+                let _ = std::fs::write(stop_file(rec.id), "");
+                rec.stop_asked.get_or_insert_with(Instant::now);
+            } else {
+                let h = rec.handle.clone();
+                self.sup.stop(&h);
+            }
+            eprintln!("switchyard: {task}: ran past its timeout; killed");
+        }
     }
 
     /// Scheduled runs from `at` on did not happen. One record in the History

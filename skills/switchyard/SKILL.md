@@ -32,7 +32,9 @@ that is not in the example below.
    - `params` with `{name}` placeholders replace near-duplicate tasks.
    - `schedule` for jobs that should also run on their own (`"03:00"`,
      `"hourly"`, `"mon-fri 09:00"`, `"every 15m"` or five cron fields), with
-     `catch_up = true` when a missed run should still happen. Steps that
+     `catch_up = true` when a missed run should still happen, and
+     `timeout = "20m"` (or `"90s"`, `"2h"`) when a hung run should fail
+     instead of holding later slots. Steps that
      must run in order belong in one task, not two schedules a few minutes
      apart. To move cron jobs over, `yard adopt cron` writes
      `tasks.d/cron.toml`; ask before the user's crontab lines are removed.

@@ -178,6 +178,10 @@ pub struct TaskDef {
     /// Runs a slot missed while the daemon was down or the machine asleep once
     /// it is back.
     pub catch_up: bool,
+    /// Seconds its steps may take before the run is killed and fails; none:
+    /// no limit. A server's `run` is not limited, only its build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<f64>,
     /// Where this task puts the repo's code ("web", "deck", "steam"): its
     /// last good run's commit is what that place has. Only a word; the task's
     /// own steps know where and how.
@@ -350,6 +354,7 @@ impl TaskDef {
             rerun: Rerun::default(),
             schedule: None,
             catch_up: false,
+            timeout: None,
             target: None,
             source: dir.to_path_buf(),
             origin: Origin::Overlay,
@@ -465,6 +470,47 @@ pub fn exec_def(x: Exec, log_dir: &Path) -> TaskDef {
         origin: Origin::Exec,
         stats,
         ..TaskDef::adopted(&id, &label, &dir, log, true)
+    }
+}
+
+/// "90s", "20m", "2h", "1d" (or "1h30m") as seconds.
+pub fn parse_span(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let (mut total, mut num, mut any) = (0.0, String::new(), false);
+    for c in s.chars() {
+        if c.is_ascii_digit() || c == '.' {
+            num.push(c);
+            continue;
+        }
+        let unit = match c {
+            's' => 1.0,
+            'm' => 60.0,
+            'h' => 3600.0,
+            'd' => 86400.0,
+            ' ' if num.is_empty() => continue,
+            _ => return None,
+        };
+        total += num.parse::<f64>().ok()? * unit;
+        num.clear();
+        any = true;
+    }
+    (num.is_empty() && any).then_some(total)
+}
+
+/// Seconds as `parse_span` reads them back: "2h", "90m", "45s", "1h30m".
+pub fn span_text(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    let (h, m, sec) = (s / 3600, (s / 60) % 60, s % 60);
+    let mut out = String::new();
+    for (n, u) in [(h, 'h'), (m, 'm'), (sec, 's')] {
+        if n > 0 {
+            out.push_str(&format!("{n}{u}"));
+        }
+    }
+    if out.is_empty() {
+        "0s".into()
+    } else {
+        out
     }
 }
 
@@ -627,6 +673,7 @@ struct RawTask {
     rerun: Option<Rerun>,
     schedule: Option<String>,
     catch_up: Option<bool>,
+    timeout: Option<String>,
     target: Option<String>,
 }
 
@@ -711,6 +758,7 @@ fn merge(t: RawTask, d: &RawTask) -> RawTask {
         // the whole file at once.
         schedule: t.schedule,
         catch_up: t.catch_up.or(d.catch_up),
+        timeout: t.timeout.or_else(|| d.timeout.clone()),
         // One place per task, as with `schedule`.
         target: t.target,
     }
@@ -818,6 +866,16 @@ fn resolve(id: &str, t: RawTask, ctx: &Ctx, problems: &mut Vec<Problem>) -> Opti
         },
         None => None,
     };
+    let timeout = match &t.timeout {
+        Some(s) => match parse_span(s) {
+            Some(secs) if secs > 0.0 => Some(secs),
+            _ => {
+                problem(problems, format!("task \"{id}\": timeout \"{s}\" is not a time like \"90s\", \"20m\" or \"2h\""));
+                None
+            }
+        },
+        None => None,
+    };
     let target = match t.target {
         Some(w) if valid_target(&w) => Some(w),
         Some(w) => {
@@ -861,6 +919,7 @@ fn resolve(id: &str, t: RawTask, ctx: &Ctx, problems: &mut Vec<Problem>) -> Opti
         rerun: t.rerun.unwrap_or_default(),
         schedule,
         catch_up: t.catch_up.unwrap_or(false),
+        timeout,
         target,
         source: ctx.source.to_path_buf(),
         origin: ctx.origin,
@@ -954,6 +1013,7 @@ pub fn parse_script(text: &str, path: &Path, log_dir: &Path, problems: &mut Vec<
         shelf: get("shelf").map(|v| v.is_empty() || v == "true"),
         schedule: get("schedule"),
         catch_up: get("catch_up").map(|v| v.is_empty() || v == "true"),
+        timeout: get("timeout"),
         steps: Some(vec![RawStep::Named { name: Some(stem.clone()), cmd }]),
         variants: if variants.is_empty() { None } else { Some(variants) },
         notify: Some(NotifyMode::Failure),
@@ -1162,6 +1222,20 @@ pub fn discover(cfg: &Config, good: &mut LastGood) -> Discovery {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spans() {
+        assert_eq!(parse_span("90s"), Some(90.0));
+        assert_eq!(parse_span("20m"), Some(1200.0));
+        assert_eq!(parse_span("1h30m"), Some(5400.0));
+        assert_eq!(parse_span("1h 30m"), Some(5400.0));
+        assert_eq!(parse_span("2"), None);
+        assert_eq!(parse_span("2x"), None);
+        assert_eq!(parse_span(""), None);
+        assert_eq!(span_text(5400.0), "1h30m");
+        assert_eq!(span_text(7200.0), "2h");
+        assert_eq!(span_text(1.0), "1s");
+    }
+
     use super::*;
 
     fn parse(text: &str) -> (Vec<TaskDef>, Vec<Problem>) {

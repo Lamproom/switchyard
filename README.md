@@ -299,6 +299,7 @@ A manifest holds one or more tasks. The common keys:
 | `confirm` | `"hold"` or `"type"` for tasks you should not fire by reflex. |
 | `check` | A command that must pass after the steps, such as a health check. |
 | `schedule` | Also run on its own: `"03:00"`, `"hourly"`, `"mon-fri 09:00"`, `"every 15m"` or five cron fields. Add `catch_up = true` to run a missed slot later. |
+| `timeout` | Kill the steps past this time and fail, saying so: `"90s"`, `"20m"`, `"2h"`. |
 | `target` | Where the task puts the repo, in one word (`"web"`, `"deck"`): its last good run's commit is what that place has. See `yard where`. |
 
 The full reference, with every key and the config file, is in

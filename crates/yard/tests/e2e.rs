@@ -466,6 +466,36 @@ fn one_off_runs_fire_survive_restarts_and_cancel() {
     assert!(!sb.cmd().args(["run", "good", "--at", "2001-01-01 00:00"]).output().unwrap().status.success());
 }
 
+#[test]
+fn a_run_past_its_timeout_fails_saying_so() {
+    let sb = Sandbox::new("timeout");
+    let work = sb.root.join("work").to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        sb.root.join("config/tasks.d/slow.toml"),
+        format!("[task.slow]\ndir = \"{work}\"\nnotify = \"never\"\ntimeout = \"2s\"\nsteps = [\"{}\"]\n", cmds::sleep(60)),
+    )
+    .unwrap();
+    sb.cmd().arg("reload").output().unwrap();
+    let start = Instant::now();
+    sb.run("slow");
+    until("the timeout", 30, || outcomes(&sb, "slow") == ["failed"]);
+    assert!(start.elapsed() < Duration::from_secs(25), "{:?}", start.elapsed());
+    let o = sb.cmd().args(["history", "slow", "--json"]).output().unwrap();
+    let h: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let message = h["records"][0]["message"].as_str().unwrap_or("").to_string();
+    assert!(message.contains("ran past its 2s timeout"), "{h}");
+
+    // A timeout that is not a time is a problem, and the task still runs.
+    std::fs::write(
+        sb.root.join("config/tasks.d/slow.toml"),
+        format!("[task.slow]\ndir = \"{work}\"\ntimeout = \"soon\"\nsteps = [\"{}\"]\n", cmds::OK),
+    )
+    .unwrap();
+    let o = sb.cmd().arg("reload").output().unwrap();
+    let ls = sb.cmd().arg("ls").output().unwrap();
+    assert!(String::from_utf8_lossy(&ls.stderr).contains("timeout \"soon\""), "{o:?} {ls:?}");
+}
+
 /// Scheduled work may not lean on a person's broker grant: a scheduled run
 /// that broker refused says so, one started by hand does not, and each run
 /// knows what started it.
