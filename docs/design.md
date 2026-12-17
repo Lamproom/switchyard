@@ -460,6 +460,7 @@ The command gets the daemon's environment plus:
 | `YARD_LOG` | this run's own copy of its log |
 | `YARD_RUN`, `YARD_STARTED`, `YARD_ENDED` | the run id and its times in unix seconds |
 | `YARD_TAGS`, `YARD_DIR` | the task's tags (space-separated) and directory |
+| `YARD_PEER` | the machine a copied run ended on (see Peers); empty for this machine's own |
 
 `hooks.on_missed` runs the same way for each `missed` record (one per gap,
 however many slots it took; see Overdue), with the same variables:
@@ -1121,6 +1122,7 @@ ssh = ["broker", "exec", "YARD_LINK_KEY", "--", "yard-ssh"]   # the read-only ke
 host = "yard@192.168.1.51"
 yard = "/mnt/Iceberg/yard-peer/yard"            # default "yard"; a forced command overrides it
 attended = ["broker", "exec", "YARD_SSH_KEY", "--", "yard-ssh"]  # optional: control
+hooks = true                                    # also run hooks.on_finish/on_missed for its runs
 ```
 
 - **Dialing.** A worker thread runs `ssh host yard link`, subscribes to
@@ -1148,6 +1150,13 @@ attended = ["broker", "exec", "YARD_SSH_KEY", "--", "yard-ssh"]  # optional: con
   read from here; when the command's key needs a broker grant nobody gave,
   "rime: needs a grant for YARD_SSH_KEY". Nothing here starts a peer's
   task on its own: schedules run where they are written.
+- **Hooks.** With `hooks = true` on a peer, `hooks.on_finish` and
+  `hooks.on_missed` here also run for that peer's runs as they are copied,
+  with `YARD_TASK` `<peer>.<id>`, `YARD_PEER` the peer's name and no
+  `YARD_LOG` (the log is there). That is how the one machine that has the
+  to-do list files alarms for all of them. A link that was down brings what
+  happened meanwhile at once; only each task's latest run goes to the
+  hooks, and none of the History copied the first time a peer is linked.
 
 The snapshot lists `peers`, each with `name`, `host`, `state`
 (`connecting`, `up` or `down`), `since`, `reason`, `attended` (whether an
@@ -1488,6 +1497,7 @@ ssh = ["broker", "exec", "YARD_LINK_KEY", "--", "yard-ssh"]
 host = "yard@192.168.1.51"
 yard = "/mnt/Iceberg/yard-peer/yard"   # default "yard"
 attended = ["broker", "exec", "YARD_SSH_KEY", "--", "yard-ssh"]  # optional
+hooks = false                          # true: hooks here also run for its runs
 
 # Optional. Serve the read-only summary over HTTP; see Summary.
 [summary]

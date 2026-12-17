@@ -2650,7 +2650,7 @@ impl Daemon {
         }
         crate::runlog::append(&rec);
         self.history_urgent = true;
-        self.run_hook(&rec, &def.tags, &def.dir);
+        self.run_hook(&rec, &def.tags, &def.dir, None);
         let end = RunEnd { outcome, code, message: rec.message, log: rec.log };
         self.end_run(rec.run, id, def.log.to_string_lossy().to_string(), end);
         self.history_rev += 1;
@@ -2699,7 +2699,7 @@ impl Daemon {
             place: None,
         };
         crate::runlog::append(&rec);
-        self.run_hook(&rec, &def.tags, &def.dir);
+        self.run_hook(&rec, &def.tags, &def.dir, None);
         self.history_rev += 1;
         self.history.task(id).last = Some(LastRun { outcome, at: t, duration: 0.0, message: failed.clone() });
         self.made_up(id);
@@ -2729,7 +2729,8 @@ impl Daemon {
     /// one that did not happen, off the event loop, with `YARD_*` variables
     /// describing it. Its output goes to `hooks.log`; a failure becomes a
     /// problem on the board until a later run of the same hook passes.
-    fn run_hook(&self, rec: &RunRecord, tags: &[String], dir: &Path) {
+    /// `peer`: the machine a copied run ended on, for `YARD_PEER`.
+    fn run_hook(&self, rec: &RunRecord, tags: &[String], dir: &Path, peer: Option<&str>) {
         let (name, cmd, outcome) = match rec.outcome {
             Outcome::Ok => ("on_finish", &self.cfg.hooks.on_finish, "ok"),
             Outcome::Failed => ("on_finish", &self.cfg.hooks.on_finish, "failed"),
@@ -2758,6 +2759,7 @@ impl Daemon {
             ("YARD_LOG", rec.log.clone().unwrap_or_default()),
             ("YARD_TAGS", tags.join(" ")),
             ("YARD_DIR", dir.to_string_lossy().to_string()),
+            ("YARD_PEER", peer.unwrap_or_default().to_string()),
         ] {
             env.insert(k.to_string(), v);
         }
@@ -2985,7 +2987,7 @@ impl Daemon {
         };
         crate::runlog::append(&rec);
         if let Some(def) = self.def(id) {
-            self.run_hook(&rec, &def.tags, &def.dir);
+            self.run_hook(&rec, &def.tags, &def.dir, None);
         }
         self.history_rev += 1;
         self.overdue(id, at, runs, why);
@@ -3216,7 +3218,7 @@ impl Daemon {
             place: None,
         };
         crate::runlog::append(&rec);
-        self.run_hook(&rec, &w.tags, &paths::home());
+        self.run_hook(&rec, &w.tags, &paths::home(), None);
         self.history_rev += 1;
         self.history.record_start(&id, started);
         self.history.task(&id).last =

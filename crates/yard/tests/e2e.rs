@@ -669,8 +669,11 @@ fn a_peer_is_linked_copied_lost_and_found_again() {
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let cfg = a.root.join("config/config.toml");
     let mut text = std::fs::read_to_string(&cfg).unwrap();
+    let heard = a.root.join("heard.txt");
+    let hook = format!("echo \"$YARD_TASK $YARD_OUTCOME $YARD_PEER\" >> '{}'", heard.display());
     text.push_str(&format!(
-        "[[peer]]\nname = \"bee\"\nssh = [{}]\nhost = \"b.example\"\nyard = {}\n",
+        "[hooks]\non_finish = {}\n\n[[peer]]\nname = \"bee\"\nssh = [{}]\nhost = \"b.example\"\nyard = {}\nhooks = true\n",
+        toml_str(&hook),
         toml_str(&fake.to_string_lossy()),
         toml_str(YARD)
     ));
@@ -694,6 +697,9 @@ fn a_peer_is_linked_copied_lost_and_found_again() {
     let sum: Value = serde_json::from_slice(&a.cmd().arg("summary").output().unwrap().stdout).unwrap();
     assert_eq!(sum["machines"][1]["name"], "bee", "{sum}");
     assert_eq!(sum["machines"][1]["failing"][0]["id"], "bad", "{sum}");
+    // The hooks here heard of the new run, not of what was copied at first.
+    until("the hook", 10, || std::fs::read_to_string(&heard).is_ok_and(|t| !t.is_empty()));
+    assert_eq!(std::fs::read_to_string(&heard).unwrap().trim(), "bee.bad failed bee");
 
     // Gone, then back.
     b.stop_daemon();

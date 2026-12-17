@@ -15,8 +15,9 @@ const RETRY: (f64, f64) = (10.0, 300.0);
 /// What a link thread tells the event loop.
 pub enum PeerEvent {
     Snapshot(Box<Snapshot>),
-    /// How many records the copy holds after it copied more.
-    Runs(usize),
+    /// Records it copied, how many the copy now holds, and whether they are
+    /// the first copy (all its History so far: hooks hear none of them).
+    Runs(Vec<RunRecord>, usize, bool),
     Down(String),
 }
 
@@ -140,9 +141,24 @@ impl Daemon {
                 p.summary = Some(s);
                 self.dirty |= !same;
             }
-            PeerEvent::Runs(count) => {
+            PeerEvent::Runs(recs, count, first) => {
                 p.runs = count;
                 self.dirty = true;
+                if p.cfg.hooks && !first {
+                    // A link that was down brings what happened meanwhile at
+                    // once: each task's latest run is what its hooks need.
+                    let mut latest: BTreeMap<String, RunRecord> = BTreeMap::new();
+                    for r in recs {
+                        latest.insert(r.task.clone(), r);
+                    }
+                    let name = name.to_string();
+                    for mut r in latest.into_values() {
+                        r.task = format!("{name}.{}", r.task);
+                        // That log is on the peer.
+                        r.log = None;
+                        self.run_hook(&r, &[], &paths::home(), Some(&name));
+                    }
+                }
             }
             PeerEvent::Down(why) => {
                 if let Ok(mut c) = p.child.lock() {
@@ -231,6 +247,7 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
         *s = Some(child);
     }
     let (mut after, mut seen) = mirror_cursor(&cfg.name);
+    let mut first = after == 0.0;
     let ask = |stdin: &mut ChildStdin, req: &Request| -> bool {
         let line = serde_json::to_string(req).unwrap_or_default();
         stdin.write_all(line.as_bytes()).and_then(|()| stdin.write_all(b"\n")).and_then(|()| stdin.flush()).is_ok()
@@ -260,6 +277,7 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
         if let Some(runs) = reply.runs {
             let new: Vec<RunRecord> = runs.into_iter().filter(|r| !(r.ended == after && seen.contains(&r.run))).collect();
             if new.is_empty() {
+                first = false;
                 continue;
             }
             let count = append_mirror(&cfg.name, &new);
@@ -269,11 +287,14 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
             }
             after = last;
             seen.extend(new.iter().filter(|r| r.ended == after).map(|r| r.run));
-            // A full answer may have more behind it.
-            if new.len() >= crate::runlog::RUNS_MAX / 2 {
+            // A full answer may have more behind it, still part of the first
+            // copy when this one was.
+            let full = new.len() >= crate::runlog::RUNS_MAX / 2;
+            if full {
                 ok = ask(&mut stdin, &Request::Runs { after, limit: None });
             }
-            let _ = tx.send(Msg::Peer(cfg.name.clone(), gen, PeerEvent::Runs(count)));
+            let _ = tx.send(Msg::Peer(cfg.name.clone(), gen, PeerEvent::Runs(new, count, first)));
+            first = first && full;
             let _ = tx.send(Msg::Wake);
         } else if let Some(e) = reply.error.filter(|_| !reply.ok) {
             refused = Some(e);

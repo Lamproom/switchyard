@@ -64,6 +64,11 @@ pub struct PeerConfig {
     /// is only read from here.
     #[serde(default)]
     pub attended: Option<Vec<String>>,
+    /// Runs `hooks.on_finish` and `hooks.on_missed` here for its runs too,
+    /// as `<name>.<id>` with `YARD_PEER` set: how a machine with the to-do
+    /// list files alarms for the others.
+    #[serde(default)]
+    pub hooks: bool,
 }
 
 fn default_yard() -> String {
