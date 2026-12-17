@@ -146,6 +146,78 @@ impl Schedule {
         let t = chrono::Local.timestamp_opt(after.floor() as i64, 0).single()?;
         self.next_after(&t).map(|t| t.timestamp() as f64)
     }
+
+    /// The schedule as a person says it, whatever form it was written in:
+    /// "daily 01:30", "every 15 min", "hourly :45", "Sat 10:00", "Mon-Fri
+    /// 09:00", "monthly 1st 04:00". What fits none of those is its text.
+    pub fn describe(&self) -> String {
+        let mins: Vec<u32> = (0..60).filter(|m| self.minutes & (1u64 << m) != 0).collect();
+        let hours: Vec<u32> = (0..24).filter(|h| self.hours & (1u32 << h) != 0).collect();
+        let all_days = self.days == 0xFFFF_FFFE;
+        let all_months = self.months == 0x1FFE;
+        let all_weekdays = self.weekdays == 0x7F;
+        // Evenly spaced from 0 through a whole cycle: "*/n".
+        let step = |v: &[u32], cycle: u32| -> Option<u32> {
+            let n = *v.get(1)?;
+            (v[0] == 0 && cycle.is_multiple_of(n) && v.len() as u32 == cycle / n && v.iter().enumerate().all(|(i, x)| *x == i as u32 * n))
+                .then_some(n)
+        };
+        let at = |h: u32, m: u32| format!("{h:02}:{m:02}");
+        if !all_months {
+            return self.text.clone();
+        }
+        let one_min = (mins.len() == 1).then(|| mins[0]);
+        if all_days && all_weekdays {
+            if hours.len() == 24 {
+                return match (one_min, step(&mins, 60)) {
+                    (Some(0), _) => "hourly".into(),
+                    (Some(m), _) => format!("hourly :{m:02}"),
+                    (None, Some(n)) => format!("every {n} min"),
+                    _ => self.text.clone(),
+                };
+            }
+            let Some(m) = one_min else { return self.text.clone() };
+            if let Some(n) = step(&hours, 24) {
+                return if m == 0 { format!("every {n} hours") } else { format!("every {n} hours at :{m:02}") };
+            }
+            if (1..=4).contains(&hours.len()) {
+                return format!("daily {}", hours.iter().map(|h| at(*h, m)).collect::<Vec<_>>().join(", "));
+            }
+            return self.text.clone();
+        }
+        let (Some(m), [h]) = (one_min, hours.as_slice()) else { return self.text.clone() };
+        if self.any_day && !all_weekdays {
+            // Monday first, so "Mon-Fri" and "Sat-Sun" are runs.
+            let order = [1u8, 2, 3, 4, 5, 6, 0];
+            let names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+            let on: Vec<usize> = (0..7).filter(|i| self.weekdays & (1 << order[*i]) != 0).collect();
+            let mut parts = vec![];
+            let mut i = 0;
+            while i < on.len() {
+                let mut j = i;
+                while j + 1 < on.len() && on[j + 1] == on[j] + 1 {
+                    j += 1;
+                }
+                let name = |k: usize| names[order[on[k]] as usize];
+                parts.push(if j > i { format!("{}-{}", name(i), name(j)) } else { name(i).to_string() });
+                i = j + 1;
+            }
+            return format!("{} {}", parts.join(","), at(*h, m));
+        }
+        if self.any_weekday && !all_days {
+            let days: Vec<u32> = (1..32).filter(|d| self.days & (1 << d) != 0).collect();
+            if let [d] = days.as_slice() {
+                let th = match d {
+                    1 | 21 | 31 => "st",
+                    2 | 22 => "nd",
+                    3 | 23 => "rd",
+                    _ => "th",
+                };
+                return format!("monthly {d}{th} {}", at(*h, m));
+            }
+        }
+        self.text.clone()
+    }
 }
 
 /// How a board names a run: "03:00" when it is less than a day away, "Tue
@@ -347,6 +419,29 @@ fn weekdays(s: &str) -> Result<u8, String> {
 mod tests {
     use super::*;
     use chrono::{FixedOffset, Utc};
+
+    #[test]
+    fn described_as_people_say_it() {
+        let d = |s: &str| Schedule::parse(s).unwrap().describe();
+        assert_eq!(d("01:30"), "daily 01:30");
+        assert_eq!(d("@daily"), "daily 00:00");
+        assert_eq!(d("every 15m"), "every 15 min");
+        assert_eq!(d("*/5 * * * *"), "every 5 min");
+        assert_eq!(d("45 * * * *"), "hourly :45");
+        assert_eq!(d("hourly"), "hourly");
+        assert_eq!(d("every 2h"), "every 2 hours");
+        assert_eq!(d("sat 10:00"), "Sat 10:00");
+        assert_eq!(d("weekly"), "Sun 00:00");
+        assert_eq!(d("mon-fri 09:00"), "Mon-Fri 09:00");
+        assert_eq!(d("weekends 08:15"), "Sat-Sun 08:15");
+        assert_eq!(d("mon,wed,fri 07:00"), "Mon,Wed,Fri 07:00");
+        assert_eq!(d("30 1,13 * * *"), "daily 01:30, 13:30");
+        assert_eq!(d("monthly"), "monthly 1st 00:00");
+        assert_eq!(d("0 4 22 * *"), "monthly 22nd 04:00");
+        // What fits no phrase stays as written.
+        assert_eq!(d("yearly"), "yearly");
+        assert_eq!(d("5,20 * * * *"), "5,20 * * * *");
+    }
 
     fn at(s: &str) -> DateTime<Utc> {
         NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap().and_utc()
