@@ -32,8 +32,11 @@ tour; this is the spec.
 
 - **Not an app launcher.** Use walker, fuzzel, rofi or anything else for that.
 - **Not a bar.** Switchyard is one module in your existing bar.
-- **Not CI.** It runs things on this machine for you to look at.
-- **Not a system monitor.** It shows memory for its own tasks only.
+- **Not CI.** It runs things on your own machines (this one, its peers and
+  their places) for you to look at.
+- **Not a system monitor.** Probes say whether something answers (a page, a
+  port, a host, a command) and tell only changes. There are no metrics or
+  graphs, and memory shows for its own tasks only.
 
 ## Vocabulary
 

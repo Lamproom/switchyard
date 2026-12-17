@@ -1,8 +1,9 @@
 # Proposal: schedules and monitoring across machines
 
 Status: proposed 2026-12-16, revised the same day with Nate's answers. Every
-question is answered (see Decided at the end). Steps 1 to 3 of the build
-order are done (2026-12-16); the rest is not built.
+question is answered (see Decided at the end). Steps 1 to 4, 7 and 9 of the
+build order are done (2026-12-16), step 5 in part, and step 8 is built with
+its rollout left; step 6 is not built.
 
 Scheduled jobs and monitors are spread over four schedulers today: Switchyard
 on the desktop, TrueNAS cron on rime, Uptime Kuma on rime, and systemd timers
@@ -516,9 +517,36 @@ in for what it covers, then the old thing is deleted.
      monitors and history to the notes repo, snapshot `Iceberg/ix-apps`,
      delete the app, NPM host `uptime.`, its DNS record and the batcher's
      `/kuma` route.
+
+   Done 2026-12-16. The static `yard` runs from dataset `Iceberg/yard-peer`
+   (TrueNAS init script 3) with ten jobs, the TrueNAS cron entries deleted in
+   the same change (their definitions kept in
+   `scripts/state/cron-retired-20261216.json`), and nine probes:
+   `nas-check.py` health, SMART, scrub, cert, offsite and exposure,
+   `plos-backups.py cert`, the internet and hoarfrost. `daily-report.py`
+   reads `yard summary` for its swarm line; `app-auto-update.py`,
+   `d1-backup.py` and `dubweekly.py` lost their Kuma pushes and report by
+   their exit code. Three rounds took targets down on purpose: each app
+   behind Nginx Proxy Manager by SNI, then every port 443 with the batcher
+   and the Wi-Fi guard, then all of rime from hoarfrost. Each probe fired and
+   cleared, and the hooks fell back to the webhook while the batcher was
+   away. The rounds found one daemon bug, fixed in `49828db`: an app whose
+   check finished first could go down while its proxy was one failure short,
+   so it now waits behind a proxy that is failing at all. The batcher shows
+   probes as down and back up in the same message as jobs. Kuma's export is
+   in the notes repo (`homelab/rime/uptime-kuma-export-20261216/`), its
+   data in snapshot `Iceberg/ix-apps@pre-delete-uptime-kuma-20261216`.
 5. **The moves.** The plos backup pull to rime (backup-only user on the
    Linode; the desktop timer, its `[[timer]]` and `PLOS_BOX_*_PUSH` go);
    `steam-pull` and `cf-limits` to rime with their copied secrets.
+
+   The plos pull is done 2026-12-16: rime's `plos-backups` job rsyncs from
+   the Linode with a key forced to `rrsync -ro` on the backups folder
+   (plos-origins `ef31c676`, `deploy/backup-keys`); the desktop's timer, its
+   `[[timer]]` and the two push URLs are gone. `steam-pull` and `cf-limits`
+   wait on a way for rime to read twinspear-internal (the repo refuses
+   deploy keys), and broker's `--copy-to` log (credential-broker
+   `a627da0`) waits on its release.
 6. **The watchdog.** The `watchdog` Worker in twinspear-internal, its route
    spared by the killed redirect; heartbeats from both NAS peers and the
    Workers' beats.
@@ -526,6 +554,12 @@ in for what it covers, then the old thing is deleted.
    always, the attended link while `YARD_SSH_KEY` is granted), rime dials
    hoarfrost; the swarm on the board; Waybill alarms for every machine;
    frosty.house reads rime's summary.
+
+   Done 2026-12-16: the links since steps 3 and 4; each peer's tasks and
+   probes kept and its logs read over the link (`45d0ae9`); the swarm on the
+   GTK board (`06f8317`) and the tray (`03ef57f`); Waybill alarms for peers'
+   runs through `hooks = true` on both `[[peer]]` entries; frosty.house on
+   rime's `:7377/summary` (frosty-house `9bf093f`).
 8. **Dispatch through peers.** Exec over the attended link, retiring the
    shell-line place driver. The peer's container guard (see Dispatch
    through peers) is part of this step, each refusal tested by a job that
@@ -547,6 +581,9 @@ in for what it covers, then the old thing is deleted.
    the global rule that NAS jobs stay on TrueNAS cron with `run-logged.py`,
    and this repo's non-goals ("not a system monitor", "runs things on this
    machine").
+
+   Done 2026-12-16: the homelab skill (tasks `75f8772`), `health.py` on
+   rime, the global rule, and the non-goals in `docs/design.md`.
 
 ## Risks
 
