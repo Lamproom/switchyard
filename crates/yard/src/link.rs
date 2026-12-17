@@ -11,6 +11,10 @@ use std::sync::{Arc, Mutex};
 use yard_core::protocol::{request, Reply, Request, SubKind, VERSION};
 use yard_core::serve::{Chunk, ChunkLine, LinkVerb};
 
+/// How a link's answer begins when this machine's daemon could not be asked
+/// (it is restarting, say): the link is up, but as good as down.
+pub const NO_DAEMON: &str = "the daemon here did not answer";
+
 /// What a link may ask. A read-only link reads state, History and logs; an
 /// attended one (`--attended`, the key that needs a person) may also start,
 /// stop and acknowledge, and take execs (`serve_exec`, `serve_poll` and the
@@ -160,7 +164,7 @@ pub fn serve(args: &[String]) -> Result<i32> {
         }
         let reply = match request(&req) {
             Ok(r) => serde_json::to_string(&r).unwrap_or_default(),
-            Err(e) => err(format!("the daemon here did not answer: {e}")),
+            Err(e) => err(format!("{NO_DAEMON}: {e}")),
         };
         if !say(&out, &reply) {
             break;

@@ -135,7 +135,8 @@ impl Link {
     /// answer that says no is still an answer.
     fn answer(&mut self, wait: Duration) -> Result<Reply, String> {
         let l = self.line(wait)?;
-        serde_json::from_str(&l).map_err(|e| format!("it answered something else ({e})"))
+        let a = serde_json::from_str(&l).map_err(|e| format!("it answered something else ({e})"))?;
+        no_daemon(a)
     }
 
     fn ask<T: Serialize>(&mut self, v: &T, wait: Duration) -> Result<Reply, String> {
@@ -148,6 +149,16 @@ impl Drop for Link {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// An answer from the link while the place's daemon is away (restarting):
+/// Err, as if the link had dropped, so it is dialed again rather than taken
+/// for the place's word on the run.
+fn no_daemon(a: Reply) -> Result<Reply, String> {
+    match a.error.as_deref() {
+        Some(e) if !a.ok && e.starts_with(crate::link::NO_DAEMON) => Err(e.to_string()),
+        _ => Ok(a),
     }
 }
 
@@ -573,6 +584,13 @@ fn collect(r: &RemoteSpec, stage: &str, reach: &mut Reach, log: &File) -> Result
         };
         if !line.starts_with("{\"file\"") {
             let a: Reply = serde_json::from_str(&line).map_err(|e| format!("it answered something else ({e})"))?;
+            let a = match no_daemon(a) {
+                Ok(a) => a,
+                Err(e) => {
+                    reach.link = None;
+                    return Err(e);
+                }
+            };
             if !a.ok {
                 return Ok(Err(a.error.unwrap_or_default()));
             }
@@ -918,6 +936,17 @@ fn copied(dockerfile: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_place_whose_daemon_is_away_is_a_dropped_link() {
+        // As `yard link` says it while that machine's daemon restarts.
+        let away = Reply::err(format!("{}: cannot reach the Switchyard daemon", crate::link::NO_DAEMON));
+        assert!(no_daemon(away).unwrap_err().contains("cannot reach"));
+        // The place's own no is still its answer.
+        let no = no_daemon(Reply::err("no such run")).unwrap();
+        assert_eq!(no.error.as_deref(), Some("no such run"));
+        assert!(no_daemon(Reply::ok()).is_ok());
+    }
 
     #[test]
     fn what_a_dockerfile_copies() {
