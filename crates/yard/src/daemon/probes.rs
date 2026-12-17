@@ -79,10 +79,14 @@ impl Daemon {
     pub(super) fn probe_checked(&mut self, id: &str, r: Result<f64, String>) {
         let Some(def) = self.probes.iter().find(|p| p.id == id).cloned() else { return };
         let t = now();
-        // While what it depends on is down (or held behind something else),
-        // its failures are that one's news.
-        let behind =
-            def.after.as_ref().is_some_and(|a| self.prstate.get(a).is_some_and(|s| matches!(s.status, Status::Down | Status::Held)));
+        let since = self.prstate.get(id).and_then(|s| s.failing_since).unwrap_or(t);
+        let upstream = def.after.as_deref().map_or(Upstream::Clear, |a| self.upstream(a, since));
+        if upstream == Upstream::Unsure && r.is_err() {
+            // Look at what it depends on now rather than at its next turn.
+            if let Some(a) = def.after.as_deref().and_then(|a| self.prstate.get_mut(a)) {
+                a.next = a.next.min(t);
+            }
+        }
         let st = self.prstate.entry(id.to_string()).or_default();
         st.busy = false;
         st.checked = Some(t);
@@ -115,11 +119,13 @@ impl Daemon {
                 let first = *st.failing_since.get_or_insert(t);
                 st.reason = why.clone();
                 if st.fails >= def.fails && st.status != Status::Down {
-                    if behind {
+                    if upstream == Upstream::Behind {
                         if st.status != Status::Held {
                             st.status = Status::Held;
                             st.since = first;
                         }
+                    } else if upstream == Upstream::Unsure {
+                        // Its fate waits on the check that was just asked for.
                     } else {
                         st.status = Status::Down;
                         st.since = first;
@@ -145,6 +151,22 @@ impl Daemon {
             self.probe_hook(&def, &c);
         }
         self.dirty = true;
+    }
+
+    /// Whether failures since `since` are the news of `after`, the probe
+    /// depended on: behind it while it is down, held or failing at all (the
+    /// checks of a proxy and the apps behind it finish in any order, so an app
+    /// can reach its count while the proxy is one failure short of down);
+    /// unsure while it has not been checked since then.
+    fn upstream(&self, after: &str, since: f64) -> Upstream {
+        let Some(a) = self.prstate.get(after) else { return Upstream::Clear };
+        if matches!(a.status, Status::Down | Status::Held) || a.fails > 0 {
+            Upstream::Behind
+        } else if a.checked.is_none_or(|c| c < since) {
+            Upstream::Unsure
+        } else {
+            Upstream::Clear
+        }
     }
 
     /// Runs `hooks.on_probe` for a change, as `run_hook` does for a run.
@@ -211,6 +233,17 @@ impl Daemon {
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
     }
+}
+
+/// What a failing probe's `after` says about its failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Upstream {
+    /// Up, and checked since these failures began: they are this probe's.
+    Clear,
+    /// Down, held or failing: they are that one's news.
+    Behind,
+    /// Not checked since they began: wait for its check.
+    Unsure,
 }
 
 fn append_change(c: &Change) {

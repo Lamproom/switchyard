@@ -528,10 +528,13 @@ Exactly one of `http`, `tcp`, `ping` and `cmd` says what is checked.
   `probes.json`, so a restarted daemon neither says again that a probe is
   down nor forgets that it was.
 - **Held.** `after` names the probe this one depends on. While that one is
-  down (or held itself), this one's failures make it `held`, not down, and
-  nothing is told: a proxy that is down is one alert, not one per app
-  behind it. If it still fails once the other is back, it goes down then,
-  with its own reason.
+  down, held or failing at all, this one's failures make it `held`, not
+  down, and nothing is told: a proxy that is down is one alert, not one per
+  app behind it. Failing at all counts because the checks finish in any
+  order: an app can reach its count while the proxy is one failure short.
+  If the other has not been checked since this one began failing, this one
+  waits, and the other is checked at once. If it still fails once the other
+  is back, it goes down then, with its own reason.
 - **Changed.** A probe whose check changed starts over as unknown; one whose
   file no longer names it is forgotten.
 

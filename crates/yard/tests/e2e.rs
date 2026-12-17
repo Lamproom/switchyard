@@ -792,8 +792,8 @@ fn probes_say_when_something_goes_down_and_comes_back() {
     std::fs::write(
         sb.root.join("config/tasks.d/probes.toml"),
         format!(
-            "[probe.port]\ntcp = \"127.0.0.1:{port}\"\nevery = \"10s\"\nfails = 1\n\n\
-             [probe.behind]\ncmd = \"exit 3\"\nevery = \"10s\"\nfails = 2\nafter = \"port\"\n\n\
+            "[probe.port]\ntcp = \"127.0.0.1:{port}\"\nevery = \"10s\"\nfails = 2\n\n\
+             [probe.behind]\ncmd = \"exit 3\"\nevery = \"10s\"\nfails = 1\nafter = \"port\"\n\n\
              [probe.broken]\nping = \"a\"\ntcp = \"b:1\"\n"
         ),
     )
@@ -823,8 +823,10 @@ fn probes_say_when_something_goes_down_and_comes_back() {
     let ls = sb.cmd().arg("ls").output().unwrap();
     assert!(String::from_utf8_lossy(&ls.stderr).contains("probe \"broken\": needs exactly one of"), "{ls:?}");
 
-    // Down at its first failure; the one behind it fails twice and is held.
-    until("port down", 15, || status(&probes(&sb), "port") == "down");
+    // Down at its second failure. The one behind it counts as down at its
+    // first, before the port is down, and is held all the same: the port is
+    // failing, so the failure is the port's news.
+    until("port down", 25, || status(&probes(&sb), "port") == "down");
     until("behind held", 25, || status(&probes(&sb), "behind") == "held");
     let o = sb.cmd().arg("probes").output().unwrap();
     assert_eq!(o.status.code(), Some(1), "a probe is down: {o:?}");
