@@ -534,6 +534,15 @@ in for what it covers, then the old thing is deleted.
    entries, the `yard` user's `sudo` narrowed to the link verbs, and the
    boards' "needs a grant" state removed. Until then the key stays private
    and needs its grant.
+   The code is built (not yet released): a `[[place]]` is a peer
+   (`peer = "<name>"`), and what it offers moved to the peer's own `[serve]`
+   table. The tree goes over the attended link itself, hard-linked against
+   the last stage; the peer runs the job in its `served` lane, builds every
+   `docker run` itself (`no-new-privileges`, mounts only of the stage, its
+   caches and its own volumes) and holds the outputs until they are
+   collected; the desktop chooses by each peer's `serve` view. Left for the
+   rollout: `[serve]` on each box, the desktop's `[[place]]` tables cut down
+   to `name`, then the key, `unattended` and `sudo` change above.
 9. **Paperwork.** The homelab skill (cron and Kuma sections), `health.py`,
    the global rule that NAS jobs stay on TrueNAS cron with `run-logged.py`,
    and this repo's non-goals ("not a system monitor", "runs things on this
