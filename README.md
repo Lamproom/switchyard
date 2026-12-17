@@ -197,6 +197,12 @@ cd switchyard
 `yard doctor` checks the setup; `yard setup --uninstall` removes the login
 items and leaves your config alone.
 
+**On a server or NAS** (no desktop): each release also has
+`switchyard-x86_64-unknown-linux-musl.tar.gz`, a static `yard` with no board
+that runs on any x86-64 Linux, old glibc or none. Run its daemon as a system
+service; see "Headless, as a system service" in
+[docs/design.md](docs/design.md).
+
 ## Quick start
 
 On **macOS and Windows** there is nothing to wire up: the signal is in your

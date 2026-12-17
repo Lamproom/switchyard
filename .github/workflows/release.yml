@@ -66,3 +66,33 @@ jobs:
           git add Formula bucket packaging/aur
           git commit -m "chore(release): update package manifests for $TAG" || exit 0
           git push origin main
+
+  # A static yard (the daemon and CLI, no board) for machines whose glibc is
+  # older than the build's: a TrueNAS box runs one as a headless daemon
+  # (docs/design.md, "Headless, as a system service"). Attached to the
+  # release beside the others, with its own checksum file.
+  musl:
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: cargo build -p yard --release --locked --target x86_64-unknown-linux-musl
+      - name: Attach it to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          d=switchyard-x86_64-unknown-linux-musl
+          mkdir "$d"
+          cp target/x86_64-unknown-linux-musl/release/yard "$d/"
+          tar czf "$d.tar.gz" "$d"
+          sha256sum "$d.tar.gz" > "$d.tar.gz.sha256"
+          gh release upload "$TAG" "$d.tar.gz" "$d.tar.gz.sha256" --clobber
