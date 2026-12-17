@@ -1575,13 +1575,21 @@ steps = ["{s30}"]
         ),
     )
     .unwrap();
-    // `on_missed` hears of each gap once.
-    let heard = sb.root.join("missed.txt");
+    // `on_missed` hears of each gap once. Each task's hook writes a file of
+    // its own: the hooks run at once, and cmd's `>>` into a file another hook
+    // has open fails on Windows, losing the line.
+    let heard = sb.root.join("missed");
+    std::fs::create_dir_all(&heard).unwrap();
     let heard_s = heard.to_string_lossy().replace('\\', "/");
     let hook = if cfg!(windows) {
-        format!("echo %YARD_TASK% %YARD_OUTCOME% %YARD_TRIGGER% >> \"{heard_s}\"")
+        format!("echo %YARD_TASK% %YARD_OUTCOME% %YARD_TRIGGER% >> \"{heard_s}/%YARD_TASK%.txt\"")
     } else {
-        format!("echo \"$YARD_TASK $YARD_OUTCOME $YARD_TRIGGER\" >> '{heard_s}'")
+        format!("echo \"$YARD_TASK $YARD_OUTCOME $YARD_TRIGGER\" >> '{heard_s}/'\"$YARD_TASK\".txt")
+    };
+    let heard_lines = || -> String {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&heard).unwrap().filter_map(|e| e.ok().map(|e| e.path())).collect();
+        files.sort();
+        files.iter().map(|f| std::fs::read_to_string(f).unwrap_or_default()).collect()
     };
     let cfg = sb.root.join("config/config.toml");
     let mut text = std::fs::read_to_string(&cfg).unwrap();
@@ -1591,8 +1599,8 @@ steps = ["{s30}"]
     let missed = |sb: &Sandbox, id: &str| outcomes(sb, id).iter().filter(|o| *o == "missed").count();
     // One record for the gap, however many slots it took.
     until("the missed runs", 15, || missed(&sb, "often") == 1 && missed(&sb, "nightly") == 1);
-    until("the on_missed hooks", 20, || std::fs::read_to_string(&heard).unwrap_or_default().lines().count() >= 2);
-    let lines = std::fs::read_to_string(&heard).unwrap();
+    until("the on_missed hooks", 20, || heard_lines().lines().count() >= 2);
+    let lines = heard_lines();
     assert!(lines.contains("often missed schedule") && lines.contains("nightly missed schedule"), "{lines}");
     let t = sb.task("often");
     assert_eq!(t["overdue"]["runs"], 9, "{t}");
