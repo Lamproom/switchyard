@@ -458,8 +458,9 @@ in for what it covers, then the old thing is deleted.
    addresses with no token, so no hook holds a secret. The check's first run
    found `broker-cert-renew` asking for the private `CLOUDFLARE_API_TOKEN`
    (Waybill f954ea71: a DNS-only token for frosty.house, before renewal
-   starts about 2027-01-30). The desktop has no direct webhook yet: while
-   rime is down its alarms reach Waybill only.
+   starts about 2027-01-30). While rime is down the desktop posts its alarms
+   straight to Discord through its own webhook ("Frosty", the one plos-drift
+   already used), kept as broker's public `DISCORD_FROSTY_WEBHOOK`.
 2. **The daemon as a peer.** Built 2026-12-16 except links: headless system
    scope (`c2937e9`), `timeout` (`de07fa4`), `on_missed` (`34920d7`), the
    musl release archive (`f4f6520`), probes with `hooks.on_probe`
