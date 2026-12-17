@@ -1,9 +1,11 @@
 # Proposal: schedules and monitoring across machines
 
 Status: proposed 2026-12-16, revised the same day with Nate's answers. Every
-question is answered (see Decided at the end). Steps 1 to 4, 7 and 9 of the
-build order are done (2026-12-16), step 5 in part, and step 8 is built with
-its rollout left; step 6 is not built.
+question is answered (see Decided at the end). Steps 1 to 4, 6, 7 and 9 of
+the build order are done (2026-12-16) and released in 0.7.0, installed on
+the desktop and both NAS peers. Left: the rest of step 5 (`steam-pull` and
+`cf-limits`, Waybill 5cd8dc1c) and the end of step 8's rollout (the key,
+`unattended` and `sudo` change, Waybill 623f39bf).
 
 Scheduled jobs and monitors are spread over four schedulers today: Switchyard
 on the desktop, TrueNAS cron on rime, Uptime Kuma on rime, and systemd timers
@@ -589,9 +591,11 @@ in for what it covers, then the old thing is deleted.
    the last stage; the peer runs the job in its `served` lane, builds every
    `docker run` itself (`no-new-privileges`, mounts only of the stage, its
    caches and its own volumes) and holds the outputs until they are
-   collected; the desktop chooses by each peer's `serve` view. Left for the
-   rollout: `[serve]` on each box, the desktop's `[[place]]` tables cut down
-   to `name`, then the key, `unattended` and `sudo` change above.
+   collected; the desktop chooses by each peer's `serve` view. Released in
+   0.7.0 on 2026-12-16: `[serve]` on each box and the desktop's `[[place]]`
+   tables cut down to `name` (dot-files), an exec tested on each. Left: the
+   key, `unattended` and `sudo` change above, once no run started by the old
+   driver is still out (Waybill 623f39bf).
 9. **Paperwork.** The homelab skill (cron and Kuma sections), `health.py`,
    the global rule that NAS jobs stay on TrueNAS cron with `run-logged.py`,
    and this repo's non-goals ("not a system monitor", "runs things on this
