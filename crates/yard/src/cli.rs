@@ -609,6 +609,20 @@ fn without_marker(line: &[u8]) -> &[u8] {
 }
 
 /// `yard places [--json]`: each place with its state, jobs, cores and memory.
+/// `yard summary`: the JSON `[summary]` serves, read from the daemon here.
+/// Exits 1 while the lamp is red.
+pub fn summary(rest: &[String]) -> Result<i32> {
+    if let Some(a) = rest.first() {
+        return Err(anyhow!("yard summary takes no arguments (got {a})"));
+    }
+    let snap = snapshot()?;
+    let (cfg, _) = Config::load();
+    let body = crate::daemon::summary_json(&snap, &crate::sys::machine_name(&cfg));
+    print!("{body}");
+    let red = yard_core::summary::MachineSummary::of(&snap, "").lamp == "red";
+    Ok(if red { 1 } else { 0 })
+}
+
 /// `yard probes`: each probe, its state, since when and why. Exits 1 while
 /// one is down, so a script can ask.
 pub fn probes(rest: &[String]) -> Result<i32> {

@@ -2,6 +2,8 @@
 
 mod places;
 mod probes;
+mod summary;
+pub use summary::summary_json;
 
 use crate::approvals::Approvals;
 use crate::history::{BadState, Delivered, Due, Failure, History, Later, MemFrom, Missed, Saver};
@@ -400,6 +402,8 @@ pub struct Daemon {
     timers_busy: bool,
     /// Each hook's last failure, shown as a problem until one of it passes.
     hook_problems: BTreeMap<&'static str, String>,
+    /// The read-only summary's listener, once `[summary]` asked for one.
+    served: summary::Served,
     /// Places from the config that can be used, in the order they are filled.
     places: Vec<yard_core::config::PlaceConfig>,
     /// What is known of each: reached or not, and its jobs' load.
@@ -822,6 +826,7 @@ impl Daemon {
             timers_at: None,
             timers_busy: false,
             hook_problems: BTreeMap::new(),
+            served: Default::default(),
             places: vec![],
             pstate: HashMap::new(),
             probes: vec![],
@@ -960,6 +965,7 @@ impl Daemon {
         self.watch = self.usable_timers();
         self.reload_places();
         self.reload_probes(found.probes);
+        self.reload_summary();
         // A new tile starts as the last one of its name was left: red, if so.
         let ids: Vec<String> = self.tasks.iter().map(|t| t.id.clone()).chain(self.watch.iter().map(|w| w.id())).collect();
         for id in &ids {

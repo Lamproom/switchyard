@@ -44,6 +44,8 @@ usage: yard <command> [args]
                            and memory
   probes [--json]          each probe ([probe.<id>] in tasks.d): up, down
                            or held behind another, since when and why
+  summary                  the read-only summary [summary] serves, as JSON:
+                           lamp, failing, overdue, probes down, next runs
   mark <id> [--commit sha] [--failed reason]
                            record a run done outside Switchyard (a deploy
                            by hand): ok at head or sha, or failed
@@ -106,6 +108,7 @@ fn dispatch(args: &[String]) -> Result<i32> {
         "where" => cli::where_(rest),
         "places" => cli::places(rest),
         "probes" => cli::probes(rest),
+        "summary" => cli::summary(rest),
         "status" => cli::status(),
         "history" => cli::history(rest),
         "inspect" | "inspection" => cli::inspect(rest),

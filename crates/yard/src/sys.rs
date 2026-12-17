@@ -7,6 +7,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use yard_core::model::{GitInfo, ShelfItem};
 
+/// What this machine is called to others: `[summary].name`, else its host
+/// name up to the first dot, in lowercase.
+pub fn machine_name(cfg: &yard_core::config::Config) -> String {
+    if let Some(n) = cfg.summary.as_ref().and_then(|s| s.name.clone()).filter(|n| !n.trim().is_empty()) {
+        return n.trim().to_string();
+    }
+    let host = sysinfo::System::host_name().unwrap_or_else(|_| "host".into());
+    host.split('.').next().unwrap_or("host").to_lowercase()
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MemInfo {
     pub total: u64,

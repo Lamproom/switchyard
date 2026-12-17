@@ -546,6 +546,63 @@ fn a_task_with_an_image_runs_its_steps_in_a_container() {
     until("no container", 40, || mine().is_empty());
 }
 
+/// The read-only summary: one GET, JSON, only to the networks allowed (and
+/// this machine); nothing else is served.
+#[test]
+fn the_summary_answers_only_what_it_should_to_whom_it_should() {
+    let mut sb = Sandbox::new("summary");
+    sb.stop_daemon();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let cfg = sb.root.join("config/config.toml");
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str(&format!("[summary]\nlisten = \"0.0.0.0:{port}\"\nallow = [\"203.0.113.0/24\", \"the lan\"]\nname = \"testbox\"\n"));
+    std::fs::write(&cfg, text).unwrap();
+    sb.start();
+    let ls = sb.cmd().arg("ls").output().unwrap();
+    assert!(String::from_utf8_lossy(&ls.stderr).contains("summary.allow \"the lan\""), "{ls:?}");
+    let ask = |host: &str, req: &str| -> String {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect((host, port)).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    };
+    let get = |path: &str| ask("127.0.0.1", &format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n"));
+    until("the listener", 10, || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+
+    let r = get("/summary");
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    let body: Value = serde_json::from_str(r.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let m = &body["machines"][0];
+    assert_eq!(m["name"], "testbox");
+    assert_eq!(m["lamp"], "amber", "a problem in a file: {body}");
+
+    // A failure turns it red, here and in `yard summary`.
+    sb.run("bad");
+    until("bad fails", 20, || outcomes(&sb, "bad") == ["failed"]);
+    let body: Value = serde_json::from_str(get("/").split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body["machines"][0]["lamp"], "red");
+    assert_eq!(body["machines"][0]["failing"][0]["id"], "bad", "{body}");
+    let o = sb.cmd().arg("summary").output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    let cli: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(cli["machines"][0]["failing"][0]["id"], "bad");
+
+    // Nothing but a GET of the summary.
+    assert!(get("/logs/bad").starts_with("HTTP/1.1 404"));
+    assert!(ask("127.0.0.1", "POST /summary HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 405"));
+
+    // From another address, not on the list: refused. Skipped where this
+    // machine has no address but loopback.
+    let mine = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|u| u.connect("192.0.2.1:9").and_then(|()| u.local_addr()));
+    let other = mine.ok().map(|a| a.ip().to_string()).filter(|ip| ip != "0.0.0.0" && !ip.starts_with("127."));
+    if let Some(a) = other {
+        let r = ask(&a, "GET /summary HTTP/1.1\r\n\r\n");
+        assert!(r.starts_with("HTTP/1.1 403"), "from {a}: {r}");
+    }
+}
+
 /// Probes record only changes: down once, held behind what they depend on,
 /// up again, each change told to `hooks.on_probe`.
 #[test]

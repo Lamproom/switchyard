@@ -1074,6 +1074,44 @@ failed. A tile without a target shows none, whatever the rest of its repo has.
 `yard where` prints one row per repo and one column per target name;
 `--json` gives the same rows for scripts and agents.
 
+## Summary
+
+A dashboard that shows how the house is doing (frosty.house, a wall
+display) needs this machine's lamp and what makes it so, not its logs or
+its buttons. `[summary]` serves that over HTTP, read-only:
+
+```toml
+[summary]
+listen = "0.0.0.0:7377"                     # address and port
+allow = ["192.168.1.0/24", "172.16.0.0/12"]  # who may ask; this machine always may
+name = "rime"                               # default: the host name up to its first dot
+```
+
+- **One request.** `GET /summary` (or `/`) answers JSON. Any other path is
+  404, any other method 405. There is nothing to change through it, and no
+  log, path, command or environment is in it.
+- **Who.** A peer whose address is not loopback and not in `allow` gets 403
+  before its request is read. An IPv4 peer on a dual-stack socket is matched
+  as IPv4. A bad `allow` entry is a problem on the board and allows nothing.
+- **What.** `{"version":1,"machines":[...]}`, one entry per machine (today
+  the one that answered; with links, the ones it hears from): `name`,
+  `now`, `lamp` (`red` for a failure or a probe down, `amber` for an
+  overdue run, a held probe or a problem in a file, else `green`), `tasks`
+  (how many), `failing`, `overdue`, `running`, `next` (the next 8 runs,
+  soonest first), `probes` (`total`, `up`, `down`, `held`), `probes_down`
+  (down and held ones) and `problems` (how many). Each listed item has
+  `id`, `label`, `at` (since when, or when) and, where there is one, `why`
+  and a probe's `status`.
+- **Cost.** It reads the daemon's snapshot through the socket like any
+  client, off the event loop, so a slow reader holds nothing; at most 8
+  requests are answered at once and the rest are closed. No polling happens
+  unless someone asks.
+- **Changes.** `allow` and `name` apply at a reload; a new `listen` waits for
+  a restart (the board says so), as does removing the table.
+
+`yard summary` prints the same JSON from the daemon here, whether or not
+`[summary]` is set, and exits 1 while the lamp is red.
+
 ## Inspection
 
 An optional tab with one row per repo under the folders in
@@ -1359,6 +1397,12 @@ show_count = true     # "● 2" when two failed, build, wait or are overdue
 
 [bar.format]          # text per state instead; {icon} and {count} are replaced
 failed = "{icon} {count}"
+
+# Optional. Serve the read-only summary over HTTP; see Summary.
+[summary]
+listen = "0.0.0.0:7377"
+allow = ["192.168.1.0/24"]  # who may ask besides this machine
+name = "rime"               # default: the host name up to its first dot
 
 # Optional. Without this table there is no Inspection tab and no scanning.
 [inspection]

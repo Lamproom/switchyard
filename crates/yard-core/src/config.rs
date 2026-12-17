@@ -37,6 +37,8 @@ pub struct Config {
     pub places: Vec<PlaceConfig>,
     /// What this machine offers a job that could run on a place.
     pub here: HereConfig,
+    /// Serve the read-only summary over HTTP; `None` serves nothing.
+    pub summary: Option<crate::summary::SummaryConfig>,
 }
 
 /// Another machine with Docker, reached over SSH, that runs execs from repos
@@ -206,6 +208,7 @@ impl Default for Config {
             hooks: HooksConfig::default(),
             places: vec![],
             here: HereConfig::default(),
+            summary: None,
         }
     }
 }

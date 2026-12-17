@@ -21,6 +21,7 @@ pub mod schedule;
 pub mod search;
 pub mod size;
 pub mod status;
+pub mod summary;
 pub mod transport;
 
 use serde::{Deserialize, Serialize};
