@@ -1,7 +1,7 @@
 # Proposal: schedules and monitoring across machines
 
-Status: proposed 2026-12-16, revised the same day with Nate's answers.
-Nothing is built. The questions still open are at the end.
+Status: proposed 2026-12-16, revised the same day with Nate's answers. Every
+question is answered (see Decided at the end). Nothing is built yet.
 
 Scheduled jobs and monitors are spread over four schedulers today: Switchyard
 on the desktop, TrueNAS cron on rime, Uptime Kuma on rime, and systemd timers
@@ -150,7 +150,7 @@ takes Switchyard place runs. Nothing watches it.
 
 ```mermaid
 flowchart LR
-  D["FROSTYARCH peer<br/>+ board"] <-- "link (SSH, dialed by the desktop)" --> R["rime peer"]
+  D["FROSTYARCH peer<br/>+ board"] <-- "read-only link (SSH, dialed by the desktop);<br/>attended link while YARD_SSH_KEY is granted" --> R["rime peer"]
   D <-- link --> H["hoarfrost peer"]
   R <-- "link (dialed by rime)" --> H
   R -- "failures, probe changes" --> BA["Discord batcher"] --> DI["Discord #alerts"]
@@ -197,9 +197,14 @@ over it, so the desktop (no sshd, often asleep) dials out and needs no open
 port.
 
 - The desktop dials rime and hoarfrost; rime dials hoarfrost.
-- Over a link a peer offers: its snapshot, History since a run id, one run's
-  log, and control of its own tasks (run, stop, acknowledge). A `confirm`
-  guard still needs its confirmation, from whichever board.
+- An ordinary link is read-only: a peer offers its snapshot, History since a
+  run id and one run's log, nothing more.
+- Control (run, stop, acknowledge) goes over an attended link, dialed with
+  `YARD_SSH_KEY`, the key Nate already grants with either YubiKey (the remote
+  one through the phone, or the one registered at the desk). A board shows
+  the whole swarm at all times; its run, stop and acknowledge buttons on
+  another machine's tiles work while that grant is live and say "needs a
+  grant" otherwise. A `confirm` guard still needs its confirmation too.
 - Each peer mirrors the others' History, so any board shows the swarm and
   any peer can answer for the others while one is away. Task ids are
   `<machine>.<id>` on the boards (`rime.daily-report`).
@@ -210,9 +215,13 @@ port.
   its own History.
 - Acknowledging a failure on any board acknowledges it on the peer that owns
   the task, so the lamp goes out everywhere.
-- The link key's `authorized_keys` line pins it to `yard link`, from the
-  dialing peer's address, with no pty and no forwarding. It allows only the
-  verbs above, never a command of the caller's choosing.
+- Each key's `authorized_keys` line pins it to one forced command, from the
+  dialing machine's address, with no pty and no forwarding: the link keys to
+  `yard link` (read-only), `YARD_SSH_KEY` to `yard link --attended` (control
+  and exec). Neither runs a command of the caller's choosing outside those
+  verbs.
+- Nothing crosses machines unattended. Each peer schedules its own tasks; no
+  peer starts another's.
 
 ### Dispatch through peers
 
@@ -225,20 +234,19 @@ blocks SSH bursts), the capacity is guessed from polls, a place gone for ten
 minutes loses the run, and the spec's "Guarding a place" is unbuilt because
 the calls are shell lines.
 
-With a peer on the place, an exec becomes one request over a link: the tree
-(rsync over the same SSH transport), the image, argv, the job's env and
-caps. The peer then queues it in its own lane with live knowledge of its
-cores and memory, runs it, keeps its log, and holds the outputs until the
-requester collects them, so the run survives the desktop sleeping. Peers can
-pass work on to each other (rime full, hoarfrost takes it) without the
-desktop. The guard comes for free, because the peer only accepts its own
-verbs.
+With a peer on the place, an exec becomes one request over the attended
+link: the tree (rsync over the same SSH transport), the image, argv, the
+job's env and caps. The peer then queues it in its own lane with live
+knowledge of its cores and memory, runs it, keeps its log, and holds the
+outputs until the requester collects them, so the run survives the desktop
+sleeping (or the grant lapsing: the outputs wait for the next one). The
+desktop picks the place from the peers' live capacity, read over the
+ordinary links, instead of polling Docker. The guard comes for free, because
+the peer only accepts its own verbs.
 
-Arbitrary commands in Docker are root on the box, so exec stays attended: it
-is a separate verb behind `YARD_SSH_KEY` (private tier, as now), with its own
-forced command, `yard link --exec`. Unattended work that needs another
-machine's cores is a task defined on that machine, which a peer may start
-over the ordinary link.
+Arbitrary commands in Docker are root on the box, so exec stays attended,
+behind `YARD_SSH_KEY` (private tier, as now). Unattended work that needs
+another machine's cores is a task scheduled on that machine.
 
 ### Probes: uptime checks as their own kind
 
@@ -290,9 +298,20 @@ Where they run:
 | 29, 30, 37, 38 | overdue on rime's tasks, through `on_missed` |
 | 31 PoS Origins backups | rime's backup pull task fails when no backup under 30 h came |
 | 35 PoS Origins certificate | `http` probe, `cert_days = 20` |
-| 32-34 PoS Origins ports | `tcp` probes (on hoarfrost, or off-site: see the watchdog) |
+| 32-34 PoS Origins ports | `tcp` probes on hoarfrost (the box is a Linode, so the house is already outside its network) |
 | (none) hoarfrost, rime | each probes the other's peer over their link |
 | (none) `elvui-status` | `http` probe, `keyword = "Online"` |
+| (none) the house's exposure | `nas-check.py exposure` on rime, hourly: see below |
+
+**Nothing in the house is reachable from the internet, and a probe keeps it
+that way.** Read from the UDM on 2026-12-16: the one port forward
+(`PLEX-PUBLIC`) is disabled, UPnP is off, the WAN has no IPv6, and the only
+policies from the internet zone are UniFi's built-in return-traffic and IPv6
+control rules. `nas-check.py exposure` reads the same four things
+(`rest/portforward`, the UPnP setting, the WAN networks, `firewall-policies`
+from the External zone) and goes down when any of them lets traffic in, so a
+forward left on by accident reaches `#alerts` within the hour. It signs in
+with the login the Wi-Fi guard already keeps on rime, and only reads.
 
 ### Alerts: Discord to notify, Waybill to remember
 
@@ -314,10 +333,20 @@ Where they run:
 
 - **Each other.** rime and hoarfrost probe each other over their link.
 - **From outside.** Each NAS peer sends a heartbeat every 5 minutes to a
-  Cloudflare Worker whose 5-minute cron posts to `#alerts` when a machine is
-  quiet for 15 minutes, and again when it is back. That covers both boxes
-  down at once, a power cut and the house's internet. The other Workers'
-  crons send a beat too, so one that stops firing is noticed.
+  small `watchdog` Worker whose 5-minute cron posts to `#alerts` when a
+  machine is quiet for 15 minutes, and again when it is back. That covers
+  both boxes down at once, a power cut and the house's internet. The other
+  Workers' crons send a beat too, so one that stops firing is noticed.
+- **Its own Worker, not the guard.** The `edge-guard` Worker (in
+  twinspear-internal) is the circuit breaker for Cloudflare spend: every 5
+  minutes it reads the period's use and, near any allowance, turns on the
+  redirect that stops every site. It has no route on purpose, so nothing
+  from outside can reach it or add to the meters it watches. Beats need a
+  route, so they get their own Worker beside it (`watchdog/` in
+  twinspear-internal, writing to the same D1), and the killed redirect spares
+  that route, as it spares the dashboard, so the house is still watched
+  while the sites are stopped. `cf-limits` already notices the guard going
+  quiet.
 - The desktop is not watched: off is its normal state, and its jobs catch up
   (`catch_up = true`).
 
@@ -332,10 +361,9 @@ ms (0.6%), 61,677 D1 rows written (0.12%), estimated overage $0.00.
 |---|---|---|
 | Heartbeats, 2 NAS peers every 5 min | 17,280 requests | 0.17% |
 | Beats from the 4 other Workers' crons | about 10,200 requests | 0.1% |
-| The watchdog's own cron, every 5 min (if a new Worker) | 8,640 invocations | 0.09% |
+| The watchdog's own cron, every 5 min | 8,640 invocations | 0.09% |
 | D1 rows written (one per beat) | about 27,000 | 0.05% |
 | CPU (a beat is one D1 write, well under 1 ms of CPU) | under 30,000 ms | under 0.1% |
-| Off-site probes, if used (fetch and TCP subrequests) | no request charge; a few ms CPU each | under 0.1% |
 
 So it costs nothing extra at this use and adds well under 1% to any meter.
 What could make it run away is a loop, not the design: a peer that retried a
@@ -345,10 +373,6 @@ the Worker answers a beat from a machine that beat in the last minute with
 429 before touching D1; and `cf-limits` (now on rime, so it watches while
 the desk is off) goes red at half of any meter, while the guard pauses sites
 at its own thresholds and the spend limit stops Workers at $1.
-
-Folding the beats into the `guard` Worker instead of a new one saves the
-extra cron invocations (0.09%) and a deploy; a new Worker keeps the guard
-about limits only. Either is cheap.
 
 ### The house dashboard
 
@@ -366,9 +390,10 @@ it, scoped to its job. Broker's private tier is for attended work.
 
 | Credential | Lives | Allows |
 |---|---|---|
-| `YARD_LINK_KEY` (new) | broker, public tier: the desktop's links need no touch | `yard link`: state, logs, run, stop and acknowledge defined tasks |
+| `YARD_LINK_KEY` (new) | broker, public tier: the desktop's links need no touch | `yard link`: state, History and logs, read-only |
 | NAS link keys (new) | rime's and hoarfrost's pools | the same, between the boxes |
-| `YARD_SSH_KEY` | broker, private tier, as now | `yard link --exec`: dispatching commands, attended only |
+| `YARD_SSH_KEY` | broker, private tier, as now (granted with either YubiKey) | `yard link --attended`: run, stop, acknowledge and exec on another machine |
+| UniFi login | rime, the Wi-Fi guard's `config.json`, as now | the exposure probe's reads |
 | Discord webhook, batcher token | each peer's pool, mode 600 | posting alerts |
 | Watchdog token (new) | each NAS pool | its own heartbeat |
 | plos backup key (new) | rime | a backup-only user on the Linode, forced to read-only rsync of the backups |
@@ -389,8 +414,8 @@ the value changes. Nothing else changes in broker.
   booked and timer-started runs, and execs started inside them (`YARD_TRIGGER`
   is passed into the task's environment), never take a place that is not
   `unattended`; they fail with "rime needs an attended key: scheduled work
-  may not use it". With peers, unattended work uses defined tasks over a
-  link instead.
+  may not use it". With peers, unattended work is scheduled on the machine
+  that does it instead.
 - A scheduled run whose log holds broker's `{"error":"no_grant",...}` line
   ends with that as its error ("needed a broker grant for NAS_ROOT_SSH_KEY:
   scheduled work may not").
@@ -421,8 +446,8 @@ outside git, recorded by the copies log.
 
 ## Build order
 
-No migration and no side-by-side running: each piece replaces what it
-covers when it lands.
+No migration and no side-by-side running. Each piece is built, then swapped
+in for what it covers, then the old thing is deleted.
 
 1. **The rule on the desktop.** `unattended` on `[[place]]`, the `no_grant`
    matcher, the dot-files check, the desktop's failures to Discord.
@@ -432,21 +457,30 @@ covers when it lands.
    commits.
 3. **hoarfrost's peer.** It runs nothing today, so nothing can break. Its
    probes of rime's apps, Internet and the plos box go live here.
-4. **rime's peer, and Kuma goes.** Install; move every cron job in one
-   change (the TrueNAS cron entries deleted in the same step, so nothing
-   runs twice), `nas-check.py` in place of `kuma-push.py`, the batcher's
-   `/yard` route. Then delete Kuma: one export of its monitors and history
-   to the notes repo, snapshot `Iceberg/ix-apps`, delete the app, NPM host
-   `uptime.`, its DNS record and the batcher's `/kuma` route.
+4. **rime's peer, and Kuma goes: build, swap, delete.**
+   - Build: install; move every cron job in one change (the TrueNAS cron
+     entries deleted in the same step, so nothing runs twice);
+     `nas-check.py` in place of `kuma-push.py`, with the exposure check; the
+     batcher's `/yard` route.
+   - Swap: rime's probes start posting and Kuma's app is stopped in the same
+     change (its data kept), so `#alerts` never hears both. Each probe is
+     tested by taking its target down on purpose.
+   - Delete: once every probe has fired and cleared, one export of Kuma's
+     monitors and history to the notes repo, snapshot `Iceberg/ix-apps`,
+     delete the app, NPM host `uptime.`, its DNS record and the batcher's
+     `/kuma` route.
 5. **The moves.** The plos backup pull to rime (backup-only user on the
    Linode; the desktop timer, its `[[timer]]` and `PLOS_BOX_*_PUSH` go);
    `steam-pull` and `cf-limits` to rime with their copied secrets.
-6. **The watchdog.** Heartbeats from both NAS peers and the Workers' beats.
-7. **Links and boards.** The desktop dials both peers, rime dials
+6. **The watchdog.** The `watchdog` Worker in twinspear-internal, its route
+   spared by the killed redirect; heartbeats from both NAS peers and the
+   Workers' beats.
+7. **Links and boards.** The desktop dials both peers (read-only links
+   always, the attended link while `YARD_SSH_KEY` is granted), rime dials
    hoarfrost; the swarm on the board; Waybill alarms for every machine;
    frosty.house reads rime's summary.
-8. **Dispatch through peers.** `yard link --exec`, retiring the shell-line
-   place driver.
+8. **Dispatch through peers.** Exec over the attended link, retiring the
+   shell-line place driver.
 9. **Paperwork.** The homelab skill (cron and Kuma sections), `health.py`,
    the global rule that NAS jobs stay on TrueNAS cron with `run-logged.py`,
    and this repo's non-goals ("not a system monitor", "runs things on this
@@ -455,12 +489,11 @@ covers when it lands.
 ## Risks
 
 - **A root daemon on the NAS.** The trust is today's (cron runs as root from
-  the pool), but more code. Link keys can only run defined tasks; exec needs
-  the attended key.
+  the pool), but more code. Link keys only read; control and exec need the
+  attended key.
 - **The link key is public tier.** Any process on the desktop can read every
-  machine's History and logs and start any defined task on the NAS boxes
-  (not `confirm`-guarded ones, not arbitrary commands). Nate accepted the
-  public tier for the read-only feed; control widens it.
+  machine's History and logs. Jobs already must not print secrets; a log
+  that does is now readable from the desktop without a touch.
 - **Exec on the pool.** The binary must be allowed to execute from its
   dataset (`zfs get exec`); otherwise the init script copies it to `/run`.
 - **TrueNAS upgrades.** A static binary avoids glibc drift; the system-scope
@@ -468,10 +501,11 @@ covers when it lands.
 - **The batcher is on rime.** When rime is down, peers post direct; the
   `after` chains keep that to one message per incident, under Discord's 5
   posts per 2 seconds.
-- **No overlap with Kuma.** Removing Kuma in the same step means a probe
-  that is wrong is found by a missed or false alert, not by comparison.
-  Mitigation: each probe is checked once by taking its target down on
-  purpose (stop the app) before Kuma goes, and Kuma's export stays.
+- **No overlap with Kuma.** Swapping without a side-by-side period means a
+  probe that is wrong is found by a missed or false alert, not by
+  comparison. Mitigation: each probe is tested by taking its target down on
+  purpose before Kuma is deleted, Kuma stays stopped (not deleted) until
+  then, and its export stays.
 - **Midnight blips.** The UDM's firmware updates drop DNS and routing for 1
   to 3 minutes; `fails = 2` and the Internet root probe absorb it.
 - **Switchyard's scope.** "Not a system monitor" and "runs things on this
@@ -482,24 +516,13 @@ covers when it lands.
 | Question | Answer |
 |---|---|
 | Engine on the NAS boxes | Switchyard on each machine, as peers (master-master), not outposts reporting to the desktop |
-| Board control | from any board, over the links |
+| Board control | from any board, on the key Nate already grants with either YubiKey (`YARD_SSH_KEY`) |
 | Alerts | Discord `#alerts` through the batcher, and Waybill alarms: Discord notifies, Waybill keeps it from being forgotten |
-| Desktop key in broker's public tier | yes |
+| Desktop key in broker's public tier | yes, read-only |
+| Watchdog | its own small Worker beside the guard, its route spared by the killed redirect |
+| Probes from off-site | none: the plos box is a Linode, so the house already probes it from outside, and nothing in the house may be reachable from the internet (an exposure probe holds that) |
 | `broker copy` | no: once copied the secret is out of broker's hands; a log of where copies are is enough |
 | Desktop jobs that move | plos backup pull, `cf-limits` and `steam-pull` to rime |
 | `radarr-swap` | dropped (cron 4 and 5 deleted 2026-12-16) |
 | NAS scripts and task files | the notes repo |
-| Kuma | removed, no migration |
-
-## Still open
-
-1. **"Strip Kuma now":** removed in step 4 when rime's probes take over (as
-   written), or deleted today, leaving app, NAS-health and plos alerts silent
-   until the peers exist?
-2. **Watchdog:** fold the beats into the `guard` Worker, or a small Worker of
-   its own (costs above)? And should the plos box's ports and other public
-   services be probed from the Worker, outside the house, rather than from
-   hoarfrost?
-3. **Control on a public-tier key:** the link key can start defined NAS tasks
-   from any desktop process. Keep control on it, or put control on a second,
-   attended key and leave the public one read-only?
+| Kuma | no migration: build the probes, swap them in, then delete Kuma (step 4) |
