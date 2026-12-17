@@ -182,6 +182,10 @@ pub struct TaskDef {
     /// no limit. A server's `run` is not limited, only its build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<f64>,
+    /// Its steps run in a container of this image, with the task's directory
+    /// mounted where it is: for tools this machine lacks (Node on a NAS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     /// Where this task puts the repo's code ("web", "deck", "steam"): its
     /// last good run's commit is what that place has. Only a word; the task's
     /// own steps know where and how.
@@ -355,6 +359,7 @@ impl TaskDef {
             schedule: None,
             catch_up: false,
             timeout: None,
+            image: None,
             target: None,
             source: dir.to_path_buf(),
             origin: Origin::Overlay,
@@ -674,6 +679,7 @@ struct RawTask {
     schedule: Option<String>,
     catch_up: Option<bool>,
     timeout: Option<String>,
+    image: Option<String>,
     target: Option<String>,
 }
 
@@ -762,6 +768,7 @@ fn merge(t: RawTask, d: &RawTask) -> RawTask {
         schedule: t.schedule,
         catch_up: t.catch_up.or(d.catch_up),
         timeout: t.timeout.or_else(|| d.timeout.clone()),
+        image: t.image.or_else(|| d.image.clone()),
         // One place per task, as with `schedule`.
         target: t.target,
     }
@@ -879,6 +886,19 @@ fn resolve(id: &str, t: RawTask, ctx: &Ctx, problems: &mut Vec<Problem>) -> Opti
         },
         None => None,
     };
+    let image = match t.image {
+        Some(i) if i.is_empty() || i.contains(char::is_whitespace) || i.starts_with('-') => {
+            problem(problems, format!("task \"{id}\": image \"{i}\" is not an image name like \"node:22-alpine\""));
+            None
+        }
+        Some(i) => {
+            if t.run.is_some() {
+                problem(problems, format!("task \"{id}\": image is for its steps; run runs on this machine"));
+            }
+            Some(i)
+        }
+        None => None,
+    };
     let target = match t.target {
         Some(w) if valid_target(&w) => Some(w),
         Some(w) => {
@@ -923,6 +943,7 @@ fn resolve(id: &str, t: RawTask, ctx: &Ctx, problems: &mut Vec<Problem>) -> Opti
         schedule,
         catch_up: t.catch_up.unwrap_or(false),
         timeout,
+        image,
         target,
         source: ctx.source.to_path_buf(),
         origin: ctx.origin,

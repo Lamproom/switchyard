@@ -25,6 +25,26 @@ pub struct RunSpec {
     /// An exec that runs on a place: the one step runs there, in Docker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemoteSpec>,
+    /// A task with `image`: each step runs in a container of it here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<ContainerSpec>,
+}
+
+/// What a step of a task with `image` runs in.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ContainerSpec {
+    pub image: String,
+    /// Names of the run's variables the container gets: the task's own `env`
+    /// and the `YARD_` ones that mean something inside it. Not the rest of the
+    /// daemon's environment, whose PATH and HOME are this machine's.
+    pub env: Vec<String>,
+    /// The task's `mem`: the container runs under Docker, outside the unit
+    /// and its cap, so it gets the cap itself.
+    pub mem: Option<u64>,
+    /// Marks the containers this daemon started ([`crate::remote::owner`]),
+    /// so two daemons on one machine leave each other's alone.
+    pub owner: String,
 }
 
 /// What the runner needs to run an exec on a place.

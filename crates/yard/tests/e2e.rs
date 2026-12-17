@@ -496,6 +496,56 @@ fn a_run_past_its_timeout_fails_saying_so() {
     assert!(String::from_utf8_lossy(&ls.stderr).contains("timeout \"soon\""), "{o:?} {ls:?}");
 }
 
+/// A task with `image` runs its steps in a container of it: the task's
+/// directory mounted where it is, this user's ids, the task's own variables
+/// and not the daemon's; a stopped run leaves no container behind. Skipped
+/// where Docker or a small image is not at hand (nothing is pulled).
+#[test]
+#[cfg(target_os = "linux")]
+fn a_task_with_an_image_runs_its_steps_in_a_container() {
+    let image = "busybox:1.37";
+    let have = Command::new("docker").args(["image", "inspect", image]).output().is_ok_and(|o| o.status.success());
+    if !have {
+        eprintln!("skipped: no docker or no {image} here");
+        return;
+    }
+    let sb = Sandbox::new("container");
+    let work = sb.root.join("work");
+    let w = work.to_string_lossy();
+    std::fs::write(
+        sb.root.join("config/tasks.d/boxed.toml"),
+        format!(
+            "[task.boxed]\ndir = \"{w}\"\nnotify = \"never\"\nimage = \"{image}\"\nenv = {{ GREETING = \"from the box\" }}\n\
+             steps = ['echo \"$GREETING $YARD_TRIGGER [$SWITCHYARD_STATE_DIR]\" > said.txt', 'id -u > uid.txt', 'test -e /.dockerenv']\n\n\
+             [task.boxed-slow]\ndir = \"{w}\"\nnotify = \"never\"\nimage = \"{image}\"\nsteps = [\"sleep 300\"]\n\n\
+             [task.boxed-server]\ndir = \"{w}\"\nimage = \"{image}\"\nrun = \"sleep 1\"\n"
+        ),
+    )
+    .unwrap();
+    let o = sb.cmd().arg("reload").output().unwrap();
+    let ls = sb.cmd().arg("ls").output().unwrap();
+    assert!(String::from_utf8_lossy(&ls.stderr).contains("image is for its steps"), "{o:?} {ls:?}");
+
+    sb.run("boxed");
+    until("the boxed run", 60, || outcomes(&sb, "boxed") == ["ok"]);
+    let said = std::fs::read_to_string(work.join("said.txt")).unwrap();
+    assert_eq!(said.trim(), "from the box manual []", "the task's own variables, not the daemon's");
+    let uid = std::fs::read_to_string(work.join("uid.txt")).unwrap();
+    let me = unsafe { libc::getuid() };
+    assert_eq!(uid.trim(), me.to_string());
+
+    // Stopped, it leaves nothing running.
+    sb.run("boxed-slow");
+    sb.wait_for("boxed-slow", &["building"], 30);
+    let mine = || {
+        let o = Command::new("docker").args(["ps", "-aq", "--filter", "label=yard.task=boxed-slow"]).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    until("its container", 30, || !mine().is_empty());
+    assert!(sb.cmd().args(["stop", "boxed-slow"]).output().unwrap().status.success());
+    until("no container", 40, || mine().is_empty());
+}
+
 /// Probes record only changes: down once, held behind what they depend on,
 /// up again, each change told to `hooks.on_probe`.
 #[test]

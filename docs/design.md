@@ -170,6 +170,26 @@ while the window is open.
 Both phases share a scratch directory, exported as `$YARD_SCRATCH`, so a build
 step can hand a value to the run command (for example a mirror path).
 
+**Containers.** A task with `image = "node:22-alpine"` runs each step in a
+container of that image on this machine, for tools the machine lacks (Node on
+a NAS, whose system image cannot take packages): `docker run --rm --init`
+with the task's directory mounted at the same path and as the working
+directory, this user's uid and gid (with `HOME=/tmp`, which the image has no
+entry for) unless the daemon runs as root, `sh -c` for a string step and the
+argv as given for an exec-style one. The container gets the task's own `env`
+and `YARD_TASK`, `YARD_RUN` and `YARD_TRIGGER`, passed by name so no value is
+on a command line; not the rest of the daemon's environment, whose `PATH` and
+`HOME` are the host's. Docker runs the container outside the unit, so the
+task's `mem` goes to `--memory` as well. The image is pulled on first use,
+into the log. Each container is named `yard-<owner>-<task>-<run>-<step>-<try>`
+and labelled with the daemon's owner (as on places), the run and the task.
+Docker hands the unit's stop signal to the container, so a stop or a
+timeout stops it; a container that outlives its runner (killed past the
+grace) is removed when the daemon hears the run end. `run` is not
+containerized (`image` with `run` is a problem on the board): a server
+belongs on the host or in an app of its own. Linux and macOS; on Windows a
+step with `image` fails saying so.
+
 ### State machine
 
 ```
@@ -1419,6 +1439,7 @@ rerun = "restart"                     # a click while it runs; "ignore" leaves i
 schedule = "03:00"                    # also run on its own; see Schedules
 catch_up = true                       # run a missed slot once the daemon is back
 timeout = "2h"                        # kill the steps past this and fail; "90s", "20m", "1h30m"
+image = "node:22-alpine"              # run the steps in a container of this; see The runner
 target = "deck"                       # what this task delivers the repo to; see Targets
 
 [task.lanternfall.retry]              # retry a step that crashed

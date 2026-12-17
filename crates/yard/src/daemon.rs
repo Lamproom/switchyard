@@ -5,7 +5,7 @@ mod probes;
 
 use crate::approvals::Approvals;
 use crate::history::{BadState, Delivered, Due, Failure, History, Later, MemFrom, Missed, Saver};
-use crate::spec::{env_file, env_ok, exit_file, spec_file, stop_file, unit_name, write_private, RunSpec};
+use crate::spec::{env_file, env_ok, exit_file, spec_file, stop_file, unit_name, write_private, ContainerSpec, RunSpec};
 use crate::supervise::{self, Ended, Handle, Spawn, Supervisor};
 use crate::sys;
 use crate::timers::{self, TimerState};
@@ -1893,6 +1893,12 @@ impl Daemon {
             shell: self.shell.clone(),
             env_file: true,
             remote: p.place.as_deref().and_then(|place| self.remote_spec(def, place)),
+            container: def.image.as_ref().map(|image| ContainerSpec {
+                image: image.clone(),
+                env: def.env.keys().cloned().chain(["YARD_TASK", "YARD_RUN", "YARD_TRIGGER"].map(String::from)).collect(),
+                mem: def.mem,
+                owner: self.owner.clone(),
+            }),
         };
         if p.place.is_some() && spec.remote.is_none() {
             self.release_mainline(&def.id);
@@ -2191,6 +2197,9 @@ impl Daemon {
 
     fn finished(&mut self, run: u64, code: i32, oom: bool, down: Option<(String, bool)>) {
         let Some(rec) = self.runs.remove(&run) else { return };
+        if self.def(&rec.task).is_some_and(|d| d.image.is_some()) {
+            remove_containers(&self.owner, run);
+        }
         // Killed for its timeout, it failed however its steps ended.
         let code = if rec.timed_out && code == 0 { 124 } else { code };
         self.save_runs();
@@ -4243,6 +4252,29 @@ fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
             None
         }
     }
+}
+
+/// Removes what is left of a container task's run: a container whose runner
+/// was killed (a stop past its grace, a timeout) goes on without it. Off the
+/// event loop; nothing to do is the usual answer.
+fn remove_containers(owner: &str, run: u64) {
+    let (owner, run) = (format!("label=yard.owner={owner}"), format!("label=yard.run={run}"));
+    std::thread::spawn(move || {
+        let Ok(o) =
+            Command::new("docker").args(["ps", "-aq", "--filter", &owner, "--filter", &run]).stderr(std::process::Stdio::null()).output()
+        else {
+            return;
+        };
+        let ids: Vec<String> = String::from_utf8_lossy(&o.stdout).split_whitespace().map(String::from).collect();
+        if !ids.is_empty() {
+            let _ = Command::new("docker")
+                .args(["rm", "-f"])
+                .args(&ids)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    });
 }
 
 #[cfg(test)]

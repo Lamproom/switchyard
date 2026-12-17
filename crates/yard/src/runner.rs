@@ -159,6 +159,77 @@ fn run_program(argv: &[String], out: File, err: File) -> std::io::Result<ExitSta
     }
 }
 
+/// The name of a step's container: one per try, so a try whose container is
+/// still being removed does not block the next. Only Unix runs containers.
+#[cfg(unix)]
+fn container_name(owner: &str, task: &str, run: u64, step: usize, attempt: u32) -> String {
+    format!("yard-{owner}-{}-{run}-{step}-{attempt}", yard_core::manifest::unit_safe(task))
+}
+
+/// Runs one step in a container of the task's image: the task's directory
+/// mounted where it is and the working directory, this user's ids, the
+/// variables the spec names. The container is removed when it ends; one left
+/// by a runner that was killed is removed by the daemon (it has the run's
+/// label). Docker passes on the stop signal, so a stopped run stops its
+/// container too.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn in_container(
+    spec: &RunSpec,
+    c: &crate::spec::ContainerSpec,
+    step: usize,
+    attempt: u32,
+    argv: Option<&[String]>,
+    cmd: &str,
+    out: File,
+    err: File,
+) -> std::io::Result<ExitStatus> {
+    let dir = std::env::current_dir()?.to_string_lossy().to_string();
+    let mut d = std::process::Command::new("docker");
+    d.args(["run", "--rm", "--init", "--name", &container_name(&c.owner, &spec.task, spec.run, step, attempt)]);
+    for (k, v) in [("owner", c.owner.clone()), ("run", spec.run.to_string()), ("task", spec.task.clone())] {
+        d.args(["--label", &format!("yard.{k}={v}")]);
+    }
+    d.args(["-v", &format!("{dir}:{dir}"), "-w", &dir]);
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    if uid != 0 {
+        // No passwd entry for this uid in the image: a home it can write.
+        d.args(["--user", &format!("{uid}:{gid}"), "-e", "HOME=/tmp"]);
+    }
+    if let Some(m) = c.mem {
+        d.args(["--memory", &m.to_string()]);
+    }
+    for name in &c.env {
+        // Docker reads the value from its own environment: none goes on the
+        // command line, where others could read it.
+        if std::env::var_os(name).is_some() {
+            d.args(["-e", name]);
+        }
+    }
+    d.arg(&c.image);
+    match argv {
+        Some(a) => d.args(a),
+        None => d.args(["sh", "-c", cmd]),
+    };
+    d.stdin(Stdio::null()).stdout(out).stderr(err).status()
+}
+
+/// Docker's containers are Linux ones, and a Windows path is no Linux path.
+#[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
+fn in_container(
+    _spec: &RunSpec,
+    _c: &crate::spec::ContainerSpec,
+    _step: usize,
+    _attempt: u32,
+    _argv: Option<&[String]>,
+    _cmd: &str,
+    _out: File,
+    _err: File,
+) -> std::io::Result<ExitStatus> {
+    Err(std::io::Error::other("a task with image runs on Linux or macOS"))
+}
+
 pub fn build(path: &str) -> Result<i32> {
     let spec = load(path, "build")?;
     if let Some(r) = spec.remote.clone() {
@@ -181,9 +252,10 @@ pub fn build(path: &str) -> Result<i32> {
             let _ = request(&Request::Progress { run: spec.run, index: n, total, name: step.name.clone(), attempt });
             let out = log.try_clone()?;
             let err = log.try_clone()?;
-            let status = match &step.argv {
-                Some(argv) => run_program(argv, out, err),
-                None => {
+            let status = match (&spec.container, &step.argv) {
+                (Some(c), argv) => in_container(&spec, c, n, attempt, argv.as_deref(), &step.cmd, out, err),
+                (None, Some(argv)) => run_program(argv, out, err),
+                (None, None) => {
                     let mut c = spec.shell_command(&step.cmd);
                     killed_first(&mut c);
                     c.stdin(Stdio::null()).stdout(out).stderr(err).status()
@@ -192,7 +264,11 @@ pub fn build(path: &str) -> Result<i32> {
             code = match status {
                 Ok(s) => code_of(s),
                 Err(e) => {
-                    let what = step.argv.as_ref().and_then(|a| a.first()).map(String::as_str).unwrap_or("the shell");
+                    let what = match (&spec.container, &step.argv) {
+                        (Some(_), _) => "docker",
+                        (None, Some(a)) => a.first().map(String::as_str).unwrap_or("the shell"),
+                        (None, None) => "the shell",
+                    };
                     writeln!(log, "switchyard: could not start {what}: {e}")?;
                     // As a shell has it: not found, or found and not runnable.
                     if e.kind() == std::io::ErrorKind::NotFound {

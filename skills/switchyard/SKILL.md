@@ -34,7 +34,9 @@ that is not in the example below.
      `"hourly"`, `"mon-fri 09:00"`, `"every 15m"` or five cron fields), with
      `catch_up = true` when a missed run should still happen, and
      `timeout = "20m"` (or `"90s"`, `"2h"`) when a hung run should fail
-     instead of holding later slots. Steps that
+     instead of holding later slots. `image = "node:22-alpine"` runs the
+     steps in a container of that image (task directory mounted in place,
+     only the task's `env` passed) where the machine lacks a tool. Steps that
      must run in order belong in one task, not two schedules a few minutes
      apart. To move cron jobs over, `yard adopt cron` writes
      `tasks.d/cron.toml`; ask before the user's crontab lines are removed.
