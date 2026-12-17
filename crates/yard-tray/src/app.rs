@@ -28,6 +28,8 @@ pub enum Msg {
     Shelf(ShelfData),
     History(yard_core::protocol::HistoryData),
     Inspection(yard_core::inspect::InspectionData),
+    /// A piece of a log on another machine, for the task it was asked for.
+    Log(String, Result<yard_core::logtail::LogChunk, String>),
 }
 
 #[derive(Clone, PartialEq)]
@@ -112,6 +114,8 @@ struct LogState {
     /// Pages to scroll by.
     scroll_by: f32,
     polled: Instant,
+    /// A read of a log on another machine is under way.
+    fetching: bool,
 }
 
 pub struct App {
@@ -496,6 +500,28 @@ impl App {
             }
             Msg::History(d) => self.hist.set(d),
             Msg::Inspection(d) => self.insp.set(d),
+            Msg::Log(id, got) => {
+                let open = self.mode == Mode::Log(id);
+                let Some(l) = self.log.as_mut() else { return };
+                l.fetching = false;
+                if !open {
+                    return;
+                }
+                let change = match got {
+                    Ok(c) => l.tail.feed(&c),
+                    // Said once, where the log would be; the next read tries again.
+                    Err(_) if l.tail.next_from().is_some() => Change::None,
+                    Err(why) => {
+                        l.tail = LogTail::remote(&l.tail.path().to_string_lossy(), &why);
+                        Change::Restarted
+                    }
+                };
+                if change == Change::Restarted {
+                    l.scroll_to = Some(l.tail.error().unwrap_or(l.tail.lines().len().saturating_sub(1)));
+                } else if change != Change::None && l.follow {
+                    l.scroll_to = Some(l.tail.lines().len().saturating_sub(1));
+                }
+            }
             Msg::Event(ev) => match ev {
                 Event::Snapshot(s) => {
                     self.skew = s.now - now();
@@ -505,7 +531,8 @@ impl App {
                     if s.inspection.is_none() && self.mode == Mode::Inspection {
                         self.set_mode(Mode::Grid);
                     }
-                    self.snap = Some(*s);
+                    // Other machines' tiles after this one's.
+                    self.snap = Some(grid::swarm(*s));
                     // What a finger is holding may have failed, or gone, meanwhile.
                     if self.hold.as_ref().is_some_and(|h| h.row.is_none() && !self.task(&h.id).is_some_and(|v| needs_hold(&v))) {
                         self.let_go();
@@ -761,9 +788,26 @@ impl App {
     }
 
     fn acknowledge(&mut self, id: &str) {
-        if self.connected && self.task(id).is_some_and(|v| v.phase == Phase::Failed) {
-            self.send_quiet(Request::Ack { phase: AckPhase::All, id: Some(id.to_string()) });
+        let Some(v) = self.task(id).filter(|v| v.phase == Phase::Failed) else { return };
+        if !self.connected {
+            return;
         }
+        let ack = Request::Ack { phase: AckPhase::All, id: Some(id.to_string()) };
+        // Another machine's takes its attended link, which may need a grant:
+        // say so.
+        if v.machine.is_some() {
+            self.send(ack);
+        } else {
+            self.send_quiet(ack);
+        }
+    }
+
+    /// Says what cannot be done here for another machine's task; true when
+    /// it is one.
+    fn elsewhere(&mut self, v: &TaskView, what: &str) -> bool {
+        let Some(m) = &v.machine else { return false };
+        self.toast(format!("{} is on {m}: {what} there", v.label), false);
+        true
     }
 
     fn open_log(&mut self, id: &str) {
@@ -771,9 +815,13 @@ impl App {
         self.menu = None;
         self.log_guard.disarm();
         let path = std::path::Path::new(&v.log);
-        let mut tail = LogTail::open(path).unwrap_or_else(|| {
-            LogTail::placeholder(path, &format!("No log yet for {}.\nIt will appear at {} on the first run.", v.label, v.log))
-        });
+        let mut tail = match &v.machine {
+            // Read through the daemon, over the link.
+            Some(m) => LogTail::remote(&v.id, &format!("Reading the log of {} on {m}…", v.label)),
+            None => LogTail::open(path).unwrap_or_else(|| {
+                LogTail::placeholder(path, &format!("No log yet for {}.\nIt will appear at {} on the first run.", v.label, v.log))
+            }),
+        };
         tail.set_error(v.error.as_ref().map(|e| e.text.as_str()));
         let scroll_to = Some(tail.error().unwrap_or(tail.lines().len().saturating_sub(1)));
         self.log = Some(LogState {
@@ -781,7 +829,8 @@ impl App {
             follow: matches!(v.phase, Phase::Building | Phase::Running),
             scroll_to,
             scroll_by: 0.0,
-            polled: Instant::now(),
+            polled: Instant::now() - Duration::from_secs(1),
+            fetching: false,
         });
         match self.mode {
             Mode::Overview => self.log_from_overview = true,
@@ -801,7 +850,29 @@ impl App {
     }
 
     fn poll_log(&mut self) {
+        let Mode::Log(id) = self.mode.clone() else { return };
+        let connected = self.connected;
         let Some(l) = self.log.as_mut() else { return };
+        if l.tail.is_remote() {
+            // A log on another machine, read through the daemon here, once a
+            // second at most and one read at a time.
+            if l.fetching || l.polled.elapsed() < Duration::from_millis(900) || !connected {
+                return;
+            }
+            l.polled = Instant::now();
+            l.fetching = true;
+            let (tx, ctx, from) = (self.tx.clone(), self.ctx.clone(), l.tail.next_from());
+            std::thread::spawn(move || {
+                let got = match yard_core::protocol::request(&Request::Log { id: id.clone(), run: None, from }) {
+                    Ok(Reply { ok: true, log: Some(c), .. }) => Ok(c),
+                    Ok(r) => Err(r.error.unwrap_or_else(|| "no log came back".into())),
+                    Err(e) => Err(format!("{e:#}")),
+                };
+                let _ = tx.send(Msg::Log(id, got));
+                ctx.request_repaint();
+            });
+            return;
+        }
         if l.polled.elapsed() < Duration::from_millis(500) {
             return;
         }
@@ -826,6 +897,9 @@ impl App {
                 self.toast(if has_error { "Copied the error with context" } else { "Copied the end of the log" }, false);
             }
             'e' => {
+                if self.elsewhere(&v, "open it") {
+                    return;
+                }
                 let (file, line) = v.error.as_ref().map(|e| (e.file.clone(), e.line)).unwrap_or((None, None));
                 if self.send(Request::Open { what: OpenWhat::Editor, id: Some(id), file, line, tool: None, dir: None }) {
                     self.hide();
@@ -854,6 +928,10 @@ impl App {
                 self.set_mode(self.after_log());
             }
             't' => {
+                if v.machine.is_some() {
+                    self.toast(format!("In a terminal: yard log {id} -f"), false);
+                    return;
+                }
                 let open = Request::Open { what: OpenWhat::Log, id: Some(id.clone()), file: None, line: None, tool: None, dir: None };
                 if self.send(open) {
                     self.acknowledge(&id);
@@ -952,6 +1030,11 @@ impl App {
             items.push(plain(&format!("Stop{}", guard(v.stop_confirm)), 'x', Action::Run { run, confirm: v.stop_confirm }, STOP));
         }
         items.push(plain("Open log", 'l', Action::Log, FG));
+        if v.machine.is_some() {
+            // Its repo, command and Shelf are on its machine.
+            self.show_menu(id, yard_core::status::name(&v), items);
+            return;
+        }
         items.push(plain("Open in editor", 'e', Action::Editor, FG));
         items.push(plain("Terminal here", 't', Action::Terminal, FG));
         items.push(plain("Copy command", 'y', Action::CopyCommand, FG));
@@ -1494,17 +1577,7 @@ impl App {
     fn pick_chip(&mut self, name: Option<String>, add: bool) {
         let first = self.snap.as_ref().and_then(|s| grid::first_chip(&grid::chips(s)));
         let p = self.picked.get_or_insert_with(|| first.into_iter().collect());
-        match name {
-            None => p.clear(),
-            Some(n) if add => {
-                if let Some(i) = p.iter().position(|x| *x == n) {
-                    p.remove(i);
-                } else {
-                    p.push(n);
-                }
-            }
-            Some(n) => *p = vec![n],
-        }
+        *p = grid::pick(p, name.as_deref(), add);
         self.selected = None;
         self.shown_at = Instant::now() - Duration::from_millis(60);
     }
@@ -1529,23 +1602,31 @@ impl App {
             ..Default::default()
         };
         let picked = self.picked.clone().unwrap_or_else(|| grid::first_chip(&chips).into_iter().collect());
+        let now = self.now();
+        let tips: Vec<String> =
+            std::iter::once("every task, on every machine".to_string()).chain(chips.iter().map(|c| c.tip(s, now))).collect();
         let mut clicked = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            for (c, name) in std::iter::once((&all, None)).chain(chips.iter().map(|c| (c, Some(c.name.clone())))) {
+            for ((c, name), tip) in std::iter::once((&all, None)).chain(chips.iter().map(|c| (c, Some(c.name.clone())))).zip(&tips) {
+                // A machine out of reach is dimmed, never red.
+                let o = if c.unreachable.is_some() { 0.5 } else { 1.0 };
                 let on = match &name {
                     None => picked.is_empty(),
                     Some(n) => picked.contains(n),
                 };
-                let text = ui.painter().layout_no_wrap(c.name.clone(), mono(12.0), if on { BRIGHT } else { DIM });
+                let font =
+                    if c.kind == grid::ChipKind::Tags { mono(12.0) } else { egui::FontId::new(12.0, egui::FontFamily::Proportional) };
+                let text = ui.painter().layout_no_wrap(c.name.clone(), font, if on { BRIGHT } else { DIM }.gamma_multiply(o));
                 let count = ui.painter().layout_no_wrap(if c.count > 0 { c.count.to_string() } else { String::new() }, mono(12.0), IDLE);
                 let bang = ui.painter().layout_no_wrap(if c.failed > 0 { "!".into() } else { String::new() }, mono(12.0), STOP);
                 let gap = |g: &std::sync::Arc<egui::Galley>| if g.size().x > 0.0 { g.size().x + 5.0 } else { 0.0 };
                 let size = vec2(20.0 + text.size().x + gap(&count) + gap(&bang), 22.0);
                 let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
                 resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, c.spoken()));
+                let resp = resp.on_hover_text(tip);
                 let p = ui.painter();
-                let stroke = if on || resp.hovered() { ACCENT } else { BORDER };
+                let stroke = if on || resp.hovered() { ACCENT } else { BORDER }.gamma_multiply(o);
                 if on {
                     p.rect_filled(rect, CornerRadius::same(11), ACCENT.gamma_multiply(0.16));
                 }
@@ -1565,7 +1646,7 @@ impl App {
                 let mut x = rect.left() + 10.0;
                 let y = rect.center().y;
                 let w = text.size().x;
-                p.galley(pos2(x, y - text.size().y / 2.0), text, if on { BRIGHT } else { DIM });
+                p.galley(pos2(x, y - text.size().y / 2.0), text, if on { BRIGHT } else { DIM }.gamma_multiply(o));
                 x += w + 5.0;
                 let cw = count.size().x;
                 p.galley(pos2(x, y - count.size().y / 2.0), count, IDLE);
@@ -1586,6 +1667,16 @@ impl App {
             self.picked = self.snap.as_ref().map(|s| grid::first_chip(&grid::chips(s)).into_iter().collect());
         }
         self.chips(ui);
+        let monitors = self.filter.is_empty() && self.picked.as_deref().is_some_and(grid::monitors_picked);
+        if monitors {
+            self.order.clear();
+            self.hints.clear();
+            self.selected = None;
+            if let Some(s) = self.snap.as_ref() {
+                crate::monitors::view(ui, s, self.now(), max_h);
+            }
+            return;
+        }
         let list = self.visible_tasks();
         let ids: Vec<String> = list.iter().map(|t| t.id.clone()).collect();
         // The selection follows its task. A filter always has one, so Enter
@@ -1640,14 +1731,23 @@ impl App {
                             .filter(|h| h.id == v.id && h.row.is_none())
                             .map(|h| h.progress(Instant::now()) as f32)
                             .unwrap_or(0.0);
+                        // A machine out of reach: dimmed, never red.
+                        let far = v.unreachable.is_some();
                         let look = draw::TileLook {
                             hover: resp.hovered(),
                             selected: self.selected.as_ref() == Some(&v.id),
                             hint: self.hints.get(i).map(|h| h.0),
                             pulse,
                             hold,
-                            opacity: e,
+                            opacity: if far { e * 0.45 } else { e },
                             now,
+                        };
+                        let quiet;
+                        let v = if far {
+                            quiet = TaskView { phase: Phase::Idle, overdue: None, ..v.clone() };
+                            &quiet
+                        } else {
+                            v
                         };
                         let spoken = yard_core::status::spoken(v, now);
                         resp.widget_info(|| WidgetInfo::selected(Role::Button, true, look.selected, &spoken));
@@ -1773,7 +1873,7 @@ impl App {
             if btn(ui, if has_err { "y  copy error" } else { "y  copy tail" }, has_err, false) {
                 clicked = Some('y');
             }
-            if btn(ui, &open_label, false, false) {
+            if v.machine.is_none() && btn(ui, &open_label, false, false) {
                 clicked = Some('e');
             }
             if btn(ui, "r  run again", false, false) {
@@ -1919,6 +2019,13 @@ impl App {
         }
         let text = match (&self.menu, &self.log, self.page()) {
             (Some(m), ..) => keys::menu_footer(m.kind()),
+            (None, Some(l), Page::Log) if l.tail.is_remote() => {
+                let m = match &self.mode {
+                    Mode::Log(id) => self.task(id).and_then(|v| v.machine).unwrap_or_default(),
+                    _ => String::new(),
+                };
+                format!("the log on {m}, read over its link")
+            }
             (None, Some(l), Page::Log) => format!("{}   t tail in a terminal", l.tail.path().display()),
             (None, _, page) => keys::footer(page, self.line_switch()),
         };

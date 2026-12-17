@@ -11,6 +11,7 @@ mod draw;
 mod hist;
 mod insp;
 mod lineview;
+mod monitors;
 #[cfg(any(windows, target_os = "macos", test))]
 mod outside;
 mod overview;
