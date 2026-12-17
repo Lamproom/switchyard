@@ -615,11 +615,12 @@ pub fn summary(rest: &[String]) -> Result<i32> {
     if let Some(a) = rest.first() {
         return Err(anyhow!("yard summary takes no arguments (got {a})"));
     }
-    let snap = snapshot()?;
-    let (cfg, _) = Config::load();
-    let body = crate::daemon::summary_json(&snap, &crate::sys::machine_name(&cfg));
-    print!("{body}");
-    let red = yard_core::summary::MachineSummary::of(&snap, "").lamp == "red";
+    let r = request(&Request::Summary { here: false })?;
+    let Some(sum) = r.summary else {
+        return Err(anyhow!("{}", r.error.unwrap_or_else(|| "the daemon sent no summary".into())));
+    };
+    print!("{}", crate::daemon::summary_text(&sum));
+    let red = sum.machines.first().is_some_and(|m| m.lamp == "red");
     Ok(if red { 1 } else { 0 })
 }
 

@@ -14,6 +14,10 @@ use yard_core::summary::MachineSummary;
 
 /// Waits before dialing a peer again: from the first to the longest.
 const RETRY: (f64, f64) = (10.0, 300.0);
+/// How long the summary waits for peers to send their lists.
+const SUMMARY_WAIT: Duration = Duration::from_secs(3);
+/// How often a peer's lists are written down, at most.
+const LISTS_SAVE: f64 = 600.0;
 
 /// What a link thread tells the event loop.
 pub enum PeerEvent {
@@ -98,13 +102,28 @@ pub struct Peer {
     next_try: f64,
     wait: f64,
     child: Arc<Mutex<Option<Child>>>,
+    /// The last summary it sent of itself, with its lists, and when that was
+    /// written down.
+    lists: Arc<Mutex<(Option<MachineSummary>, f64)>>,
+}
+
+/// What the summary needs of a peer to ask it for its lists.
+pub struct SummaryAsk {
+    name: String,
+    /// Its summary as its last snapshot showed it, grey while it is away.
+    seen: MachineSummary,
+    /// Its link, while it is up.
+    wire: Option<Arc<Mutex<Wire>>>,
+    lists: Arc<Mutex<(Option<MachineSummary>, f64)>>,
 }
 
 impl Peer {
     fn new(cfg: PeerConfig, t: f64) -> Peer {
         let runs = mirror_count(&cfg.name);
         let copy = Copy::load(&cfg.name);
+        let lists: Option<MachineSummary> = std::fs::read_to_string(lists_file(&cfg.name)).ok().and_then(|t| serde_json::from_str(&t).ok());
         Peer {
+            lists: Arc::new(Mutex::new((lists, t))),
             cfg,
             state: "connecting",
             since: t,
@@ -152,6 +171,55 @@ pub fn mirror_file(name: &str) -> PathBuf {
 /// Where its last tasks and probes are kept.
 fn copy_file(name: &str) -> PathBuf {
     paths::state_dir().join("peers").join(name).join("copy.json")
+}
+
+/// Where the last summary it sent of itself, with its lists, is kept.
+fn lists_file(name: &str) -> PathBuf {
+    paths::state_dir().join("peers").join(name).join("summary.json")
+}
+
+/// Asks each peer whose link is up for its own summary, all at once, and
+/// gives each its lists: fresh, or the last it sent when it does not answer
+/// in time (or runs a yard from before 0.8.0, which has none).
+pub fn ask_summaries(asks: Vec<SummaryAsk>) -> Vec<MachineSummary> {
+    let asked: Vec<_> = asks
+        .into_iter()
+        .map(|a| {
+            let rx = a.wire.as_ref().and_then(|w| {
+                let (tx, rx) = channel();
+                w.lock().is_ok_and(|mut w| w.ask(&Request::Summary { here: true }, Some(tx))).then_some(rx)
+            });
+            (a, rx)
+        })
+        .collect();
+    let until = Instant::now() + SUMMARY_WAIT;
+    asked
+        .into_iter()
+        .map(|(a, rx)| {
+            let mut m = a.seen;
+            let fresh = rx
+                .and_then(|rx| rx.recv_timeout(until.saturating_duration_since(Instant::now())).ok())
+                .and_then(|r| r.summary)
+                .and_then(|s| s.machines.into_iter().next());
+            if let Ok(mut l) = a.lists.lock() {
+                if let Some(f) = fresh {
+                    let t = now();
+                    if t - l.1 >= LISTS_SAVE || l.0.is_none() {
+                        l.1 = t;
+                        if let (Some(d), Ok(text)) = (lists_file(&a.name).parent(), serde_json::to_string(&f)) {
+                            let _ = std::fs::create_dir_all(d);
+                            let _ = crate::history::write_whole(&lists_file(&a.name), &text);
+                        }
+                    }
+                    l.0 = Some(f);
+                }
+                if let Some(k) = l.0.as_ref() {
+                    m.take_lists(k);
+                }
+            }
+            m
+        })
+        .collect()
 }
 
 fn mirror_count(name: &str) -> usize {
@@ -270,6 +338,24 @@ impl Daemon {
                 self.dirty = true;
             }
         }
+    }
+
+    /// Each peer as the summary shows it, and how to ask it for its lists.
+    pub(super) fn summary_asks(&self) -> Vec<SummaryAsk> {
+        self.peers
+            .iter()
+            .map(|p| {
+                let name = p.cfg.name.clone();
+                let mut seen = p.copy.summary.clone().unwrap_or_default();
+                seen.name = name.clone();
+                if p.state != "up" {
+                    seen.lamp = "grey".into();
+                    seen.unreachable_since = Some(p.since);
+                }
+                let wire = (p.state == "up").then(|| p.wire.clone());
+                SummaryAsk { name, seen, wire, lists: p.lists.clone() }
+            })
+            .collect()
     }
 
     pub(super) fn peer_views(&self) -> Vec<PeerView> {

@@ -657,6 +657,8 @@ pub struct ProbeView {
     pub ms: Option<f64>,
     /// When it is checked next.
     pub next: f64,
+    /// Seconds between checks; 0 from a daemon before 0.8.0.
+    pub every: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

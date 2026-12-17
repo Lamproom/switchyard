@@ -27,7 +27,7 @@ pub fn dir() -> PathBuf {
     paths::state_dir().join("history")
 }
 
-fn file() -> PathBuf {
+pub fn file() -> PathBuf {
     dir().join("runs.jsonl")
 }
 

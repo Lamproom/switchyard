@@ -1176,7 +1176,7 @@ before this machine's daemon hears of it:
 
 | | Requests |
 |---|---|
-| Read-only (`yard link`) | `ping`, `snapshot`, `subscribe` with `"kind":"snapshot"`, `history`, `runs`, `log` |
+| Read-only (`yard link`) | `ping`, `snapshot`, `summary` with `"here":true`, `subscribe` with `"kind":"snapshot"`, `history`, `runs`, `log` |
 | Attended (`yard link --attended`) | the above, and `run`, `run_at`, `stop`, `stop_run`, `ack`; for a place, `serve_exec`, `serve_poll` and the stage verbs `serve_stage`, `serve_put`, `serve_staged`, `serve_collect`, `serve_release` (see A run on a place) |
 | Never | everything else: `exec`, `reload`, `shutdown`, the board's own requests |
 
@@ -1281,14 +1281,17 @@ allow = ["192.168.1.0/24", "172.16.0.0/12"]  # who may ask; this machine always 
 name = "rime"                               # default: the host name up to its first dot
 ```
 
-- **One request.** `GET /summary` (or `/`) answers JSON. Any other path is
-  404, any other method 405. There is nothing to change through it, and no
-  log, path, command or environment is in it.
+- **Two requests.** `GET /summary` (or `/`) answers JSON, and `GET
+  /log/<machine>/<task>?n=40` the last `n` lines (40 unless asked, at most
+  200) of that task's latest log as plain text, without color codes. A
+  peer's log is read over its link, as a board reads it; an unknown machine
+  or task is 404, a link that is down 503. Any other path is 404, any other
+  method 405. There is nothing to change through either.
 - **Who.** A peer whose address is not loopback and not in `allow` gets 403
   before its request is read. An IPv4 peer on a dual-stack socket is matched
   as IPv4. A bad `allow` entry is a problem on the board and allows nothing.
 - **What.** `{"version":1,"machines":[...]}`, one entry per machine (this
-  one first, then each peer from its last snapshot): `name`,
+  one first, then each peer): `name`,
   `now`, `lamp` (`red` for a failure or a probe down, `amber` for an
   overdue run, a held probe or a problem in a file, else `green`), `tasks`
   (how many), `failing`, `overdue`, `running`, `next` (the next 8 runs,
@@ -1297,10 +1300,45 @@ name = "rime"                               # default: the host name up to its f
   `id`, `label`, `at` (since when, or when) and, where there is one, `why`
   and a probe's `status`. A peer whose link is down keeps its last summary,
   with `lamp` `grey` and `unreachable_since`.
-- **Cost.** It reads the daemon's snapshot through the socket like any
+- **Lists.** Each machine also has, for pages of jobs and monitors:
+  - `jobs`: every task, and each exec queued or running on that machine
+    (one sent from another machine says so in its `label`, "render (from
+    frostyarch)"). Each has `id`, `label`, `kind` (`task` or `exec`),
+    `schedule` as a person says it ("daily 01:30", "every 15 min", "hourly
+    :45", "Sat 10:00"; a form that fits none is as written; null for a task
+    that only runs when asked), `state` (`idle`, `running` or `queued`),
+    `next_at`, `last` (`at` it started, `ended`, `ok`, `exit`, `duration_s`
+    and `error`, the first error line it printed or why it failed; null
+    before its first run) and `runs`, its last 14 (`at`, `ok`,
+    `duration_s`), oldest first. A scheduled run that never happened is not
+    a run.
+  - `probe_list`: every probe, with `id`, `label`, `kind`, `target` (an
+    address without user, password or query; the host; or the command
+    line), `after`, `every_s`, `fails` (failures in a row that make it
+    down), `status` (`up`, `down`, `held`, or `unknown` until its first
+    check), `since`, `message` (what its last check said when that was not
+    simply fine), `ms` (its last check's time, when it passed) and `hours`:
+    24 clock hours, oldest first and the current one last, each with `at`
+    (when it began), `worst` (the worst it stood at after a check that
+    hour, null when it was not checked), `ms_p50` and `ms_max` (of the
+    checks that passed).
+  - `probe_changes`: the last 7 days of probes going down and up again,
+    newest first, at most 50: `at`, `id`, `label`, `from`, `to`, `message`.
+
+  Times are unix seconds, and a field with nothing to say is null, not left
+  out. Each machine works its lists out itself: the runs from its History,
+  the hours from its checks (kept in `probe-hours.json`, written each hour
+  and when the daemon stops), the changes from `probes.jsonl`. A daemon
+  asks each linked peer for its own (`summary` with `here`, over the link
+  that is open anyway, all at once, waiting 3 s at most) and keeps the last
+  answer, in `peers/<name>/summary.json`, for when it does not come: a peer
+  that is away, or one with a yard from before 0.8.0, has the lists it last
+  sent, or none.
+- **Cost.** It reads the daemon's state through the socket like any
   client, off the event loop, so a slow reader holds nothing; at most 8
-  requests are answered at once and the rest are closed. No polling happens
-  unless someone asks.
+  requests are answered at once and the rest are closed. History is read
+  once and then only what was added. No polling happens unless someone
+  asks, and peers send their lists only when asked.
 - **Changes.** `allow` and `name` apply at a reload; a new `listen` waits for
   a restart (the board says so), as does removing the table.
 
@@ -1475,8 +1513,10 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | `~/.local/state/switchyard/hooks.log` | What `hooks.on_finish`, `hooks.on_missed` and `hooks.on_probe` printed, run by run. |
 | `~/.local/state/switchyard/peers/<name>/runs.jsonl` | A peer's History, copied over its link. |
 | `~/.local/state/switchyard/peers/<name>/copy.json` | A peer's last summary, tasks and probes, as its link last showed them. |
+| `~/.local/state/switchyard/peers/<name>/summary.json` | The last summary a peer sent of itself with its lists (jobs, probes, changes), written at most every 10 minutes. |
 | `~/.local/state/switchyard/probes.json` | Where each probe stands: up or down since when, failures in a row, its last check. |
-| `~/.local/state/switchyard/probes.jsonl` | Every probe change, one JSON line each (`at`, `probe`, `label`, `status`, `reason`, `down_secs`). |
+| `~/.local/state/switchyard/probes.jsonl` | Every probe change, one JSON line each (`at`, `probe`, `label`, `status`, `from`, `reason`, `down_secs`). |
+| `~/.local/state/switchyard/probe-hours.json` | Each probe's last 24 clock hours: the worst it stood at and how long its checks took. |
 | `~/.local/state/switchyard/inspection.json` | Inspection cache: per repo, the HEAD it was read at and per-month counts. Only with `[inspection]`. |
 | `$XDG_RUNTIME_DIR/switchyard/yard.sock` | Daemon socket (macOS: under `$TMPDIR`; Windows: `yard.port`, a localhost port and token). |
 | `$XDG_RUNTIME_DIR/switchyard/daemon.lock` | Held by the running daemon, so two started at once cannot both serve. |
@@ -1849,6 +1889,7 @@ and stream events.
 {"cmd":"exec","dir":"/home/me/code/kepler","argv":["make","test"],"env":{"PATH":"..."},"mem":"4G","follow":true}
 {"cmd":"ack","phase":"all","id":"undertow"}
 {"cmd":"log","id":"rime.daily-report","from":48113}
+{"cmd":"summary","here":true}
 {"cmd":"toggle","anchor":{"monitor":"DP-2","edge":"bottom","x":2310,"y":1428,"reserved":[0,0,0,24]}}
 {"cmd":"subscribe","kind":"board"}
 ```

@@ -5,7 +5,7 @@ mod places;
 mod probes;
 mod serve;
 mod summary;
-pub use summary::summary_json;
+pub use summary::summary_text;
 
 use crate::approvals::Approvals;
 use crate::history::{BadState, Delivered, Due, Failure, History, Later, MemFrom, Missed, Saver};
@@ -416,6 +416,14 @@ pub struct Daemon {
     /// Probes from the files in tasks.d, and where each stands.
     probes: Vec<yard_core::probe::ProbeDef>,
     prstate: BTreeMap<String, probes::ProbeState>,
+    /// Each probe's last day of checks, hour by hour, and the clock hour
+    /// they were last saved in.
+    phours: BTreeMap<String, Vec<yard_core::summary::HourBucket>>,
+    phours_saved: f64,
+    /// The last probe changes, oldest first, for the summary.
+    pchanges: Vec<yard_core::probe::Change>,
+    /// Each task's last runs, read from History as it grows.
+    recent: std::sync::Arc<std::sync::Mutex<summary::RecentRuns>>,
     /// Other machines' daemons, each with its link.
     peers: Vec<peers::Peer>,
     /// What this machine is called among them.
@@ -498,6 +506,7 @@ pub fn run() -> Result<()> {
     eprintln!("switchyard: {} tasks, {} backend, {}", d.tasks.len(), d.sup.name(), yard_core::transport::endpoint().display());
     d.event_loop(rx);
     d.close_peers();
+    d.save_probe_hours();
     d.begin_all();
     d.saver.save(&d.history);
     d.saver.finish();
@@ -860,6 +869,10 @@ impl Daemon {
             pstate: HashMap::new(),
             probes: vec![],
             prstate: BTreeMap::new(),
+            phours: BTreeMap::new(),
+            phours_saved: 0.0,
+            pchanges: vec![],
+            recent: Default::default(),
             peers: vec![],
             machine: String::new(),
             lanes: BTreeMap::new(),
@@ -1139,6 +1152,10 @@ impl Daemon {
         let reply = match req {
             Request::Ping => Reply::msg(format!("switchyard {}", env!("CARGO_PKG_VERSION"))),
             Request::Snapshot => Reply { ok: true, snapshot: Some(Box::new(self.snapshot())), ..Default::default() },
+            Request::Summary { here } => {
+                self.answer_summary(here, stream);
+                return;
+            }
             Request::Subscribe { kind } => {
                 self.subscribe(kind, stream);
                 return;

@@ -219,6 +219,12 @@ impl LogTail {
     }
 }
 
+/// The last `n` lines of a log's text, as shown.
+pub fn last_lines(text: &str, n: usize) -> Vec<String> {
+    let lines: Vec<&str> = text.split_terminator('\n').collect();
+    lines[lines.len().saturating_sub(n)..].iter().map(|l| clean(l)).collect()
+}
+
 /// One line as shown: no color codes, and nothing a text view would take for
 /// another line break.
 fn clean(line: &str) -> String {

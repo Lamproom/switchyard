@@ -58,6 +58,13 @@ pub enum OpenWhat {
 pub enum Request {
     Ping,
     Snapshot,
+    /// The read-only summary (`[summary]`, `yard summary`): this machine
+    /// with its lists and, unless `here`, each peer, its lists asked of it
+    /// over its link (with `here`, so no link asks further).
+    Summary {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        here: bool,
+    },
     Subscribe {
         kind: SubKind,
     },
@@ -303,6 +310,9 @@ pub struct Reply {
     /// What `serve_poll` asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served: Option<Box<crate::serve::ServedPoll>>,
+    /// What `summary` asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Box<crate::summary::Summary>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

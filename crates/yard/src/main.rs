@@ -48,7 +48,7 @@ usage: yard <command> [args]
   probes [--json]          each probe ([probe.<id>] in tasks.d): up, down
                            or held behind another, since when and why
   summary                  the read-only summary [summary] serves, as JSON:
-                           lamp, failing, overdue, probes down, next runs
+                           lamps, failing, jobs and their runs, probes by hour
   peers [--json]           each other machine this one links to: linked or
                            unreachable since when, and its own lamp
   link [--attended]        the far end of a link from another machine's

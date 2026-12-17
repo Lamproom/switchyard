@@ -1,13 +1,13 @@
-//! The read-only summary over HTTP, for a house dashboard: one GET, answered
-//! only to the networks `[summary].allow` names. See "Summary" in
-//! docs/design.md.
+//! The read-only summary over HTTP, for a house dashboard: the summary and
+//! the end of a task's log, answered only to the networks `[summary].allow`
+//! names. See "Summary" in docs/design.md.
 
 use super::*;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, RwLock};
-use yard_core::summary::{allowed, MachineSummary, Net, Summary};
+use yard_core::summary::{allowed, Details, MachineSummary, Net, RunBrief, Summary, RUNS};
 
 /// Requests answered at once; more are turned away rather than queued.
 const AT_ONCE: usize = 8;
@@ -92,17 +92,17 @@ fn serve(l: TcpListener, shared: Arc<RwLock<Shared>>) {
 fn answer(mut s: TcpStream, shared: &Shared) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
-    let reply = |s: &mut TcpStream, status: &str, body: &str| {
+    let reply = |s: &mut TcpStream, status: &str, kind: &str, body: &str| {
         let head = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            if status.starts_with("200") { "application/json" } else { "text/plain; charset=utf-8" },
+            "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
             body.len()
         );
         let _ = s.write_all(head.as_bytes()).and_then(|()| s.write_all(body.as_bytes()));
     };
+    const TEXT: &str = "text/plain; charset=utf-8";
     let Ok(peer) = s.peer_addr() else { return };
     if !allowed(peer.ip(), &shared.allow) {
-        reply(&mut s, "403 Forbidden", "not from here\n");
+        reply(&mut s, "403 Forbidden", TEXT, "not from here\n");
         return;
     }
     // The request line is all that matters; the headers are read and dropped.
@@ -116,43 +116,146 @@ fn answer(mut s: TcpStream, shared: &Shared) {
     }
     let text = String::from_utf8_lossy(&buf);
     let mut first = text.lines().next().unwrap_or("").split_whitespace();
-    let (method, path) = (first.next().unwrap_or(""), first.next().unwrap_or(""));
-    let path = path.split('?').next().unwrap_or("");
+    let (method, target) = (first.next().unwrap_or(""), first.next().unwrap_or(""));
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if method != "GET" {
-        reply(&mut s, "405 Method Not Allowed", "GET only\n");
+        reply(&mut s, "405 Method Not Allowed", TEXT, "GET only\n");
+        return;
+    }
+    if let Some(rest) = path.strip_prefix("/log/") {
+        let (status, body) = log_lines(rest, query, &shared.name);
+        reply(&mut s, status, TEXT, &body);
         return;
     }
     if path != "/" && path != "/summary" {
-        reply(&mut s, "404 Not Found", "the summary is at /summary\n");
+        reply(&mut s, "404 Not Found", TEXT, "the summary is at /summary, a task's log at /log/<machine>/<task>\n");
         return;
     }
     // Asked of this daemon like any client asks, so the event loop is never
     // held by a slow reader.
-    let snap = match request(&Request::Snapshot) {
-        Ok(r) => r.snapshot,
-        Err(_) => None,
-    };
-    let Some(snap) = snap else {
-        reply(&mut s, "503 Service Unavailable", "the daemon did not answer\n");
-        return;
-    };
-    let body = summary_json(&snap, &shared.name);
-    reply(&mut s, "200 OK", &body);
+    match request(&Request::Summary { here: false }).ok().and_then(|r| r.summary) {
+        Some(sum) => reply(&mut s, "200 OK", "application/json", &summary_text(&sum)),
+        None => reply(&mut s, "503 Service Unavailable", TEXT, "the daemon did not answer\n"),
+    }
 }
 
-/// The summary of this machine and the peers it links to, as served. A peer
-/// that is down is its last summary, grey, with since when.
-pub fn summary_json(snap: &Snapshot, name: &str) -> String {
-    let mut machines = vec![MachineSummary::of(snap, name)];
-    for p in &snap.peers {
-        let mut m = p.summary.clone().unwrap_or_else(|| MachineSummary { name: p.name.clone(), ..Default::default() });
-        m.name = p.name.clone();
-        if p.state != "up" {
-            m.lamp = "grey".into();
-            m.unreachable_since = Some(p.since);
-        }
-        machines.push(m);
+/// How many lines `/log` answers unless asked, and at most.
+const LOG_LINES: (usize, usize) = (40, 200);
+
+/// `/log/<machine>/<task>?n=40`: the end of the task's latest log, as lines
+/// of plain text, read over the link for a peer's task.
+fn log_lines(rest: &str, query: &str, here: &str) -> (&'static str, String) {
+    let missing = ("404 Not Found", "no such machine or task\n".to_string());
+    let Some((machine, id)) = rest.split_once('/') else { return missing };
+    if machine.is_empty() || !yard_core::manifest::valid_id(machine) || !yard_core::manifest::valid_id(id) {
+        return missing;
     }
-    let sum = Summary { version: 1, machines };
-    serde_json::to_string(&sum).unwrap_or_default() + "\n"
+    let n = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("n="))
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(LOG_LINES.0)
+        .clamp(1, LOG_LINES.1);
+    let id = if machine == here { id.to_string() } else { format!("{machine}.{id}") };
+    let r = match request(&Request::Log { id, run: None, from: None }) {
+        Ok(r) => r,
+        Err(_) => return ("503 Service Unavailable", "the daemon did not answer\n".into()),
+    };
+    match (r.ok, r.log) {
+        (true, Some(c)) => {
+            let mut body = yard_core::logtail::last_lines(&c.text, n).join("\n");
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            ("200 OK", body)
+        }
+        _ => {
+            let e = r.error.unwrap_or_default();
+            // An unknown task here or there; any other failure is the link's.
+            if e.contains("no task named") || e.is_empty() {
+                missing
+            } else {
+                ("503 Service Unavailable", format!("{e}\n"))
+            }
+        }
+    }
+}
+
+/// The summary as served.
+pub fn summary_text(sum: &Summary) -> String {
+    serde_json::to_string(sum).unwrap_or_default() + "\n"
+}
+
+/// Each task's last runs, kept as History grows: read once from the start,
+/// then only what was added. A file that was trimmed begins otherwise, and
+/// is read again from the start.
+#[derive(Default)]
+pub struct RecentRuns {
+    offset: u64,
+    head: Vec<u8>,
+    by_task: HashMap<String, VecDeque<RunBrief>>,
+}
+
+impl RecentRuns {
+    pub fn refresh(&mut self, path: &Path) {
+        let Ok(mut f) = std::fs::File::open(path) else {
+            *self = RecentRuns::default();
+            return;
+        };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut head = vec![0u8; len.min(256) as usize];
+        if f.read_exact(&mut head).is_err() {
+            return;
+        }
+        if len < self.offset || !head.starts_with(&self.head) {
+            *self = RecentRuns::default();
+        }
+        self.head = head;
+        if len == self.offset || f.seek(SeekFrom::Start(self.offset)).is_err() {
+            return;
+        }
+        let mut bytes = vec![];
+        if f.take(len - self.offset).read_to_end(&mut bytes).is_err() {
+            return;
+        }
+        // Whole lines only: one being written is read next time.
+        let Some(end) = bytes.iter().rposition(|b| *b == b'\n') else { return };
+        for line in String::from_utf8_lossy(&bytes[..end]).lines() {
+            let Some(r) = serde_json::from_str::<RunRecord>(line).ok() else { continue };
+            let Some(b) = RunBrief::of(&r) else { continue };
+            let runs = self.by_task.entry(r.task).or_default();
+            runs.push_back(b);
+            if runs.len() > RUNS {
+                runs.pop_front();
+            }
+        }
+        self.offset += end as u64 + 1;
+    }
+
+    pub fn runs(&self) -> HashMap<String, Vec<RunBrief>> {
+        self.by_task.iter().map(|(k, v)| (k.clone(), v.iter().cloned().collect())).collect()
+    }
+}
+
+impl Daemon {
+    /// Answers `summary`, off the event loop: this machine with its lists
+    /// and, unless `here`, each peer with the lists it sends of itself.
+    pub(super) fn answer_summary(&mut self, here: bool, mut stream: Stream) {
+        let snap = self.snapshot();
+        let name = self.machine.clone();
+        let mut details = Details { hours: self.phours.clone(), changes: self.pchanges.clone(), ..Default::default() };
+        let recent = self.recent.clone();
+        let asks = if here { vec![] } else { self.summary_asks() };
+        std::thread::spawn(move || {
+            if let Ok(mut r) = recent.lock() {
+                r.refresh(&crate::runlog::file());
+                details.runs = r.runs();
+            }
+            let mut own = MachineSummary::of(&snap, &name);
+            own.add_lists(&snap, &details);
+            let mut machines = vec![own];
+            machines.extend(peers::ask_summaries(asks));
+            write_reply(&mut stream, Reply { summary: Some(Box::new(Summary { version: 1, machines })), ..Reply::ok() });
+        });
+    }
 }

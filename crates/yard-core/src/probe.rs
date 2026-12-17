@@ -218,6 +218,9 @@ pub struct Change {
     pub probe: String,
     pub label: String,
     pub status: Status,
+    /// What it stood at before; absent in records from before 0.8.0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<Status>,
     /// Why it is down; on the way up, why it was.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub reason: String,

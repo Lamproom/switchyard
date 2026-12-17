@@ -6,6 +6,7 @@ use super::*;
 use std::io::Read;
 use yard_core::model::ProbeView;
 use yard_core::probe::{Change, Check, ProbeDef, Status};
+use yard_core::summary::{hour_start, HourBucket, CHANGES, CHANGE_SECS, HOURS};
 
 /// Where a probe stands, kept in `probes.json` so that a daemon that
 /// restarts neither says again that a probe is down nor forgets it was.
@@ -35,9 +36,65 @@ pub fn changes_file() -> PathBuf {
     paths::state_dir().join("probes.jsonl")
 }
 
+/// Each probe's last day of checks, hour by hour.
+fn hours_file() -> PathBuf {
+    paths::state_dir().join("probe-hours.json")
+}
+
 impl Daemon {
     pub(super) fn load_probes(&mut self) {
         self.prstate = load_json(&state_file()).unwrap_or_default();
+        let t = now();
+        self.phours = load_json(&hours_file()).unwrap_or_default();
+        self.trim_hours(t);
+        self.phours_saved = hour_start(t);
+        // The newest changes, as many as the summary shows.
+        let text = std::fs::read_to_string(changes_file()).unwrap_or_default();
+        let mut recent: Vec<Change> = text
+            .lines()
+            .rev()
+            .take(CHANGES * 4)
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .filter(|c: &Change| c.at >= t - CHANGE_SECS)
+            .collect();
+        recent.truncate(CHANGES);
+        recent.reverse();
+        self.pchanges = recent;
+    }
+
+    /// Drops the hours older than a day, and those of probes that are gone.
+    fn trim_hours(&mut self, t: f64) {
+        let oldest = hour_start(t) - (HOURS - 1) as f64 * 3600.0;
+        for b in self.phours.values_mut() {
+            b.retain(|h| h.at >= oldest);
+        }
+        self.phours.retain(|_, b| !b.is_empty());
+    }
+
+    /// Writes the hours down, so a restart keeps them.
+    pub(super) fn save_probe_hours(&mut self) {
+        self.trim_hours(now());
+        save_json(&hours_file(), &self.phours);
+    }
+
+    /// Counts a check in its probe's clock hour. Once an hour, when a new one
+    /// begins, the hours are written down.
+    fn count_check(&mut self, id: &str, t: f64, status: Status, ms: Option<f64>) {
+        let hour = hour_start(t);
+        let buckets = self.phours.entry(id.to_string()).or_default();
+        if buckets.last().is_none_or(|b| b.at < hour) {
+            if let Some(b) = buckets.last_mut() {
+                b.close();
+            }
+            buckets.push(HourBucket { at: hour, ..Default::default() });
+        }
+        if let Some(b) = buckets.last_mut() {
+            b.add(status, ms);
+        }
+        if hour > self.phours_saved {
+            self.phours_saved = hour;
+            self.save_probe_hours();
+        }
     }
 
     /// Takes the probes as the files now say. One whose check changed starts
@@ -50,6 +107,7 @@ impl Daemon {
         }
         let before = self.prstate.len();
         self.prstate.retain(|k, _| defs.iter().any(|d| &d.id == k));
+        self.phours.retain(|k, _| defs.iter().any(|d| &d.id == k));
         if self.prstate.len() != before {
             save_json(&state_file(), &self.prstate);
         }
@@ -103,6 +161,7 @@ impl Daemon {
                         probe: def.id.clone(),
                         label: def.label.clone(),
                         status: Status::Up,
+                        from: Some(was),
                         reason: std::mem::take(&mut st.reason),
                         down_secs: Some(t - st.since),
                     });
@@ -134,6 +193,7 @@ impl Daemon {
                             probe: def.id.clone(),
                             label: def.label.clone(),
                             status: Status::Down,
+                            from: Some(was),
                             reason: why,
                             down_secs: None,
                         });
@@ -142,13 +202,18 @@ impl Daemon {
             }
         }
         let moved = st.status != was;
+        let (status, ms) = (st.status, st.ms);
         if moved || change.is_some() {
             save_json(&state_file(), &self.prstate);
         }
+        self.count_check(id, t, status, ms);
         if let Some(c) = change {
             eprintln!("switchyard: probe {id} {}{}", if c.status == Status::Down { "down: " } else { "up" }, c.reason);
             append_change(&c);
             self.probe_hook(&def, &c);
+            self.pchanges.push(c);
+            let over = self.pchanges.len().saturating_sub(CHANGES);
+            self.pchanges.drain(..over);
         }
         self.dirty = true;
     }
@@ -225,6 +290,7 @@ impl Daemon {
                     checked: st.checked,
                     ms: st.ms,
                     next: st.next,
+                    every: d.every,
                     after: d.after.clone(),
                     tags: d.tags.clone(),
                 }

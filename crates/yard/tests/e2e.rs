@@ -589,9 +589,77 @@ fn the_summary_answers_only_what_it_should_to_whom_it_should() {
     let cli: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(cli["machines"][0]["failing"][0]["id"], "bad");
 
-    // Nothing but a GET of the summary.
+    // Every task with its last runs, for a page of jobs.
+    sb.run("good");
+    until("good ran", 20, || outcomes(&sb, "good") == ["ok"]);
+    let body = |path: &str| -> Value { serde_json::from_str(get(path).split("\r\n\r\n").nth(1).unwrap_or("")).unwrap_or(Value::Null) };
+    let m = body("/summary")["machines"][0].clone();
+    let job = |m: &Value, id: &str| m["jobs"].as_array().and_then(|j| j.iter().find(|j| j["id"] == id).cloned()).unwrap_or(Value::Null);
+    let good = job(&m, "good");
+    assert_eq!((good["kind"].as_str(), good["state"].as_str()), (Some("task"), Some("idle")), "{m}");
+    assert!(good["schedule"].is_null() && good["next_at"].is_null(), "{good}");
+    assert_eq!((good["last"]["ok"].as_bool(), good["last"]["exit"].as_i64()), (Some(true), Some(0)), "{good}");
+    assert!(good["last"]["ended"].as_f64() >= good["last"]["at"].as_f64() && good["last"]["error"].is_null(), "{good}");
+    assert_eq!(good["runs"].as_array().map(Vec::len), Some(1), "{good}");
+    let bad = job(&m, "bad");
+    assert_eq!((bad["last"]["ok"].as_bool(), bad["last"]["exit"].as_i64()), (Some(false), Some(3)), "{bad}");
+    assert!(bad["last"]["error"].as_str().unwrap_or("").contains("the build broke"), "{bad}");
+    assert_eq!(bad["runs"][0]["ok"], false, "{bad}");
+    assert!(job(&m, "server")["last"].is_null(), "never run: {m}");
+
+    // Every probe with its last day, and the changes of the last week.
+    std::fs::write(
+        sb.root.join("config/tasks.d/probes.toml"),
+        format!(
+            "[probe.alive]\ncmd = {}\nevery = \"10s\"\n\n[probe.broken]\ncmd = {}\nevery = \"10s\"\nfails = 1\n",
+            toml_str(cmds::OK),
+            toml_str(cmds::FAIL)
+        ),
+    )
+    .unwrap();
+    sb.cmd().arg("reload").output().unwrap();
+    let probe =
+        |m: &Value, id: &str| m["probe_list"].as_array().and_then(|j| j.iter().find(|j| j["id"] == id).cloned()).unwrap_or(Value::Null);
+    until("the probes checked", 20, || {
+        let m = &body("/summary")["machines"][0];
+        probe(m, "alive")["status"] == "up" && probe(m, "broken")["status"] == "down"
+    });
+    let m = body("/summary")["machines"][0].clone();
+    let alive = probe(&m, "alive");
+    assert_eq!((alive["kind"].as_str(), alive["target"].as_str()), (Some("cmd"), Some(cmds::OK)), "{alive}");
+    assert_eq!((alive["every_s"].as_f64(), alive["fails"].as_u64()), (Some(10.0), Some(2)), "{alive}");
+    assert!(alive["ms"].is_number() && alive["after"].is_null() && alive["message"].is_null(), "{alive}");
+    let hours = alive["hours"].as_array().unwrap();
+    assert_eq!(hours.len(), 24, "{alive}");
+    assert_eq!(hours[23]["worst"], "up", "{alive}");
+    assert!(hours[23]["ms_p50"].is_number() && hours[0]["worst"].is_null(), "{alive}");
+    let broken = probe(&m, "broken");
+    assert!(broken["message"].as_str().unwrap_or("").contains("the build broke"), "{broken}");
+    assert_eq!(broken["hours"][23]["worst"], "down", "{broken}");
+    let c = &m["probe_changes"][0];
+    assert_eq!((c["id"].as_str(), c["from"].as_str(), c["to"].as_str()), (Some("broken"), Some("unknown"), Some("down")), "{m}");
+    // The hours outlive a restart.
+    sb.stop_daemon();
+    sb.start();
+    until("the listener again", 10, || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+    let m = body("/summary")["machines"][0].clone();
+    assert_eq!(probe(&m, "alive")["hours"][23]["worst"], "up", "{m}");
+    assert_eq!(m["probe_changes"][0]["id"], "broken", "{m}");
+
+    // The end of a task's log, as text.
+    let r = get("/log/testbox/good?n=2");
+    assert!(r.starts_with("HTTP/1.1 200") && r.contains("text/plain"), "{r}");
+    let lines: Vec<&str> = r.split("\r\n\r\n").nth(1).unwrap().lines().collect();
+    assert_eq!((lines.len(), lines[0]), (2, "hello"), "{r}");
+    assert!(get("/log/testbox/bad").contains("the build broke"));
+    assert!(get("/log/testbox/nothing").starts_with("HTTP/1.1 404"));
+    assert!(get("/log/elsewhere/good").starts_with("HTTP/1.1 404"));
+    assert!(get("/log/testbox").starts_with("HTTP/1.1 404"));
+
+    // Nothing else, and nothing but a GET.
     assert!(get("/logs/bad").starts_with("HTTP/1.1 404"));
     assert!(ask("127.0.0.1", "POST /summary HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 405"));
+    assert!(ask("127.0.0.1", "POST /log/testbox/good HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 405"));
 
     // From another address, not on the list: refused. Skipped where this
     // machine has no address but loopback.
@@ -688,14 +756,23 @@ fn a_peer_is_linked_copied_lost_and_found_again() {
     let mut text = std::fs::read_to_string(&cfg).unwrap();
     let heard = a.root.join("heard.txt");
     let hook = format!("echo \"$YARD_TASK $YARD_OUTCOME $YARD_PEER\" >> '{}'", heard.display());
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     text.push_str(&format!(
-        "[hooks]\non_finish = {}\n\n[[peer]]\nname = \"bee\"\nssh = [{}]\nhost = \"b.example\"\nyard = {}\nhooks = true\n",
+        "[hooks]\non_finish = {}\n\n[summary]\nlisten = \"127.0.0.1:{port}\"\nname = \"ay\"\n\n[[peer]]\nname = \"bee\"\nssh = [{}]\nhost = \"b.example\"\nyard = {}\nhooks = true\n",
         toml_str(&hook),
         toml_str(&fake.to_string_lossy()),
         toml_str(YARD)
     ));
     std::fs::write(&cfg, text).unwrap();
     a.start();
+    let get = |path: &str| -> String {
+        use std::io::{Read, Write};
+        let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) else { return String::new() };
+        let _ = s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes());
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    };
     let peer = |a: &Sandbox| -> Value {
         let o = a.cmd().args(["peers", "--json"]).output().unwrap();
         serde_json::from_slice::<Value>(&o.stdout).ok().and_then(|v| v.get(0).cloned()).unwrap_or(Value::Null)
@@ -713,7 +790,20 @@ fn a_peer_is_linked_copied_lost_and_found_again() {
     until("bee's probe", 20, || {
         peer(&a)["probes"].as_array().is_some_and(|v| v.iter().any(|x| x["id"] == "itself" && x["status"] == "up"))
     });
-    // Its log, read over the link.
+    // Its jobs and probes in the summary, with their runs and hours as it
+    // keeps them, and a log read over the link.
+    let summary =
+        |a: &Sandbox| -> Value { serde_json::from_slice(&a.cmd().arg("summary").output().unwrap().stdout).unwrap_or(Value::Null) };
+    let sum = summary(&a);
+    let bee = &sum["machines"][1];
+    let good = bee["jobs"].as_array().and_then(|j| j.iter().find(|j| j["id"] == "good").cloned()).unwrap_or(Value::Null);
+    assert_eq!((good["last"]["ok"].as_bool(), good["runs"].as_array().map(Vec::len)), (Some(true), Some(1)), "{sum}");
+    let itself = bee["probe_list"].as_array().and_then(|p| p.iter().find(|p| p["id"] == "itself").cloned()).unwrap_or(Value::Null);
+    assert_eq!((itself["status"].as_str(), itself["hours"].as_array().map(Vec::len)), (Some("up"), Some(24)), "{sum}");
+    assert_eq!(itself["hours"][23]["worst"], "up", "{sum}");
+    let r = get("/log/bee/good");
+    assert!(r.starts_with("HTTP/1.1 200") && r.contains("\nhello\n"), "{r}");
+    assert!(get("/log/bee/nothing").starts_with("HTTP/1.1 404"));
     let o = a.cmd().args(["log", "bee.good"]).output().unwrap();
     assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("hello"), "{o:?}");
     let o = a.cmd().args(["log", "bee.nothing"]).output().unwrap();
@@ -738,6 +828,9 @@ fn a_peer_is_linked_copied_lost_and_found_again() {
     assert!(String::from_utf8_lossy(&o.stdout).contains("unreachable since"), "{o:?}");
     let sum: Value = serde_json::from_slice(&a.cmd().arg("summary").output().unwrap().stdout).unwrap();
     assert_eq!(sum["machines"][1]["lamp"], "grey", "{sum}");
+    // Its lists as it last sent them.
+    assert!(sum["machines"][1]["jobs"].as_array().is_some_and(|j| j.iter().any(|j| j["id"] == "bad")), "{sum}");
+    assert!(get("/log/bee/good").starts_with("HTTP/1.1 503"));
     // Its tiles stay, dimmed, and its log is out of reach.
     assert!(task(&peer(&a), "bee.bad")["unreachable"].is_number(), "{}", peer(&a));
     let o = a.cmd().args(["log", "bee.good"]).output().unwrap();

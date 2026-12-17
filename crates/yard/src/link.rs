@@ -20,6 +20,7 @@ pub fn allowed(req: &Request, attended: bool) -> Result<(), String> {
         req,
         Request::Ping
             | Request::Snapshot
+            | Request::Summary { here: true }
             | Request::Subscribe { kind: SubKind::Snapshot }
             | Request::History { .. }
             | Request::Runs { .. }
