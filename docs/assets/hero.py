@@ -30,6 +30,7 @@ reduced motion it is a still of the board just after ledger-api fails.
     python3 docs/assets/hero.py
 """
 
+import itertools
 import math
 import os
 import sys
@@ -41,6 +42,10 @@ if "herokit" not in sys.modules:  # dot-files' build.py has it loaded already
     sys.path.insert(0, os.path.join(os.environ.get("DOT_FILES", os.path.expanduser("~/Sites/dot-files")), "docs/bar"))
 import herokit as kit  # noqa: E402
 from herokit.ui import Widget, line_height, svg_text, text_width, wrap  # noqa: E402
+
+# Clip ids for the timeline's hatched waits, numbered in drawing order so
+# the picture comes out the same on every build.
+_HATCHES = itertools.count()
 
 APP = Path(__file__).resolve().parents[2]
 
@@ -352,7 +357,7 @@ class Chart(Widget):
                 out.append(f'<rect x="{w0:.1f}" y="{top:.1f}" width="{w1 - w0:.1f}" height="7" '
                            f'{tok("caution").with_alpha(0.12).paint()}/>')
                 hatch = " ".join(f"M{sx:.1f},{top + 7:.1f} l7,-7" for sx in _range(w0 - 7, w1, 4))
-                cid = f"sy-hatch-{id(self)}-{i}"
+                cid = f"sy-hatch-{next(_HATCHES)}"
                 out.append(f'<clipPath id="{cid}"><rect x="{w0:.1f}" y="{top:.1f}" width="{w1 - w0:.1f}" height="7"/>'
                            f'</clipPath><path d="{hatch}" clip-path="url(#{cid})" '
                            f'{tok("caution").with_alpha(0.45).paint("stroke")} stroke-width="1"/>')
@@ -635,12 +640,12 @@ hero = kit.Hero(T, STILL, ALT, changes={
 })
 # The camera: the editor, the board above the lamps, a faithful crop of the
 # 1920x1080 desk.
-VIEW = kit.View(244, 1080 - 1186 * kit.CANVAS_H / kit.CANVAS_W, 1186)
+VIEW = kit.View(244, 1080 - 1184.6 * kit.CANVAS_H / kit.CANVAS_W, 1184.6)
 hero.view(VIEW)
 
 # Neovide on the file the failure points into.
 EX, EY, EW, EH = 292, 486, 540, 470
-hero.window(EX, EY, EW, EH, "~/Sites/ledger-api")
+hero.window(EX, EY, EW, EH, "neovide \u00b7 ~/Sites/ledger-api")
 svg: Svg = hero.svg
 CODE = [
     ("203", "export interface Invoice {"),
