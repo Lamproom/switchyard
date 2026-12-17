@@ -991,7 +991,8 @@ A place is reached the first time a job wants it, and after it was down: one
 SSH call reads Docker's CPUs and memory, the user's uid, whether rsync is
 there, and the containers it has. A place that can't be reached (SSH fails,
 its `ssh` command exits non-zero, Docker is down) is marked down with the
-first line of stderr ("no_grant: NAS_KEY") and skipped for a minute; its jobs
+first line of stderr ("no_grant: NAS_KEY"; broker's one-line JSON error is
+shortened to its code and names) and skipped for a minute; its jobs
 go on to the next lane. The same holds when a run's first call to the place
 fails: nothing ran, so the run goes back to the head of the queue and tries
 the next lane. `yard exec` says where each run went and why on stderr:

@@ -67,6 +67,27 @@ pub fn ssh(ssh: &[String], host: &str, script: &str) -> Command {
     c
 }
 
+/// A stderr line as a place's reason. A place's `ssh` command run through
+/// broker fails with one JSON line (`{"error":"no_grant","names":
+/// ["YARD_SSH_KEY"],"ask_human":...}`); that reads "no_grant: YARD_SSH_KEY"
+/// on the board. Any other line is kept as it is.
+fn plain(line: &str) -> String {
+    let Ok(serde_json::Value::Object(o)) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+        return line.to_string();
+    };
+    let Some(code) = o.get("error").and_then(|v| v.as_str()) else { return line.to_string() };
+    let mut out = code.to_string();
+    let names: Vec<&str> =
+        o.get("names").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|n| n.as_str()).collect()).unwrap_or_default();
+    if !names.is_empty() {
+        out = format!("{out}: {}", names.join(", "));
+    }
+    if let Some(m) = o.get("message").and_then(|v| v.as_str()).filter(|m| !m.is_empty()) {
+        out = format!("{out}: {m}");
+    }
+    out
+}
+
 /// Words for a POSIX shell.
 fn quoted(args: &[String]) -> String {
     args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ")
@@ -86,7 +107,7 @@ struct Ran {
 impl Ran {
     fn why(&self) -> String {
         match &self.said {
-            Some(s) => s.clone(),
+            Some(s) => plain(s),
             None if self.timed_out => "no answer".into(),
             None => format!("exit {}", self.code),
         }
@@ -1218,7 +1239,7 @@ fn sync_back(r: &RemoteSpec, p: &Paths, outs: &[String], log: &File) -> Result<(
             if let Some(mut e) = child.stderr.take() {
                 let _ = e.read_to_string(&mut said);
             }
-            return Err(said.lines().next().map(String::from).unwrap_or_else(|| format!("exit {status}")));
+            return Err(said.lines().next().map(plain).unwrap_or_else(|| format!("exit {status}")));
         }
         ran
     };
@@ -1232,6 +1253,18 @@ fn sync_back(r: &RemoteSpec, p: &Paths, outs: &[String], log: &File) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broker_errors_read_plainly() {
+        let s = r#"{"error":"no_grant","names":["YARD_SSH_KEY"],"ask_human":"broker grant YARD_SSH_KEY --for 1h"}"#;
+        assert_eq!(plain(s), "no_grant: YARD_SSH_KEY");
+        assert_eq!(plain(r#"{"error":"denied","names":["A","B"],"message":"turned down"}"#), "denied: A, B: turned down");
+        assert_eq!(plain(r#"{"error":"no_vault"}"#), "no_vault");
+        assert_eq!(plain("ssh: connect to host frost port 22: No route to host"), "ssh: connect to host frost port 22: No route to host");
+        assert_eq!(plain(r#"{"ok":false}"#), r#"{"ok":false}"#);
+        let r = Ran { code: 77, said: Some(s.into()), ..Default::default() };
+        assert_eq!(r.why(), "no_grant: YARD_SSH_KEY");
+    }
 
     #[test]
     fn what_a_dockerfile_copies() {
