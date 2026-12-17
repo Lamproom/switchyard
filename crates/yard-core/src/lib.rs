@@ -15,6 +15,7 @@ pub mod model;
 pub mod overview;
 pub mod paths;
 pub mod press;
+pub mod probe;
 pub mod protocol;
 pub mod schedule;
 pub mod search;

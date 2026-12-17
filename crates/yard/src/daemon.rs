@@ -1,6 +1,7 @@
 //! The daemon: one event loop that owns every task's state.
 
 mod places;
+mod probes;
 
 use crate::approvals::Approvals;
 use crate::history::{BadState, Delivered, Due, Failure, History, Later, MemFrom, Missed, Saver};
@@ -107,6 +108,8 @@ enum Msg {
     Hook(&'static str, Option<String>),
     /// A place was reached, or why not.
     PlaceChecked(String, Result<crate::remote::Probe, String>),
+    /// A probe was checked: the milliseconds it took, or why it failed.
+    ProbeChecked(String, Result<f64, String>),
     /// How busy a place's jobs are, or why it could not be asked.
     PlaceLoad(String, Result<crate::remote::Load, String>),
     Wake,
@@ -401,6 +404,9 @@ pub struct Daemon {
     places: Vec<yard_core::config::PlaceConfig>,
     /// What is known of each: reached or not, and its jobs' load.
     pstate: HashMap<String, PlaceState>,
+    /// Probes from the files in tasks.d, and where each stands.
+    probes: Vec<yard_core::probe::ProbeDef>,
+    prstate: BTreeMap<String, probes::ProbeState>,
     /// The main line's lanes on places: tasks on each, oldest first.
     lanes: BTreeMap<String, Vec<String>>,
     /// Lanes the last scheduling pass found full, for the boards.
@@ -468,6 +474,7 @@ pub fn run() -> Result<()> {
     }
 
     let mut d = Daemon::new(tx);
+    d.load_probes();
     d.reload();
     d.adopt();
     d.seed_line();
@@ -817,6 +824,8 @@ impl Daemon {
             hook_problems: BTreeMap::new(),
             places: vec![],
             pstate: HashMap::new(),
+            probes: vec![],
+            prstate: BTreeMap::new(),
             lanes: BTreeMap::new(),
             full: Default::default(),
             waits: HashMap::new(),
@@ -894,6 +903,7 @@ impl Daemon {
                     self.inspect_refresh(true);
                 }
                 Msg::PlaceChecked(name, r) => self.place_checked(&name, r),
+                Msg::ProbeChecked(id, r) => self.probe_checked(&id, r),
                 Msg::PlaceLoad(name, r) => self.place_load(&name, r),
                 Msg::Wake => {}
             }
@@ -949,6 +959,7 @@ impl Daemon {
         }
         self.watch = self.usable_timers();
         self.reload_places();
+        self.reload_probes(found.probes);
         // A new tile starts as the last one of its name was left: red, if so.
         let ids: Vec<String> = self.tasks.iter().map(|t| t.id.clone()).chain(self.watch.iter().map(|w| w.id())).collect();
         for id in &ids {
@@ -2760,6 +2771,7 @@ impl Daemon {
         }
         self.scan_captures();
         self.mind_timeouts(t);
+        self.tick_probes(t);
         self.fire_due(t);
         self.mind_the_clock(t);
         // Watched timers: every 30 seconds, every 2 while one is running.
@@ -3665,6 +3677,7 @@ impl Daemon {
             inspection: self.cfg.inspection.as_ref().map(|_| self.insp.data.as_ref().map(|d| d.counts(self.insp.rev)).unwrap_or_default()),
             now: t,
             places: self.place_views(),
+            probes: self.probe_views(),
         }
     }
 

@@ -545,6 +545,40 @@ pub struct Snapshot {
     /// Each configured place, in the order they are filled.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub places: Vec<PlaceView>,
+    /// Each probe, in id order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub probes: Vec<ProbeView>,
+}
+
+/// A probe and where it stands.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct ProbeView {
+    pub id: String,
+    pub label: String,
+    /// "http", "tcp", "ping" or "cmd", and what it is pointed at.
+    pub kind: String,
+    pub target: String,
+    pub status: crate::probe::Status,
+    /// Unix seconds: since when it has stood so.
+    pub since: f64,
+    /// Why it is down or held; the last failure while it is up.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    /// Failures in a row so far, and how many make it down.
+    pub fails: u32,
+    pub fails_down: u32,
+    /// When it was last checked, and how long that took in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ms: Option<f64>,
+    /// When it is checked next.
+    pub next: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 /// A place: another machine whose Docker takes execs, as a lane of the main

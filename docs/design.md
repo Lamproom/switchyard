@@ -460,6 +460,77 @@ goes to `~/.local/state/switchyard/hooks.log`. A hook that
 exits non-zero or runs past the minute is a problem on the board until a
 later one passes, so a broken hook does not fail quietly.
 
+### Probes
+
+A probe checks that something is up: a web page, a port, a host, or a
+command's verdict. It is what an uptime monitor does, kept on the board
+beside the jobs, so that a machine running Switchyard needs nothing else to
+watch its services. Probes live only in files in `tasks.d`: they watch the
+machine owner's things, and a repo that wanted one in its manifest is a
+problem on the board.
+
+```toml
+# ~/.config/switchyard/tasks.d/probes.toml
+[probe.proxy]
+http = "https://plex.frosty.house"   # a status under 400
+keyword = "Plex"                     # and this text in the body (optional)
+cert_days = 14                       # and a certificate with more left (https only)
+
+[probe.plex]
+tcp = "192.168.1.51:32400"           # a connection to host:port
+after = "proxy"                      # held, not reported, while proxy is down
+every = "30s"                        # default 1m, at least 10s
+timeout = "5s"                       # one check; default 10s, at most every
+fails = 3                            # failures in a row before down; default 2
+
+[probe.router]
+ping = "192.168.1.1"                 # one echo reply
+
+[probe.backups-fresh]
+cmd = "scripts/check-backups.sh"     # exit 0 is up; the last line is the reason
+label = "backups are fresh"
+tags = ["nas"]
+```
+
+Exactly one of `http`, `tcp`, `ping` and `cmd` says what is checked.
+
+- **Clock.** Each probe is checked on its own `every`, in a thread of its
+  own, so a slow check never holds the event loop or another probe. A check
+  past its `timeout` fails, and a command is killed with everything it
+  started.
+- **Down.** One failure is not news (a router's firmware update, a dropped
+  packet): a probe goes down at its `fails`th failure in a row, and "down
+  since" is when that run of failures began. One success brings it back up.
+- **Changes only.** Nothing is recorded while all is well. A change (down,
+  or up again with how long it was down) is one line in `probes.jsonl` and
+  one run of `hooks.on_probe`. Where each probe stands is kept in
+  `probes.json`, so a restarted daemon neither says again that a probe is
+  down nor forgets that it was.
+- **Held.** `after` names the probe this one depends on. While that one is
+  down (or held itself), this one's failures make it `held`, not down, and
+  nothing is told: a proxy that is down is one alert, not one per app
+  behind it. If it still fails once the other is back, it goes down then,
+  with its own reason.
+- **Changed.** A probe whose check changed starts over as unknown; one whose
+  file no longer names it is forgotten.
+
+`hooks.on_probe` runs like `on_finish` (a minute to finish, output in
+`hooks.log`, a failure a problem on the board) with:
+
+| Variable | Value |
+|---|---|
+| `YARD_PROBE`, `YARD_LABEL` | the probe's id and its name |
+| `YARD_STATUS` | `down` or `up` |
+| `YARD_REASON` | why it failed ("192.168.1.51:32400: Connection refused", "HTTP 502", "no \"Plex\" in the page", "the certificate ends in 9 days", "no answer in 10s"); on `up`, why it had been down |
+| `YARD_KIND`, `YARD_TARGET` | `http`, `tcp`, `ping` or `cmd`, and what it points at |
+| `YARD_SINCE` | when it went down, in unix seconds |
+| `YARD_DOWN_SECS` | on `up`, how long it was down |
+| `YARD_TAGS` | its tags, space-separated |
+
+`yard probes` prints each probe with its lamp ("up since 09:12", "down since
+03:40: HTTP 502", "failing since 03:41, held behind proxy") and
+exits 1 while any is down; `--json` prints the snapshot's `probes`.
+
 ### Anchoring
 
 Waybar does not publish module geometry, so Switchyard asks the compositor.
@@ -1148,7 +1219,9 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | `~/.local/state/switchyard/logs/<task>.log` | Default log location. The previous run is kept as `<task>.log.1`. |
 | `~/.local/state/switchyard/logs/exec/<task>.<run>.log` | One log per `yard exec` run. |
 | `~/.local/state/switchyard/timers/<id>.log` | A watched timer's last run, from the journal. |
-| `~/.local/state/switchyard/hooks.log` | What `hooks.on_finish` and `hooks.on_missed` printed, run by run. |
+| `~/.local/state/switchyard/hooks.log` | What `hooks.on_finish`, `hooks.on_missed` and `hooks.on_probe` printed, run by run. |
+| `~/.local/state/switchyard/probes.json` | Where each probe stands: up or down since when, failures in a row, its last check. |
+| `~/.local/state/switchyard/probes.jsonl` | Every probe change, one JSON line each (`at`, `probe`, `label`, `status`, `reason`, `down_secs`). |
 | `~/.local/state/switchyard/inspection.json` | Inspection cache: per repo, the HEAD it was read at and per-month counts. Only with `[inspection]`. |
 | `$XDG_RUNTIME_DIR/switchyard/yard.sock` | Daemon socket (macOS: under `$TMPDIR`; Windows: `yard.port`, a localhost port and token). |
 | `$XDG_RUNTIME_DIR/switchyard/daemon.lock` | Held by the running daemon, so two started at once cannot both serve. |
@@ -1295,6 +1368,7 @@ A command run after every finished run; see Hooks:
 [hooks]
 on_finish = "~/.config/switchyard/bin/on-finish.sh"
 on_missed = "~/.config/switchyard/bin/on-missed.sh"   # a scheduled slot that did not happen
+on_probe = "~/.config/switchyard/bin/on-probe.sh"     # a probe went down or came back; see Probes
 ```
 
 Watched timers, one table each (Linux):
@@ -1427,7 +1501,8 @@ says so.
 Files in `~/.config/switchyard/tasks.d/` use the same format. A task there may
 set `dir` to any path, which is how you add tasks for repos you cannot commit
 to. If the same id is defined twice, an overlay replaces a script's or a repo's
-task and a script a repo's, and the board shows a note. Of two repos (or two
+task and a script a repo's, and the board shows a note. Only overlays
+hold `[probe.<id>]` tables; see Probes. Of two repos (or two
 scripts) the first by path keeps the id, and a problem names the file whose
 task is left out.
 
@@ -1552,6 +1627,11 @@ the tags with their counts. `inspect` takes a directory or a repo name and
 answers with that one row. `inspect_act` (`remove_worktrees` or
 `delete_branches`) answers once the action finishes, with its outcome or the
 reason it was refused. `{"cmd":"inspect_refresh"}` reads every repo again.
+The snapshot lists `probes`, each with `id`, `label`, `kind`, `target`,
+`status` (`unknown`, `up`, `down` or `held`), `since`, `reason`, `fails`
+(failures in a row), `fails_down` (how many make it down), `checked`, `ms`,
+`next`, `after` and `tags`.
+
 The snapshot carries `inspection: {"repos":n,"act":n,"tidy":n,"rev":n}`
 while Inspection is configured; a board refetches when `rev` moves, as it
 does for History. `Open` takes a `dir`, so the terminal and editor keys work

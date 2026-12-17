@@ -125,7 +125,12 @@ file it as a todo; read that hook before promising what a failure does.
 
 A systemd timer that already exists needs no task: a `[[timer]] unit =
 "<name>"` entry in the user's `config.toml` (ask first) puts its health on
-the board. Only work that needs judgment at that later time belongs to an
+the board. A check that something is up (a site, a port, a host, a script's
+verdict) is a probe, not a scheduled task: a `[probe.<id>]` table in a file
+in `tasks.d` with one of `http`, `tcp`, `ping` or `cmd` (and `every`,
+`fails`, `after`, `keyword`, `cert_days`). It records only changes, hands
+them to the user's `hooks.on_probe`, and `yard probes` shows where each
+stands. Only work that needs judgment at that later time belongs to an
 agent, and then the user starts it.
 
 ## Heavy commands: yard exec

@@ -42,6 +42,8 @@ usage: yard <command> [args]
                            [remote] it runs on a place, in Docker
   places [--json]          each place: up or down and why, its jobs, cores
                            and memory
+  probes [--json]          each probe ([probe.<id>] in tasks.d): up, down
+                           or held behind another, since when and why
   mark <id> [--commit sha] [--failed reason]
                            record a run done outside Switchyard (a deploy
                            by hand): ok at head or sha, or failed
@@ -103,6 +105,7 @@ fn dispatch(args: &[String]) -> Result<i32> {
         "exec" => cli::exec(rest),
         "where" => cli::where_(rest),
         "places" => cli::places(rest),
+        "probes" => cli::probes(rest),
         "status" => cli::status(),
         "history" => cli::history(rest),
         "inspect" | "inspection" => cli::inspect(rest),

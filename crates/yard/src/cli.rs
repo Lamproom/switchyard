@@ -609,6 +609,42 @@ fn without_marker(line: &[u8]) -> &[u8] {
 }
 
 /// `yard places [--json]`: each place with its state, jobs, cores and memory.
+/// `yard probes`: each probe, its state, since when and why. Exits 1 while
+/// one is down, so a script can ask.
+pub fn probes(rest: &[String]) -> Result<i32> {
+    use yard_core::probe::Status;
+    let snap = snapshot()?;
+    let down = snap.probes.iter().any(|p| p.status == Status::Down);
+    if rest.iter().any(|a| a == "--json") {
+        println!("{}", serde_json::to_string_pretty(&snap.probes)?);
+        return Ok(i32::from(down));
+    }
+    if snap.probes.is_empty() {
+        eprintln!("no probes: add a [probe.<id>] table to a file in {}", paths::tilde(&paths::overlay_dir()));
+        return Ok(0);
+    }
+    let p = Paint::new();
+    let w = snap.probes.iter().map(|pr| pr.id.len()).max().unwrap_or(4);
+    for pr in &snap.probes {
+        let for_ = yard_core::model::ago(snap.now - pr.since);
+        let (lamp, detail) = match pr.status {
+            Status::Up => (p.c("32", "●"), format!("up since {for_}{}", pr.ms.map(|m| format!(" · {m:.0} ms")).unwrap_or_default())),
+            Status::Down => (p.c("31", "●"), p.c("31", &format!("down since {for_}: {}", pr.reason))),
+            Status::Held => {
+                (p.c("33", "●"), format!("failing since {for_}, held behind {}: {}", pr.after.as_deref().unwrap_or("?"), pr.reason))
+            }
+            Status::Unknown => (p.c("90", "●"), "not checked yet".into()),
+        };
+        let failing = if pr.status == Status::Up && pr.fails > 0 {
+            p.c("33", &format!(" ({} of {} failures: {})", pr.fails, pr.fails_down, pr.reason))
+        } else {
+            String::new()
+        };
+        println!("{lamp} {:w$}  {detail}{failing}  {}", pr.id, p.c("90", &format!("{} {}", pr.kind, pr.target)), w = w);
+    }
+    Ok(i32::from(down))
+}
+
 pub fn places(rest: &[String]) -> Result<i32> {
     let snap = snapshot()?;
     if rest.iter().any(|a| a == "--json") {

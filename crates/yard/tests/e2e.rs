@@ -496,6 +496,77 @@ fn a_run_past_its_timeout_fails_saying_so() {
     assert!(String::from_utf8_lossy(&ls.stderr).contains("timeout \"soon\""), "{o:?} {ls:?}");
 }
 
+/// Probes record only changes: down once, held behind what they depend on,
+/// up again, each change told to `hooks.on_probe`.
+#[test]
+fn probes_say_when_something_goes_down_and_comes_back() {
+    let mut sb = Sandbox::new("probes");
+    sb.stop_daemon();
+    // A port nothing listens on yet.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    std::fs::write(
+        sb.root.join("config/tasks.d/probes.toml"),
+        format!(
+            "[probe.port]\ntcp = \"127.0.0.1:{port}\"\nevery = \"10s\"\nfails = 1\n\n\
+             [probe.behind]\ncmd = \"exit 3\"\nevery = \"10s\"\nfails = 2\nafter = \"port\"\n\n\
+             [probe.broken]\nping = \"a\"\ntcp = \"b:1\"\n"
+        ),
+    )
+    .unwrap();
+    let heard = sb.root.join("probes.txt");
+    let heard_s = heard.to_string_lossy().replace('\\', "/");
+    let hook = if cfg!(windows) {
+        format!("echo %YARD_PROBE% %YARD_STATUS% >> \"{heard_s}\"")
+    } else {
+        format!("echo \"$YARD_PROBE $YARD_STATUS\" >> '{heard_s}'")
+    };
+    let cfg = sb.root.join("config/config.toml");
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str(&format!("[hooks]\non_probe = {}\n", toml_str(&hook)));
+    std::fs::write(&cfg, text).unwrap();
+    sb.start();
+    let probes = |sb: &Sandbox| -> Value {
+        let o = sb.cmd().args(["probes", "--json"]).output().unwrap();
+        serde_json::from_slice(&o.stdout).unwrap_or(Value::Null)
+    };
+    let status = |v: &Value, id: &str| {
+        v.as_array()
+            .and_then(|a| a.iter().find(|p| p["id"] == id))
+            .map(|p| p["status"].as_str().unwrap_or("").to_string())
+            .unwrap_or_default()
+    };
+    let ls = sb.cmd().arg("ls").output().unwrap();
+    assert!(String::from_utf8_lossy(&ls.stderr).contains("probe \"broken\": needs exactly one of"), "{ls:?}");
+
+    // Down at its first failure; the one behind it fails twice and is held.
+    until("port down", 15, || status(&probes(&sb), "port") == "down");
+    until("behind held", 25, || status(&probes(&sb), "behind") == "held");
+    let o = sb.cmd().arg("probes").output().unwrap();
+    assert_eq!(o.status.code(), Some(1), "a probe is down: {o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("held behind port"), "{out}");
+
+    // Up again when the port answers. The one behind it, still failing, is
+    // news only now: down, after the port's own changes. Each change is told
+    // once.
+    let _listening = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    until("port up", 25, || status(&probes(&sb), "port") == "up");
+    until("behind down", 25, || status(&probes(&sb), "behind") == "down");
+    until("the hooks", 10, || std::fs::read_to_string(&heard).unwrap_or_default().lines().count() >= 3);
+    let lines: Vec<String> = std::fs::read_to_string(&heard).unwrap().lines().map(|l| l.trim().to_string()).collect();
+    assert_eq!(lines, ["port down", "port up", "behind down"]);
+    let changes = std::fs::read_to_string(sb.root.join("state/probes.jsonl")).unwrap();
+    assert_eq!(changes.lines().count(), 3, "{changes}");
+    assert!(changes.contains("\"down_secs\""), "{changes}");
+
+    // A restart neither says again that it is down nor forgets that it was.
+    sb.stop_daemon();
+    sb.start();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(status(&probes(&sb), "behind"), "down");
+    assert_eq!(std::fs::read_to_string(&heard).unwrap().lines().count(), 3);
+}
+
 /// Scheduled work may not lean on a person's broker grant: a scheduled run
 /// that broker refused says so, one started by hand does not, and each run
 /// knows what started it.

@@ -685,6 +685,9 @@ struct RawManifest {
     task: BTreeMap<String, RawTask>,
     /// For execs (see [`read_remote`]); checked here only to say what is wrong.
     remote: Option<toml::Value>,
+    /// Probes: only files in `tasks.d` may have them.
+    #[serde(default)]
+    probe: BTreeMap<String, crate::probe::RawProbe>,
 }
 
 fn toml_value_string(v: &toml::Value) -> String {
@@ -1147,6 +1150,8 @@ impl LastGood {
 
 pub struct Discovery {
     pub tasks: Vec<TaskDef>,
+    /// Every probe in `tasks.d`; an id defined twice keeps the last.
+    pub probes: Vec<crate::probe::ProbeDef>,
     pub problems: Vec<Problem>,
     /// Every file was read as it is and no task in one was left out: what is
     /// not in `tasks` does not exist.
@@ -1164,13 +1169,26 @@ pub fn discover(cfg: &Config, good: &mut LastGood) -> Discovery {
     let mut tasks: Vec<TaskDef> = vec![];
     let mut clean = true;
     let mut broken = vec![];
+    let mut probes: Vec<crate::probe::ProbeDef> = vec![];
     let mut manifest = |f: &Path, origin: Origin, problems: &mut Vec<Problem>| -> Vec<TaskDef> {
         let (raw, why) = good.read(f, |t| toml::from_str::<RawManifest>(t).map_err(|e| e.to_string().trim().to_string()));
         if let Some(message) = why {
             broken.push(f.to_path_buf());
             problems.push(Problem { file: paths::tilde(f), message });
         }
-        let Some(raw) = raw else { return vec![] };
+        let Some(mut raw) = raw else { return vec![] };
+        // A repo's manifest says how to build it, not what to watch on this
+        // machine: probes are the machine owner's, in tasks.d.
+        if origin == Origin::Overlay {
+            for (id, p) in std::mem::take(&mut raw.probe) {
+                if let Some(p) = crate::probe::resolve(&id, p, f, problems) {
+                    probes.retain(|o| o.id != p.id);
+                    probes.push(p);
+                }
+            }
+        } else if !raw.probe.is_empty() {
+            problems.push(Problem { file: paths::tilde(f), message: "probes belong in a file in tasks.d, not a repo's manifest".into() });
+        }
         let said = raw.task.len();
         let found = resolve_all(raw, f, origin, &log_dir, problems);
         clean &= found.len() == said;
@@ -1217,7 +1235,8 @@ pub fn discover(cfg: &Config, good: &mut LastGood) -> Discovery {
             push(t, &mut tasks, &mut problems);
         }
     }
-    Discovery { tasks, problems, clean: clean && broken.is_empty(), broken }
+    crate::probe::check_after(&mut probes, &mut problems);
+    Discovery { tasks, probes, problems, clean: clean && broken.is_empty(), broken }
 }
 
 #[cfg(test)]
