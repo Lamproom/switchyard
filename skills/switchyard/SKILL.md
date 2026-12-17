@@ -107,6 +107,15 @@ tonight" or "every morning", and the check needs no judgment:
    approve` to them. Overlays in `tasks.d/` need none. Tell the user what will
    run and when.
 
+Scheduled work may not need a person: no `broker exec --request` and no
+secret that needs a grant (a touch, a phone approval) in its steps, since
+nobody is there to give one. A scheduled run broker refuses fails with
+"needed a broker grant for NAME, and scheduled work may not use one". Use
+credentials that need nobody, or leave the job unscheduled and run it by
+hand. Likewise an exec inside a scheduled run only goes to places marked
+`unattended = true`; elsewhere it fails with "<place> needs an attended key:
+scheduled work may not use it".
+
 A failed run lights the user's bar and stays in History, and a slot that
 passed without a run marks the task overdue there (`overdue` in `yard ls
 --json`, outcome `missed` in `yard history`), so nobody has to look for it, and the user's `hooks.on_finish` (in `config.toml`, if set) may

@@ -120,6 +120,23 @@ fn hit(i: usize, line: &str, c: &regex::Captures, matcher: &str) -> ErrorHit {
 }
 
 /// Removes terminal color codes, which build tools print even into files.
+/// Whether a run's trigger (`YARD_TRIGGER`) means nobody started it.
+pub fn unattended_trigger(trigger: Option<&str>) -> bool {
+    matches!(trigger, Some("schedule" | "timer"))
+}
+
+/// The secrets a `broker exec` refused for want of a grant, from the
+/// `{"error":"no_grant","names":[...]}` line it prints: the last in `lines`.
+pub fn broker_no_grant(lines: &[&str]) -> Option<Vec<String>> {
+    lines.iter().rev().find_map(|l| {
+        let l = strip_ansi(l);
+        let at = l.find(r#"{"error":"no_grant""#)?;
+        let v: serde_json::Value = serde_json::from_str(l[at..].trim()).ok()?;
+        let names: Vec<String> = v.get("names")?.as_array()?.iter().filter_map(|n| Some(n.as_str()?.to_string())).collect();
+        (!names.is_empty()).then_some(names)
+    })
+}
+
 pub fn strip_ansi(s: &str) -> String {
     if !s.contains('\u{1b}') {
         return s.to_string();
@@ -246,5 +263,18 @@ mod tests {
         assert_eq!(off, 2);
         let h = find_first_error(sec, &[], None).unwrap();
         assert_eq!(h.text, "error: real");
+    }
+
+    #[test]
+    fn broker_refusal() {
+        let log = [
+            "fetching",
+            "\x1b[31m{\"error\":\"no_grant\",\"names\":[\"NAS_ROOT_SSH_KEY\",\"X\"],\"ask_human\":\"broker grant NAS_ROOT_SSH_KEY X --for 1h\"}\x1b[0m",
+            "error: could not reach rime",
+        ];
+        assert_eq!(broker_no_grant(&log), Some(vec!["NAS_ROOT_SSH_KEY".to_string(), "X".to_string()]));
+        assert_eq!(broker_no_grant(&["{\"error\":\"denied\",\"names\":[\"X\"]}", "no_grant"]), None);
+        assert!(unattended_trigger(Some("schedule")) && unattended_trigger(Some("timer")));
+        assert!(!unattended_trigger(Some("manual")) && !unattended_trigger(None));
     }
 }

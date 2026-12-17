@@ -466,6 +466,49 @@ fn one_off_runs_fire_survive_restarts_and_cancel() {
     assert!(!sb.cmd().args(["run", "good", "--at", "2001-01-01 00:00"]).output().unwrap().status.success());
 }
 
+/// Scheduled work may not lean on a person's broker grant: a scheduled run
+/// that broker refused says so, one started by hand does not, and each run
+/// knows what started it.
+#[test]
+#[cfg(unix)]
+fn a_scheduled_run_refused_a_grant_says_so() {
+    let sb = Sandbox::new("no-grant");
+    let work = sb.root.join("work").to_string_lossy().to_string();
+    std::fs::write(
+        sb.root.join("config/tasks.d/grant.toml"),
+        format!(
+            r#"
+[task.pull]
+dir = "{work}"
+notify = "never"
+steps = ["echo trigger=$YARD_TRIGGER; echo '{{\"error\":\"no_grant\",\"names\":[\"NAS_ROOT_SSH_KEY\"],\"ask_human\":\"broker grant NAS_ROOT_SSH_KEY --for 1h\"}}' >&2; exit 77"]
+"#
+        ),
+    )
+    .unwrap();
+    sb.cmd().arg("reload").output().unwrap();
+    let last = |sb: &Sandbox| {
+        let o = sb.cmd().args(["history", "pull", "--json"]).output().unwrap();
+        let h: Value = serde_json::from_slice(&o.stdout).unwrap();
+        h["records"].as_array().unwrap().last().cloned().unwrap_or(Value::Null)
+    };
+
+    sb.run("pull");
+    until("the run by hand", 30, || outcomes(&sb, "pull").len() == 1);
+    let r = last(&sb);
+    assert_eq!(r["trigger"], "manual", "{r}");
+    assert!(!r["message"].as_str().unwrap_or("").contains("grant"), "{r}");
+
+    book(&sb, "pull", "in 1s");
+    until("the scheduled run", 30, || outcomes(&sb, "pull").len() == 2);
+    let r = last(&sb);
+    assert_eq!(r["trigger"], "schedule", "{r}");
+    let message = r["message"].as_str().unwrap_or("");
+    assert!(message.contains("needed a broker grant for NAS_ROOT_SSH_KEY, and scheduled work may not use one"), "{r}");
+    let log = std::fs::read_to_string(sb.root.join("state/logs/pull.log")).unwrap_or_default();
+    assert!(log.contains("trigger=schedule"), "{log}");
+}
+
 #[test]
 fn watched_timers_name_what_they_cannot_find() {
     let sb = Sandbox::new("timers");
@@ -2186,6 +2229,12 @@ volumes = {{ roms = "/srv/roms" }}
     assert!(out.contains("first note") && out.contains("to-stderr"), "{out}");
     assert!(!out.contains("=====") && err.contains("===== image ====="), "{out}\n{err}");
     assert_eq!(std::fs::read_to_string(repo.join("tools/out/r.txt")).unwrap(), "result\n");
+
+    // An exec inside a scheduled run never takes a place reached with a
+    // person's key: none of these is marked `unattended`.
+    let o = sb.cmd().current_dir(repo.join("tools")).env("YARD_TRIGGER", "schedule").args(["exec", "--", "true"]).output().unwrap();
+    assert_ne!(o.status.code(), Some(0), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("frost needs an attended key: scheduled work may not use it"), "{o:?}");
 
     // What was changed and not committed is what the next run sees, and the
     // image is built once.

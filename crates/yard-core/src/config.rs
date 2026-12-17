@@ -72,6 +72,11 @@ pub struct PlaceConfig {
     /// (`nfs://host/path`), mounted read only.
     #[serde(default)]
     pub volumes: std::collections::BTreeMap<String, String>,
+    /// Scheduled work may run here: the way in needs no person (no broker
+    /// grant). Off by default, so a place reached with an attended key only
+    /// takes execs somebody is there for.
+    #[serde(default)]
+    pub unattended: bool,
 }
 
 fn default_ssh() -> Vec<String> {

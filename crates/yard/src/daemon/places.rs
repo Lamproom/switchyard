@@ -145,8 +145,10 @@ impl Daemon {
     }
 
     /// Where an exec may run: None for here as always; the lanes it may take
-    /// when its repo has a `[remote]` table, or `--on` names a place.
-    pub(super) fn placement(&self, from: &ExecFrom, dir: &Path, on: Option<&str>) -> Result<Option<Placement>, String> {
+    /// when its repo has a `[remote]` table, or `--on` names a place. An
+    /// `unattended` exec (inside a scheduled run) only takes places marked
+    /// `unattended`: the rest are reached with a person's grant.
+    pub(super) fn placement(&self, from: &ExecFrom, dir: &Path, on: Option<&str>, unattended: bool) -> Result<Option<Placement>, String> {
         let file =
             || from.root.as_ref().map(|r| paths::tilde(&r.join(manifest::MANIFEST_NAME))).unwrap_or_else(|| manifest::MANIFEST_NAME.into());
         let remote = match (&from.remote, on) {
@@ -187,7 +189,9 @@ impl Daemon {
                 skipped.push(format!("{n}: no such place"));
                 continue;
             };
-            if let Some(v) = remote.volumes.iter().find(|v| !p.volumes.contains_key(*v)) {
+            if unattended && !p.unattended {
+                skipped.push(format!("{n} needs an attended key: scheduled work may not use it"));
+            } else if let Some(v) = remote.volumes.iter().find(|v| !p.volumes.contains_key(*v)) {
                 skipped.push(format!("{n}: no volume {v}"));
             } else if remote.gpu && p.gpu.is_none() {
                 skipped.push(format!("{n}: no gpu"));

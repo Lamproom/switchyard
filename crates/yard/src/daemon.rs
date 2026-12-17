@@ -2047,6 +2047,8 @@ impl Daemon {
         env.insert("YARD_RUN".into(), rec.id.to_string());
         env.insert("YARD_SCRATCH".into(), paths::runs_dir().join(format!("{}.scratch", rec.id)).to_string_lossy().to_string());
         env.insert("YARD_LOG".into(), def.log.to_string_lossy().to_string());
+        // What started it, so an exec inside a scheduled run is known as one.
+        env.insert("YARD_TRIGGER".into(), self.trigger_of(def).into());
         if let (Some(place), None) = (&def.place, &rec.place) {
             // A job that could have run on a place finds its volumes here.
             for v in &place.remote.volumes {
@@ -2225,7 +2227,8 @@ impl Daemon {
         // even when the same command is already queued from another worktree,
         // folder or session: that one's output is not this caller's. A copy
         // takes the first number free, so History keeps one strip per copy.
-        let place = match self.placement(&from, &dir, on.as_deref()) {
+        let unattended = yard_core::errors::unattended_trigger(env.get("YARD_TRIGGER").map(String::as_str));
+        let place = match self.placement(&from, &dir, on.as_deref(), unattended) {
             Ok(p) => p,
             Err(e) => return Reply::err(e),
         };
@@ -2432,6 +2435,14 @@ impl Daemon {
         } else {
             format!("exit {code}")
         };
+        // Scheduled work may not lean on a person's broker grant: when one
+        // was missing, that is the reason, whatever the exit said.
+        let message = match yard_core::errors::broker_no_grant(section) {
+            Some(names) if yard_core::errors::unattended_trigger(Some(self.trigger_of(def))) => {
+                format!("{message}: needed a broker grant for {}, and scheduled work may not use one", names.join(", "))
+            }
+            _ => message,
+        };
         let message = if oom && code < 128 && !message.starts_with("killed") {
             format!("{message}, after a process in it hit the {cap}")
         } else {
@@ -2471,6 +2482,23 @@ impl Daemon {
         if def.notify != NotifyMode::Never {
             let body = if body.is_empty() { message } else { format!("{message}\n{body}") };
             sys::notify(&format!("{} failed", def.label), &body, "critical");
+        }
+    }
+
+    /// What started a task's run, as `YARD_TRIGGER` says it: its schedule,
+    /// or by hand. An exec says what its caller's run was started by.
+    fn trigger_of(&self, def: &TaskDef) -> &str {
+        if def.origin == manifest::Origin::Exec {
+            return match def.env.get("YARD_TRIGGER").map(String::as_str) {
+                Some("schedule") => "schedule",
+                Some("timer") => "timer",
+                _ => "manual",
+            };
+        }
+        if self.rt.get(&def.id).and_then(|r| r.meta.as_ref()).is_some_and(|m| m.scheduled) {
+            "schedule"
+        } else {
+            "manual"
         }
     }
 

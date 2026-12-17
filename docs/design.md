@@ -723,6 +723,7 @@ mem = "48G"
 max_jobs = 6
 gpu = "nvidia"                     # optional: what `gpu = true` jobs need
 volumes = { roms = "nfs://192.168.1.51/mnt/tank/roms" }
+unattended = false                 # default: scheduled work may not use it
 
 [[place]]
 name = "tank"
@@ -743,6 +744,16 @@ is a name the place maps to something it can mount read only: a path on it,
 or `nfs://host/path[?options]`, an NFS export Docker mounts itself (a named
 volume `yard-<name>-<hash>` of the local driver, `ro` added to the options),
 so no host needs its own mounts.
+
+**Scheduled work never waits on a person.** A place reached through a key
+that needs someone's approval (a broker grant, a touch) is no place for work
+nobody started. An exec whose caller was started by a schedule (its
+`YARD_TRIGGER`, inherited from the task's run, is `schedule` or `timer`) only
+takes places marked `unattended = true`; the others are skipped with "frost
+needs an attended key: scheduled work may not use it", and with none left
+the exec fails at once rather than waiting. Mark a place `unattended` only
+when its `ssh` works with nobody there. Work on a timetable that needs
+another machine belongs on that machine.
 
 ### What a repo opts in with
 
@@ -1222,6 +1233,7 @@ mem = "24G"                       # default: half of Docker's memory
 max_jobs = 3
 gpu = "nvidia"                    # optional: it can take `gpu = true` jobs
 volumes = { roms = "nfs://192.168.1.51/mnt/tank/roms" }   # name -> path or nfs://
+unattended = false                # true: scheduled work may run here (its ssh needs nobody)
 
 [here]
 volumes = { roms = "~/roms" }     # the same names, for jobs that spill here
@@ -1346,7 +1358,9 @@ gpu = false
 ```
 
 Commands may use `{param}` placeholders and these environment variables:
-`YARD_TASK`, `YARD_RUN`, `YARD_SCRATCH` (shared by both phases), `YARD_LOG`.
+`YARD_TASK`, `YARD_RUN`, `YARD_SCRATCH` (shared by both phases), `YARD_LOG`,
+`YARD_TRIGGER` (`schedule` for a `schedule` or `--at` run, else `manual`; an
+exec gets its caller's).
 
 `[defaults]` passes every key on to the file's tasks except `pin`, `schedule`
 and `target`, which belong to one task each: a shared time would start the
@@ -1417,6 +1431,13 @@ Built-in matchers find the first real error after the last run marker:
 `python` (tracebacks) and `generic` (`error:`, `fatal:`). A matcher can supply
 a file and line, which the board's "open in editor" uses. Godot `res://` paths
 resolve against the task directory.
+
+A scheduled run (`YARD_TRIGGER` `schedule` or `timer`) whose failing output
+holds broker's refusal, `{"error":"no_grant","names":[...]}`, says so in its
+message: "exited with 77: needed a broker grant for NAS_KEY, and scheduled
+work may not use one". Scheduled work uses credentials that need no person;
+a run by hand that is refused says only how it exited, since its starter is
+there to grant it.
 
 ## Ordering
 
