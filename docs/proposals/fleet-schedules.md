@@ -1,8 +1,8 @@
 # Proposal: schedules and monitoring across machines
 
 Status: proposed 2026-12-16, revised the same day with Nate's answers. Every
-question is answered (see Decided at the end). Step 1 of the build order is
-done and step 2 is built but for links (2026-12-16); the rest is not built.
+question is answered (see Decided at the end). Steps 1 and 2 of the build
+order are done (2026-12-16); the rest is not built.
 
 Scheduled jobs and monitors are spread over four schedulers today: Switchyard
 on the desktop, TrueNAS cron on rime, Uptime Kuma on rime, and systemd timers
@@ -461,13 +461,17 @@ in for what it covers, then the old thing is deleted.
    starts about 2027-01-30). While rime is down the desktop posts its alarms
    straight to Discord through its own webhook ("Frosty", the one plos-drift
    already used), kept as broker's public `DISCORD_FROSTY_WEBHOOK`.
-2. **The daemon as a peer.** Built 2026-12-16 except links: headless system
-   scope (`c2937e9`), `timeout` (`de07fa4`), `on_missed` (`34920d7`), the
-   musl release archive (`f4f6520`), probes with `hooks.on_probe`
-   (`0a7009e`), container tasks with `image` (`6ecc6ae`) and the read-only
-   summary, `[summary]` and `yard summary` (`27c4b0e`). Still to build:
-   links (`yard link`, `yard link --attended`, `[[peer]]`), which step 7
-   puts to use.
+2. **The daemon as a peer.** Done 2026-12-16: headless system scope
+   (`c2937e9`), `timeout` (`de07fa4`), `on_missed` (`34920d7`), the musl
+   release archive (`f4f6520`), probes with `hooks.on_probe` (`0a7009e`),
+   container tasks with `image` (`6ecc6ae`), the read-only summary
+   (`27c4b0e`), and links: `yard link` and `--attended` (`139d253`),
+   `[[peer]]` with History copied (`4ebaf92`), a peer's tasks run, stopped
+   and acknowledged over the attended link (`18bdb62`), and hooks for a
+   peer's runs with `hooks = true` (`5e0e2af`; dot-files' `on-finish.sh`
+   leaves their Discord posts to the peer). Still owed by later steps: the
+   boards' swarm view (step 7) and exec through peers (step 8). Released
+   together once step 2 is whole.
 3. **hoarfrost's peer.** It runs nothing today, so nothing can break. Its
    probes of rime's apps, Internet and the plos box go live here.
 4. **rime's peer, and Kuma goes: build, swap, delete.**
