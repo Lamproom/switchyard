@@ -544,7 +544,7 @@ pub fn cache_key(root: &Path) -> String {
 
 /// The main checkout of the repository `root` is in, a worktree's included:
 /// the folder that holds its shared `.git`. None for a bare one.
-fn main_root(root: &Path) -> Option<PathBuf> {
+pub fn main_root(root: &Path) -> Option<PathBuf> {
     let common = git_common(root);
     if common.file_name().is_some_and(|n| n == ".git") {
         common.parent().map(Path::to_path_buf)

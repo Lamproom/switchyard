@@ -33,8 +33,10 @@ pub struct ExecFrom {
 impl ExecFrom {
     pub fn of(dir: &Path) -> ExecFrom {
         let root = sys::git_root(dir);
-        let at = root.as_deref().unwrap_or(dir);
-        let repo = at.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "root".into());
+        let repo = match &root {
+            Some(r) => sys::repo_name(r),
+            None => dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "root".into()),
+        };
         let remote = match &root {
             Some(r) => manifest::read_remote(r),
             None => Ok(None),

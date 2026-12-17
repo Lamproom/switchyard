@@ -764,10 +764,12 @@ the run starts.
 Each exec is a task of its own while it is queued or building: heavy, tagged
 `exec`, with the memory cap it asks for (below), `notify = "never"`, and
 the id `exec.<repo>.<what>`, where `<repo>` is the git repository's folder
-(the directory's name outside one) and `<what>` the program and its first
-argument that isn't a flag ("make test", "cargo build"), and the next one too
-when that first one only leads to it ("npm run lint"); a shell's `-c` script
-is named by its own first words. It shows on the board while it waits or
+(its main checkout's, so a run from a linked worktree such as T3's
+`t3-<hash>` ones is named for the repository; the directory's name outside
+one) and `<what>` the program and its first argument that isn't a flag
+("make test", "cargo build"), and the next one too when that first one only
+leads to it ("npm run lint"); a shell's `-c` script is named by its own first
+words. It shows on the board while it waits or
 runs, leaves when it ends, and its runs share one History strip, log copies
 included. Every `yard exec` gets a run of its own, with its own log, output
 and exit code: the same command asked for while one is still queued or

@@ -173,8 +173,16 @@ pub fn git_info(dir: &Path) -> Option<GitInfo> {
     Some(g)
 }
 
-/// The name of the repository `dir` is in (its top folder's name), or `dir`'s
-/// own name outside one.
+/// The name of the repository whose checkout `root` is: the main checkout's
+/// folder, so a linked worktree (T3 names its own `t3-<hash>`) answers with
+/// the repository's name, or `root`'s own name when there is no main
+/// checkout to find.
+pub fn repo_name(root: &Path) -> String {
+    let main = crate::remote::main_root(root);
+    let at = main.as_deref().unwrap_or(root);
+    at.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "root".into())
+}
+
 /// The git repository `dir` is in: its top folder.
 pub fn git_root(dir: &Path) -> Option<PathBuf> {
     Command::new("git")
@@ -366,5 +374,20 @@ mod tests {
         let m = meminfo();
         assert!(m.total > 0);
         assert!(m.available <= m.total);
+    }
+
+    #[test]
+    fn a_worktree_is_named_by_its_repository() {
+        let d = std::env::temp_dir().join(format!("yard-repo-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let main = d.join("kepler");
+        std::fs::create_dir_all(main.join(".git/worktrees/t3-8db853b5")).unwrap();
+        std::fs::write(main.join(".git/worktrees/t3-8db853b5/commondir"), "../..\n").unwrap();
+        let wt = d.join("t3-8db853b5");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", main.join(".git/worktrees/t3-8db853b5").display())).unwrap();
+        assert_eq!(repo_name(&main), "kepler");
+        assert_eq!(repo_name(&wt), "kepler");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
