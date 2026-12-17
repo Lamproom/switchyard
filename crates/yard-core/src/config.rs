@@ -384,11 +384,23 @@ pub struct MainlineConfig {
     pub share_cores: f32,
     /// Most jobs on the line at once.
     pub max_jobs: usize,
+    /// Give every place a card and a track on the main line, idle ones
+    /// too. Off: a place shows only while it has jobs, is down, or ran
+    /// anything in the last hour.
+    pub show_idle_places: bool,
 }
 
 impl Default for MainlineConfig {
     fn default() -> Self {
-        MainlineConfig { min_free: "8G".into(), mem: "16G".into(), idle_cpu: true, nice: 19, share_cores: 4.0, max_jobs: 3 }
+        MainlineConfig {
+            min_free: "8G".into(),
+            mem: "16G".into(),
+            idle_cpu: true,
+            nice: 19,
+            share_cores: 4.0,
+            max_jobs: 3,
+            show_idle_places: false,
+        }
     }
 }
 

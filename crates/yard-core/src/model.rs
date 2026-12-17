@@ -374,6 +374,10 @@ pub struct MainlineView {
     /// Here can take no more now, as the scheduler last found it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub full: bool,
+    /// Every place gets a card and a track, idle ones too
+    /// (`mainline.show_idle_places`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub show_idle_places: bool,
     /// For each queued job while places are configured: the lanes it may
     /// use and why it waits.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]

@@ -779,7 +779,7 @@ fn depots(p: &mut Plan, m: &MainlineView, tasks: &[TaskView], places: &[PlaceVie
             retry_in: pl.until.map(|u| (u - now).max(0.0)),
         });
         let busy = !run.is_empty() || pl.is_some_and(|pl| !pl.jobs.is_empty());
-        if !here && down.is_none() && !busy && wait.is_empty() && recent.is_empty() {
+        if !here && !m.show_idle_places && down.is_none() && !busy && wait.is_empty() && recent.is_empty() {
             continue;
         }
         let full = if here { m.full } else { pl.is_some_and(|pl| pl.full) };
@@ -1284,6 +1284,25 @@ mod tests {
         // Rime ran within the hour, so it keeps its depot.
         assert_eq!(p.depots[1].name, "rime");
         assert!(p.depots[1].jobs.is_empty() && p.depots[1].lamp == Lamp::Idle);
+    }
+
+    #[test]
+    fn idle_places_show_when_asked() {
+        let (mut m, tasks, places) = trouble();
+        let names = |m: &MainlineView| {
+            let p = plan(m, &tasks, &places, 10_000.0);
+            let depots: Vec<String> = p.depots.iter().map(|d| d.name.clone()).collect();
+            let tracks: Vec<String> = p.tracks.iter().map(|t| t.name.clone()).collect();
+            (depots, tracks)
+        };
+        assert_eq!(names(&m).0, ["hoarfrost", "rime", "here"]);
+        m.show_idle_places = true;
+        let (depots, tracks) = names(&m);
+        assert_eq!(depots, ["hoarfrost", "rime", "quiet", "here"]);
+        assert_eq!(tracks, depots);
+        let p = plan(&m, &tasks, &places, 10_000.0);
+        let quiet = &p.depots[2];
+        assert!(quiet.jobs.is_empty() && quiet.lamp == Lamp::Idle && quiet.down.is_none());
     }
 
     #[test]

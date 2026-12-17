@@ -279,7 +279,8 @@ is exactly as above:
 
 - **Train: depots.** One small card per place, then one for here (always
   shown). A place has a card while it has jobs, is down, or ran anything in
-  the last hour. Each card lists its running jobs (name, repo, elapsed, a
+  the last hour; `[mainline] show_idle_places = true` gives every place one,
+  and its track, all the time. Each card lists its running jobs (name, repo, elapsed, a
   thin bar against the usual time) and then the jobs waiting for it ("next",
   "#2 · 4:12"; two at most, then "+N waiting"), a load meter in its corner
   (its jobs against `max_jobs`, or on a place their cores against `cores`,
@@ -1087,7 +1088,7 @@ down: CPUs and memory, and the containers it has.
   down within the hour. A machine with `[serve]` also has `serve`: its
   served lane in the same shape, with `volumes`, `gpu` and `from` (which
   machine and run each job came from), which is what its peers read.
-  `mainline` adds here's `max_jobs` and `full`, and
+  `mainline` adds here's `max_jobs` and `full`, `show_idle_places`, and
   `waits`: for each queued job, the lanes it may take and what each said on
   the last scheduling pass ("hoarfrost full", "rime down (no_grant:
   NAS_KEY)").
@@ -1583,6 +1584,7 @@ idle_cpu = true       # CPUWeight=idle for heavy builds
 nice = 19
 share_cores = 4       # builds share the line while together under this many cores; 0: one at a time
 max_jobs = 3          # most builds on the line at once
+show_idle_places = false  # true: every place keeps its card and track while idle
 
 [board]
 width = 640

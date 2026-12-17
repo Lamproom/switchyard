@@ -3766,6 +3766,7 @@ impl Daemon {
                 .collect(),
             recent: self.line_runs.iter().filter(|r| r.ended >= t - yard_core::line::WINDOW_SECS).cloned().collect(),
             max_jobs: self.cfg.mainline.max_jobs,
+            show_idle_places: self.cfg.mainline.show_idle_places,
             full: self.mainline.len() >= self.cfg.mainline.max_jobs.max(1) || (!self.queue.is_empty() && self.full.contains(HERE)),
             waits: if self.places.is_empty() && self.serve.is_none() {
                 BTreeMap::new()
