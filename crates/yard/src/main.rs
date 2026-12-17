@@ -79,8 +79,12 @@ usage: yard <command> [args]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(unix)]
-    if args.first().map(String::as_str) != Some("daemon") {
-        // Behave like a normal CLI when piped into `head`.
+    if !matches!(args.first().map(String::as_str), Some("daemon" | "__build" | "__launch")) {
+        // Behave like a normal CLI when piped into `head`. Not the daemon or
+        // a runner: a runner writes to links and containers that may be gone
+        // (a place's ssh that refused at once), and SIGPIPE would kill it
+        // before it hands its result over. What they spawn starts with the
+        // default again.
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
         }
