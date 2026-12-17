@@ -205,7 +205,9 @@ port.
   one through the phone, or the one registered at the desk). A board shows
   the whole swarm at all times; its run, stop and acknowledge buttons on
   another machine's tiles work while that grant is live and say "needs a
-  grant" otherwise. A `confirm` guard still needs its confirmation too.
+  grant" otherwise, until step 8 moves the key to the public tier behind
+  the peer's container guard. A `confirm` guard still needs its
+  confirmation too.
 - Each peer mirrors the others' History, so any board shows the swarm and
   any peer can answer for the others while one is away. Task ids are
   `<machine>.<id>` on the boards (`rime.daily-report`).
@@ -245,9 +247,27 @@ desktop picks the place from the peers' live capacity, read over the
 ordinary links, instead of polling Docker. The guard comes for free, because
 the peer only accepts its own verbs.
 
-Arbitrary commands in Docker are root on the box, so exec stays attended,
-behind `YARD_SSH_KEY` (private tier, as now). Unattended work that needs
-another machine's cores is a task scheduled on that machine.
+Arbitrary Docker options are root on the box, so the peer, not the
+requester, builds every `docker run` and `docker build`, and refuses
+anything that reaches the host:
+
+- no `--privileged`, added capabilities, devices, or host network, PID or
+  IPC namespaces, and `no-new-privileges` on every container;
+- no Docker socket, and no host path but the job's own work tree, its
+  caches and the volumes named in the peer's own config (never the
+  requester's);
+- builds get no BuildKit entitlements (`network.host`,
+  `security.insecure`);
+- the `yard` user's `sudo` narrows to `yard link` and `yard link
+  --attended`: the peer runs Docker itself, so nothing else needs it.
+
+With the guard holding, the worst a stolen key does is run jobs and fill
+the work dataset, whether or not anyone is at the desk. A YubiKey touch on
+a grant that is live most of the day protected little more and stalled
+every place after each reboot (2026-12-16), so `YARD_SSH_KEY` moves to
+broker's public tier and both places become `unattended = true` in the
+same step. Nate treats the machines as one machine: Switchyard limits what
+a key can do, not when it can be used.
 
 ### Probes: uptime checks as their own kind
 
@@ -393,7 +413,7 @@ it, scoped to its job. Broker's private tier is for attended work.
 |---|---|---|
 | `YARD_LINK_KEY` (new) | broker, public tier: the desktop's links need no touch | `yard link`: state, History and logs, read-only |
 | NAS link keys (new) | rime's and hoarfrost's pools | the same, between the boxes |
-| `YARD_SSH_KEY` | broker, private tier, as now (granted with either YubiKey) | `yard link --attended`: run, stop, acknowledge and exec on another machine |
+| `YARD_SSH_KEY` | broker, private tier until step 8's container guard holds, then public tier | `yard link --attended`: run, stop, acknowledge and exec on another machine |
 | UniFi login | rime, the Wi-Fi guard's `config.json`, as now | the exposure probe's reads |
 | Discord webhook, batcher token | each peer's pool, mode 600 | posting alerts |
 | Watchdog token (new) | each NAS pool | its own heartbeat |
@@ -507,7 +527,13 @@ in for what it covers, then the old thing is deleted.
    hoarfrost; the swarm on the board; Waybill alarms for every machine;
    frosty.house reads rime's summary.
 8. **Dispatch through peers.** Exec over the attended link, retiring the
-   shell-line place driver.
+   shell-line place driver. The peer's container guard (see Dispatch
+   through peers) is part of this step, each refusal tested by a job that
+   asks for it. Once it holds on both boxes, in one change: `YARD_SSH_KEY`
+   to broker's public tier, `unattended = true` on both `[[place]]`
+   entries, the `yard` user's `sudo` narrowed to the link verbs, and the
+   boards' "needs a grant" state removed. Until then the key stays private
+   and needs its grant.
 9. **Paperwork.** The homelab skill (cron and Kuma sections), `health.py`,
    the global rule that NAS jobs stay on TrueNAS cron with `run-logged.py`,
    and this repo's non-goals ("not a system monitor", "runs things on this
@@ -518,6 +544,11 @@ in for what it covers, then the old thing is deleted.
 - **A root daemon on the NAS.** The trust is today's (cron runs as root from
   the pool), but more code. Link keys only read; control and exec need the
   attended key.
+- **The attended key goes no-touch (step 8).** Any process on the desktop
+  can then run jobs on rime and hoarfrost. The container guard is what
+  keeps that short of root on the NAS, so a hole in it is a hole in the
+  box: it is tested refusal by refusal, and a new Docker option is refused
+  until the guard knows it.
 - **The link key is public tier.** Any process on the desktop can read every
   machine's History and logs. Jobs already must not print secrets; a log
   that does is now readable from the desktop without a touch.
@@ -543,7 +574,8 @@ in for what it covers, then the old thing is deleted.
 | Question | Answer |
 |---|---|
 | Engine on the NAS boxes | Switchyard on each machine, as peers (master-master), not outposts reporting to the desktop |
-| Board control | from any board, on the key Nate already grants with either YubiKey (`YARD_SSH_KEY`) |
+| Board control | from any board, on `YARD_SSH_KEY`: granted with either YubiKey until step 8, no touch after |
+| Exec and control without a touch | yes, once the peer's container guard holds (step 8): the machines are one machine to Nate, so Switchyard limits what a key can do rather than when; a grant live most of the day added friction, not safety |
 | Alerts | Discord `#alerts` through the batcher, and Waybill alarms: Discord notifies, Waybill keeps it from being forgotten |
 | Desktop key in broker's public tier | yes, read-only |
 | Watchdog | its own small Worker beside the guard, its route spared by the killed redirect |
