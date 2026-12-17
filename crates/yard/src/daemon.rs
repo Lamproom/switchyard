@@ -1107,6 +1107,9 @@ impl Daemon {
     // ----------------------------------------------------------- requests
 
     fn handle(&mut self, req: Request, mut stream: Stream, conn: u64, from: Option<ExecFrom>) {
+        if self.send_to_peer(&req, &mut stream) {
+            return;
+        }
         let reply = match req {
             Request::Ping => Reply::msg(format!("switchyard {}", env!("CARGO_PKG_VERSION"))),
             Request::Snapshot => Reply { ok: true, snapshot: Some(Box::new(self.snapshot())), ..Default::default() },

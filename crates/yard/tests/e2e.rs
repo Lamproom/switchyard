@@ -708,6 +708,33 @@ fn a_peer_is_linked_copied_lost_and_found_again() {
     // Nothing copied twice.
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(peer(&a)["runs"].as_u64(), Some(2));
+
+    // Its tasks run from here only over an attended link, which needs a grant.
+    let run_good = |a: &Sandbox| a.cmd().args(["run", "bee.good"]).output().unwrap();
+    let o = run_good(&a);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("only read from here"), "{o:?}");
+    let refused = a.root.join("no-grant");
+    std::fs::write(
+        &refused,
+        "#!/bin/sh\necho '{\"error\":\"no_grant\",\"names\":[\"YARD_SSH_KEY\"],\"ask_human\":\"broker grant YARD_SSH_KEY --for 1h\"}' >&2\nexit 77\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&refused, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let with_attended = |cmd: &Path| {
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        let text = text.split("attended = ").next().unwrap().trim_end().to_string();
+        std::fs::write(&cfg, format!("{text}\nattended = [{}]\n", toml_str(&cmd.to_string_lossy()))).unwrap();
+        a.cmd().arg("reload").output().unwrap();
+    };
+    with_attended(&refused);
+    let o = run_good(&a);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("bee: needs a grant for YARD_SSH_KEY"), "{o:?}");
+    with_attended(&fake);
+    let o = run_good(&a);
+    assert!(o.status.success(), "{o:?}");
+    until("good ran again on bee", 20, || outcomes(&b, "good").len() == 2);
+    assert!(a.cmd().args(["ack", "bee.bad"]).output().unwrap().status.success());
+    until("bad acknowledged on bee", 10, || b.task("bad")["phase"] != "failed");
 }
 
 /// Probes record only changes: down once, held behind what they depend on,

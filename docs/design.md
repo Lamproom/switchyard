@@ -1138,6 +1138,16 @@ attended = ["broker", "exec", "YARD_SSH_KEY", "--", "yard-ssh"]  # optional: con
   stays away. Its last summary stays, so a board shows what it last knew.
 - **Changes.** A peer whose table changed is dialed again; a removed one is
   hung up on.
+- **Acting.** `run`, `run_at`, `stop` and `ack` with an id `<peer>.<id>`
+  (`yard run rime.daily-report`, `yard ack rime.daily-report`) go to that
+  peer when no task here has that id. They travel over a fresh attended
+  link, dialed with the peer's `attended` command for that one request and
+  closed after the answer, which comes back as if the task were here. A
+  guard is the peer's: `--confirm rime.daily-report` reaches it as
+  `daily-report`. Without `attended` the answer is that the peer is only
+  read from here; when the command's key needs a broker grant nobody gave,
+  "rime: needs a grant for YARD_SSH_KEY". Nothing here starts a peer's
+  task on its own: schedules run where they are written.
 
 The snapshot lists `peers`, each with `name`, `host`, `state`
 (`connecting`, `up` or `down`), `since`, `reason`, `attended` (whether an

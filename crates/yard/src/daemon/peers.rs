@@ -310,3 +310,94 @@ fn append_mirror(name: &str, recs: &[RunRecord]) -> usize {
     crate::runlog::keep_small(&path);
     mirror_count(name)
 }
+
+/// A peer's task named here (`rime.daily-report`): which peer, and the
+/// request as that peer knows it.
+fn for_peer(peers: &[Peer], req: &Request) -> Option<(PeerConfig, Request)> {
+    let id = match req {
+        Request::Run { id, .. } | Request::RunAt { id, .. } | Request::Stop { id, .. } => id,
+        Request::Ack { id: Some(id), .. } => id,
+        _ => return None,
+    };
+    let p = peers.iter().find(|p| id.strip_prefix(&p.cfg.name).is_some_and(|rest| rest.starts_with('.')))?;
+    let theirs = |s: &str| s.strip_prefix(&format!("{}.", p.cfg.name)).unwrap_or(s).to_string();
+    let mut req = req.clone();
+    match &mut req {
+        Request::Run { id, confirm, .. } | Request::RunAt { id, confirm, .. } | Request::Stop { id, confirm } => {
+            *id = theirs(id);
+            *confirm = confirm.as_deref().map(theirs);
+        }
+        Request::Ack { id: Some(id), .. } => *id = theirs(id),
+        _ => {}
+    }
+    Some((p.cfg.clone(), req))
+}
+
+impl Daemon {
+    /// Sends a request about a peer's task over its attended link and hands
+    /// the answer back; false when the request is not about a peer's task. A
+    /// task of this machine's own keeps its id, dots and all.
+    pub(super) fn send_to_peer(&self, req: &Request, stream: &mut Stream) -> bool {
+        let id_here = match req {
+            Request::Run { id, .. } | Request::RunAt { id, .. } | Request::Stop { id, .. } | Request::Ack { id: Some(id), .. } => id,
+            _ => return false,
+        };
+        if self.def(id_here).is_some() || self.rt.contains_key(id_here) {
+            return false;
+        }
+        let Some((cfg, theirs)) = for_peer(&self.peers, req) else { return false };
+        let Some(attended) = cfg.attended.clone() else {
+            write_reply(
+                stream,
+                Reply::err(format!(
+                    "{} is only read from here: give its [[peer]] an attended command to run, stop or acknowledge its tasks",
+                    cfg.name
+                )),
+            );
+            return true;
+        };
+        let Ok(mut stream) = stream.try_clone() else { return true };
+        std::thread::spawn(move || {
+            let reply = attended_request(&cfg, &attended, &theirs).unwrap_or_else(|why| Reply::err(format!("{}: {why}", cfg.name)));
+            write_reply(&mut stream, reply);
+        });
+        true
+    }
+}
+
+/// How long an attended request may take, ssh and all.
+const ATTENDED_WAIT: Duration = Duration::from_secs(30);
+
+/// One request over a fresh attended link: dial, ask, read the one answer,
+/// hang up.
+fn attended_request(cfg: &PeerConfig, attended: &[String], req: &Request) -> Result<Reply, String> {
+    let mut child = link_command(attended, &cfg.host, &cfg.yard, true)
+        .spawn()
+        .map_err(|e| format!("could not run {}: {e}", attended.first().map(String::as_str).unwrap_or("ssh")))?;
+    let (Some(mut stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
+        return Err("no pipes to ssh".into());
+    };
+    let err = std::thread::spawn(move || BufReader::new(stderr).lines().map_while(Result::ok).collect::<Vec<String>>());
+    let (tx, rx) = channel::<Option<String>>();
+    std::thread::spawn(move || {
+        let line = BufReader::new(stdout).lines().map_while(Result::ok).find(|l| !l.trim().is_empty());
+        let _ = tx.send(line);
+    });
+    let line = serde_json::to_string(req).unwrap_or_default();
+    let _ = stdin.write_all(line.as_bytes()).and_then(|()| stdin.write_all(b"\n")).and_then(|()| stdin.flush());
+    let got = rx.recv_timeout(ATTENDED_WAIT);
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    let said = err.join().unwrap_or_default();
+    match got {
+        Ok(Some(l)) => serde_json::from_str::<Reply>(&l).map_err(|e| format!("answered something else ({e})")),
+        Ok(None) | Err(_) => {
+            let lines: Vec<&str> = said.iter().map(String::as_str).collect();
+            if let Some(names) = yard_core::errors::broker_no_grant(&lines) {
+                return Err(format!("needs a grant for {}: broker grant {} (or approve the request)", names.join(", "), names.join(" ")));
+            }
+            Err(said.last().cloned().filter(|l| !l.is_empty()).unwrap_or_else(|| "the attended link gave no answer".into()))
+        }
+    }
+}
