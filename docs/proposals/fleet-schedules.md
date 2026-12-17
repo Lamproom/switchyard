@@ -550,6 +550,21 @@ in for what it covers, then the old thing is deleted.
 6. **The watchdog.** The `watchdog` Worker in twinspear-internal, its route
    spared by the killed redirect; heartbeats from both NAS peers and the
    Workers' beats.
+
+   Done 2026-12-16: `watchdog.twinspear.com` (twinspear-internal `51bc38e`),
+   let through the catch-all and the killed redirect (`1b79fcd`). Each NAS
+   peer beats every 5 minutes from `tasks.d/watchdog.toml` (notes
+   `7d010d0`) with its own token, the Worker secret `BEAT_TOKEN_<BOX>` and
+   the box's root-600 `secrets/watchdog-token`, made in one step so it was
+   never shown. The edge guard, the dashboard's hourly pull, DET-33
+   telemetry and the ElvUI bot beat after every run through a service
+   binding to the Worker's `Beats` entrypoint, which the web cannot reach,
+   so they hold no token and add no billed request (twinspear-internal
+   `64ddc85`, `d2075d9`; det33-godot `8813f2da6`; elvui-discord-bot
+   `a92f18e`). Gaps: 15 minutes for the boxes and the guard, 75 for the
+   hourly crons, 6 h 15 min for the bot. A beat within a minute of the
+   last gets 429 before D1; a labelled test row checked the post to
+   `#alerts` and its recovery.
 7. **Links and boards.** The desktop dials both peers (read-only links
    always, the attended link while `YARD_SSH_KEY` is granted), rime dials
    hoarfrost; the swarm on the board; Waybill alarms for every machine;
