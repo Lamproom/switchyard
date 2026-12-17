@@ -1,10 +1,9 @@
 # Proposal: schedules and monitoring across machines
 
 Status: proposed 2026-12-16, revised the same day with Nate's answers. Every
-question is answered (see Decided at the end). Steps 1 to 4, 6, 7 and 9 of
-the build order are done (2026-12-16) and released in 0.7.0, installed on
-the desktop and both NAS peers. Left: the rest of step 5 (`steam-pull` and
-`cf-limits`, Waybill 5cd8dc1c) and the end of step 8's rollout (the key,
+question is answered (see Decided at the end). Steps 1 to 7 and 9 of the
+build order are done (2026-12-16) and released in 0.7.0, installed on the
+desktop and both NAS peers. Left: the end of step 8's rollout (the key,
 `unattended` and `sudo` change, Waybill 623f39bf).
 
 Scheduled jobs and monitors are spread over four schedulers today: Switchyard
@@ -546,9 +545,10 @@ in for what it covers, then the old thing is deleted.
    the Linode with a key forced to `rrsync -ro` on the backups folder
    (plos-origins `ef31c676`, `deploy/backup-keys`); the desktop's timer, its
    `[[timer]]` and the two push URLs are gone. `steam-pull` and `cf-limits`
-   wait on a way for rime to read twinspear-internal (the repo refuses
-   deploy keys), and broker's `--copy-to` log (credential-broker
-   `a627da0`) waits on its release.
+   followed the same day: rime fetches TwinSpear-Games/internal's `main`
+   with a read-only deploy key and runs each script in `node:26-alpine`,
+   with the three keys copied by `broker exec --copy-to` (broker 2.12.0,
+   which records where each copy went).
 6. **The watchdog.** The `watchdog` Worker in twinspear-internal, its route
    spared by the killed redirect; heartbeats from both NAS peers and the
    Workers' beats.
