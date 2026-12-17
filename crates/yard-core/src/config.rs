@@ -39,6 +39,53 @@ pub struct Config {
     pub here: HereConfig,
     /// Serve the read-only summary over HTTP; `None` serves nothing.
     pub summary: Option<crate::summary::SummaryConfig>,
+    /// Other machines' daemons this one keeps a link to.
+    #[serde(rename = "peer")]
+    pub peers: Vec<PeerConfig>,
+}
+
+/// Another machine running Switchyard, read over a link (`yard link` there,
+/// through `ssh`). See "Links" in docs/design.md.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PeerConfig {
+    /// What its tasks are called by here: `<name>.<id>`.
+    pub name: String,
+    /// The command that reaches it, given the host and a command line: the
+    /// read-only link's key, which needs nobody.
+    #[serde(default = "default_ssh")]
+    pub ssh: Vec<String>,
+    pub host: String,
+    /// How `yard` is run there, when its key forces no command.
+    #[serde(default = "default_yard")]
+    pub yard: String,
+    /// The command for its attended link (starting, stopping and
+    /// acknowledging its tasks), with the key that needs a person. None: it
+    /// is only read from here.
+    #[serde(default)]
+    pub attended: Option<Vec<String>>,
+}
+
+fn default_yard() -> String {
+    "yard".into()
+}
+
+impl PeerConfig {
+    /// What is wrong with it, if anything.
+    pub fn problem(&self) -> Option<String> {
+        let name_ok = !self.name.is_empty() && self.name.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
+        if !name_ok || self.name == HERE {
+            return Some(format!("peer \"{}\": a name is letters, digits, '-' and '_', and not \"here\"", self.name));
+        }
+        if self.ssh.is_empty()
+            || self.host.is_empty()
+            || self.yard.trim().is_empty()
+            || self.attended.as_ref().is_some_and(|a| a.is_empty())
+        {
+            return Some(format!("peer \"{}\": needs a host, and ssh, attended and yard need a program", self.name));
+        }
+        None
+    }
 }
 
 /// Another machine with Docker, reached over SSH, that runs execs from repos
@@ -209,6 +256,7 @@ impl Default for Config {
             places: vec![],
             here: HereConfig::default(),
             summary: None,
+            peers: vec![],
         }
     }
 }
@@ -378,6 +426,19 @@ impl Config {
             match p.problem() {
                 Some(w) => why.push(w),
                 None if ok.iter().any(|o: &PlaceConfig| o.name == p.name) => why.push(format!("place \"{}\" is named twice", p.name)),
+                None => ok.push(p.clone()),
+            }
+        }
+        (ok, why)
+    }
+
+    /// The peers that can be linked, and what is wrong with the rest.
+    pub fn usable_peers(&self) -> (Vec<PeerConfig>, Vec<String>) {
+        let (mut ok, mut why) = (vec![], vec![]);
+        for p in &self.peers {
+            match p.problem() {
+                Some(w) => why.push(w),
+                None if ok.iter().any(|o: &PeerConfig| o.name == p.name) => why.push(format!("peer \"{}\" is named twice", p.name)),
                 None => ok.push(p.clone()),
             }
         }

@@ -548,6 +548,31 @@ pub struct Snapshot {
     /// Each probe, in id order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub probes: Vec<ProbeView>,
+    /// Each peer this daemon links to, in the config's order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<PeerView>,
+}
+
+/// Another machine's daemon, as its link shows it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct PeerView {
+    pub name: String,
+    pub host: String,
+    /// "connecting", "up" or "down".
+    pub state: String,
+    /// Since when it has stood so (unix seconds, this machine's clock).
+    pub since: f64,
+    /// Why it is down: what ssh or the far end said.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    /// Whether its tasks can be run, stopped and acknowledged from here.
+    pub attended: bool,
+    /// Its own summary, as of its last snapshot; kept while it is down.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<crate::summary::MachineSummary>,
+    /// Records copied from its History.
+    pub runs: usize,
 }
 
 /// A probe and where it stands.

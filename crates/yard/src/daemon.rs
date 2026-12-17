@@ -1,5 +1,6 @@
 //! The daemon: one event loop that owns every task's state.
 
+mod peers;
 mod places;
 mod probes;
 mod summary;
@@ -112,6 +113,8 @@ enum Msg {
     PlaceChecked(String, Result<crate::remote::Probe, String>),
     /// A probe was checked: the milliseconds it took, or why it failed.
     ProbeChecked(String, Result<f64, String>),
+    /// From a peer's link thread: its name, which dial, and what it said.
+    Peer(String, u64, peers::PeerEvent),
     /// How busy a place's jobs are, or why it could not be asked.
     PlaceLoad(String, Result<crate::remote::Load, String>),
     Wake,
@@ -411,6 +414,8 @@ pub struct Daemon {
     /// Probes from the files in tasks.d, and where each stands.
     probes: Vec<yard_core::probe::ProbeDef>,
     prstate: BTreeMap<String, probes::ProbeState>,
+    /// Other machines' daemons, each with its link.
+    peers: Vec<peers::Peer>,
     /// The main line's lanes on places: tasks on each, oldest first.
     lanes: BTreeMap<String, Vec<String>>,
     /// Lanes the last scheduling pass found full, for the boards.
@@ -484,6 +489,7 @@ pub fn run() -> Result<()> {
     d.seed_line();
     eprintln!("switchyard: {} tasks, {} backend, {}", d.tasks.len(), d.sup.name(), yard_core::transport::endpoint().display());
     d.event_loop(rx);
+    d.close_peers();
     d.begin_all();
     d.saver.save(&d.history);
     d.saver.finish();
@@ -831,6 +837,7 @@ impl Daemon {
             pstate: HashMap::new(),
             probes: vec![],
             prstate: BTreeMap::new(),
+            peers: vec![],
             lanes: BTreeMap::new(),
             full: Default::default(),
             waits: HashMap::new(),
@@ -909,6 +916,7 @@ impl Daemon {
                 }
                 Msg::PlaceChecked(name, r) => self.place_checked(&name, r),
                 Msg::ProbeChecked(id, r) => self.probe_checked(&id, r),
+                Msg::Peer(name, gen, ev) => self.peer_event(&name, gen, ev),
                 Msg::PlaceLoad(name, r) => self.place_load(&name, r),
                 Msg::Wake => {}
             }
@@ -966,6 +974,7 @@ impl Daemon {
         self.reload_places();
         self.reload_probes(found.probes);
         self.reload_summary();
+        self.reload_peers();
         // A new tile starts as the last one of its name was left: red, if so.
         let ids: Vec<String> = self.tasks.iter().map(|t| t.id.clone()).chain(self.watch.iter().map(|w| w.id())).collect();
         for id in &ids {
@@ -2794,6 +2803,7 @@ impl Daemon {
         self.scan_captures();
         self.mind_timeouts(t);
         self.tick_probes(t);
+        self.tick_peers(t);
         self.fire_due(t);
         self.mind_the_clock(t);
         // Watched timers: every 30 seconds, every 2 while one is running.
@@ -3700,6 +3710,7 @@ impl Daemon {
             now: t,
             places: self.place_views(),
             probes: self.probe_views(),
+            peers: self.peer_views(),
         }
     }
 

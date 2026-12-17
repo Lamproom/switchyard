@@ -47,6 +47,8 @@ usage: yard <command> [args]
                            or held behind another, since when and why
   summary                  the read-only summary [summary] serves, as JSON:
                            lamp, failing, overdue, probes down, next runs
+  peers [--json]           each other machine this one links to: linked or
+                           unreachable since when, and its own lamp
   link [--attended]        the far end of a link from another machine's
                            daemon (an ssh key's forced command): JSON lines
                            on stdin and stdout, read-only unless --attended
@@ -113,6 +115,7 @@ fn dispatch(args: &[String]) -> Result<i32> {
         "places" => cli::places(rest),
         "probes" => cli::probes(rest),
         "summary" => cli::summary(rest),
+        "peers" => cli::peers(rest),
         "link" => link::serve(rest),
         "status" => cli::status(),
         "history" => cli::history(rest),

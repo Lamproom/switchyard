@@ -64,6 +64,13 @@ fn trim(path: &Path, since: f64, bytes: u64) {
     let _ = crate::history::write_whole(path, &keep);
 }
 
+/// Keeps a file of records, such as a peer's copy, as small as History.
+pub fn keep_small(path: &Path) {
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_BYTES {
+        trim(path, 0.0, MAX_BYTES / 4 * 3);
+    }
+}
+
 /// Drops records past their time.
 pub fn expire_records(now: f64) {
     trim(&file(), now - KEEP_SECS, MAX_BYTES);

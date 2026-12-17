@@ -140,8 +140,19 @@ fn answer(mut s: TcpStream, shared: &Shared) {
     reply(&mut s, "200 OK", &body);
 }
 
-/// The summary of this machine, as served.
+/// The summary of this machine and the peers it links to, as served. A peer
+/// that is down is its last summary, grey, with since when.
 pub fn summary_json(snap: &Snapshot, name: &str) -> String {
-    let sum = Summary { version: 1, machines: vec![MachineSummary::of(snap, name)] };
+    let mut machines = vec![MachineSummary::of(snap, name)];
+    for p in &snap.peers {
+        let mut m = p.summary.clone().unwrap_or_else(|| MachineSummary { name: p.name.clone(), ..Default::default() });
+        m.name = p.name.clone();
+        if p.state != "up" {
+            m.lamp = "grey".into();
+            m.unreachable_since = Some(p.since);
+        }
+        machines.push(m);
+    }
+    let sum = Summary { version: 1, machines };
     serde_json::to_string(&sum).unwrap_or_default() + "\n"
 }

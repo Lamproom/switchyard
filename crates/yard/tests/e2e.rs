@@ -643,6 +643,73 @@ fn a_link_reads_and_only_an_attended_one_acts() {
     until("good ran again", 20, || outcomes(&sb, "good").len() == 2);
 }
 
+/// Two daemons linked: A dials B through its `ssh` (here a script that runs
+/// `yard link` with B's folders), shows B's state, copies its History, says
+/// when B goes away and links again when it is back.
+#[test]
+#[cfg(unix)]
+fn a_peer_is_linked_copied_lost_and_found_again() {
+    let mut b = Sandbox::new("peer-b");
+    let mut a = Sandbox::new("peer-a");
+    a.stop_daemon();
+    b.run("good");
+    until("good ran on b", 20, || outcomes(&b, "good") == ["ok"]);
+    let fake = a.root.join("fake-ssh");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nshift\nexport SWITCHYARD_CONFIG_DIR='{}' SWITCHYARD_STATE_DIR='{}' SWITCHYARD_RUNTIME_DIR='{}'\nexec sh -c \"$1\"\n",
+            b.root.join("config").display(),
+            b.root.join("state").display(),
+            b.root.join("run").display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = a.root.join("config/config.toml");
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str(&format!(
+        "[[peer]]\nname = \"bee\"\nssh = [{}]\nhost = \"b.example\"\nyard = {}\n",
+        toml_str(&fake.to_string_lossy()),
+        toml_str(YARD)
+    ));
+    std::fs::write(&cfg, text).unwrap();
+    a.start();
+    let peer = |a: &Sandbox| -> Value {
+        let o = a.cmd().args(["peers", "--json"]).output().unwrap();
+        serde_json::from_slice::<Value>(&o.stdout).ok().and_then(|v| v.get(0).cloned()).unwrap_or(Value::Null)
+    };
+    until("bee linked", 20, || peer(&a)["state"] == "up" && peer(&a)["runs"].as_u64().unwrap_or(0) >= 1);
+    let p = peer(&a);
+    assert_eq!(p["summary"]["lamp"], "green", "{p}");
+    assert!(p["summary"]["tasks"].as_u64().unwrap_or(0) > 0, "{p}");
+    let copied = std::fs::read_to_string(a.root.join("state/peers/bee/runs.jsonl")).unwrap();
+    assert!(copied.contains("\"task\":\"good\""), "{copied}");
+
+    // A run that fails there turns its lamp red here, and is copied once.
+    b.run("bad");
+    until("bee red", 20, || peer(&a)["summary"]["lamp"] == "red");
+    until("bad copied", 20, || peer(&a)["runs"].as_u64() == Some(2));
+    let sum: Value = serde_json::from_slice(&a.cmd().arg("summary").output().unwrap().stdout).unwrap();
+    assert_eq!(sum["machines"][1]["name"], "bee", "{sum}");
+    assert_eq!(sum["machines"][1]["failing"][0]["id"], "bad", "{sum}");
+
+    // Gone, then back.
+    b.stop_daemon();
+    until("bee unreachable", 20, || peer(&a)["state"] == "down");
+    let o = a.cmd().arg("peers").output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("unreachable since"), "{o:?}");
+    let sum: Value = serde_json::from_slice(&a.cmd().arg("summary").output().unwrap().stdout).unwrap();
+    assert_eq!(sum["machines"][1]["lamp"], "grey", "{sum}");
+    b.start();
+    until("bee linked again", 40, || peer(&a)["state"] == "up");
+    // Nothing copied twice.
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(peer(&a)["runs"].as_u64(), Some(2));
+}
+
 /// Probes record only changes: down once, held behind what they depend on,
 /// up again, each change told to `hooks.on_probe`.
 #[test]

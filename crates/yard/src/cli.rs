@@ -659,6 +659,48 @@ pub fn probes(rest: &[String]) -> Result<i32> {
     Ok(i32::from(down))
 }
 
+/// `yard peers`: each other machine this one links to, how its link stands
+/// and what its own lamp says. Exits 1 while one is unreachable.
+pub fn peers(rest: &[String]) -> Result<i32> {
+    let snap = snapshot()?;
+    let down = snap.peers.iter().any(|p| p.state == "down");
+    if rest.iter().any(|a| a == "--json") {
+        println!("{}", serde_json::to_string_pretty(&snap.peers)?);
+        return Ok(i32::from(down));
+    }
+    if snap.peers.is_empty() {
+        eprintln!("no peers: add a [[peer]] table to {}", paths::tilde(&paths::config_file()));
+        return Ok(0);
+    }
+    let p = Paint::new();
+    let w = snap.peers.iter().map(|pe| pe.name.len()).max().unwrap_or(4);
+    for pe in &snap.peers {
+        let for_ = yard_core::model::ago(snap.now - pe.since);
+        let (lamp, link) = match pe.state.as_str() {
+            "up" => (p.c("32", "●"), format!("linked since {for_}")),
+            "down" => (p.c("31", "●"), p.c("31", &format!("unreachable since {for_}: {}", pe.reason))),
+            _ => (p.c("90", "●"), "connecting".into()),
+        };
+        let theirs = pe
+            .summary
+            .as_ref()
+            .map(|s| {
+                let mut parts = vec![s.lamp.clone(), format!("{} tasks", s.tasks)];
+                if !s.failing.is_empty() {
+                    parts.push(format!("{} failing", s.failing.len()));
+                }
+                if s.probes.total > 0 {
+                    parts.push(format!("probes {} up, {} down", s.probes.up, s.probes.down));
+                }
+                parts.join(" · ")
+            })
+            .unwrap_or_default();
+        let act = if pe.attended { "" } else { ", read only" };
+        println!("{lamp} {:w$}  {link}  {theirs}  {}", pe.name, p.c("90", &format!("{}, {} runs copied{act}", pe.host, pe.runs)), w = w);
+    }
+    Ok(i32::from(down))
+}
+
 pub fn places(rest: &[String]) -> Result<i32> {
     let snap = snapshot()?;
     if rest.iter().any(|a| a == "--json") {

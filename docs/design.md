@@ -1110,6 +1110,41 @@ most `limit` (and at most 2000), in `runs`: what a peer copies of another's
 History. A record that ended exactly at `after` may come again, so a copy
 drops run ids it already has.
 
+### Peers
+
+Each `[[peer]]` in the config is a machine this daemon keeps a link to:
+
+```toml
+[[peer]]
+name = "rime"                                   # its tasks are rime.<id> here
+ssh = ["broker", "exec", "YARD_LINK_KEY", "--", "yard-ssh"]   # the read-only key
+host = "yard@192.168.1.51"
+yard = "/mnt/Iceberg/yard-peer/yard"            # default "yard"; a forced command overrides it
+attended = ["broker", "exec", "YARD_SSH_KEY", "--", "yard-ssh"]  # optional: control
+```
+
+- **Dialing.** A worker thread runs `ssh host yard link`, subscribes to
+  snapshots and asks for the runs since its copy left off. The link stays
+  open; each snapshot that says a run finished there (`history_rev` moved)
+  asks for the runs again.
+- **What is kept.** The peer's last snapshot, reduced to its summary (see
+  Summary), and its History, copied record by record into
+  `~/.local/state/switchyard/peers/<name>/runs.jsonl` (trimmed like this
+  machine's own). The copy is what lets a board show a peer's runs while it
+  is away, and keeps the place to resume from.
+- **Losing it.** When the link ends (the peer is off, its daemon stopped,
+  ssh refused), the peer is `down` with the last thing ssh or the far end
+  said, and dialed again after 10 seconds, doubling to 5 minutes while it
+  stays away. Its last summary stays, so a board shows what it last knew.
+- **Changes.** A peer whose table changed is dialed again; a removed one is
+  hung up on.
+
+The snapshot lists `peers`, each with `name`, `host`, `state`
+(`connecting`, `up` or `down`), `since`, `reason`, `attended` (whether an
+`attended` command is set), `summary` (its last `MachineSummary`) and `runs`
+(records copied). `yard peers` prints them and exits 1 while one is
+unreachable.
+
 ## Summary
 
 A dashboard that shows how the house is doing (frosty.house, a wall
@@ -1129,15 +1164,16 @@ name = "rime"                               # default: the host name up to its f
 - **Who.** A peer whose address is not loopback and not in `allow` gets 403
   before its request is read. An IPv4 peer on a dual-stack socket is matched
   as IPv4. A bad `allow` entry is a problem on the board and allows nothing.
-- **What.** `{"version":1,"machines":[...]}`, one entry per machine (today
-  the one that answered; with links, the ones it hears from): `name`,
+- **What.** `{"version":1,"machines":[...]}`, one entry per machine (this
+  one first, then each peer from its last snapshot): `name`,
   `now`, `lamp` (`red` for a failure or a probe down, `amber` for an
   overdue run, a held probe or a problem in a file, else `green`), `tasks`
   (how many), `failing`, `overdue`, `running`, `next` (the next 8 runs,
   soonest first), `probes` (`total`, `up`, `down`, `held`), `probes_down`
   (down and held ones) and `problems` (how many). Each listed item has
   `id`, `label`, `at` (since when, or when) and, where there is one, `why`
-  and a probe's `status`.
+  and a probe's `status`. A peer whose link is down keeps its last summary,
+  with `lamp` `grey` and `unreachable_since`.
 - **Cost.** It reads the daemon's snapshot through the socket like any
   client, off the event loop, so a slow reader holds nothing; at most 8
   requests are answered at once and the rest are closed. No polling happens
@@ -1314,6 +1350,7 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | `~/.local/state/switchyard/logs/exec/<task>.<run>.log` | One log per `yard exec` run. |
 | `~/.local/state/switchyard/timers/<id>.log` | A watched timer's last run, from the journal. |
 | `~/.local/state/switchyard/hooks.log` | What `hooks.on_finish`, `hooks.on_missed` and `hooks.on_probe` printed, run by run. |
+| `~/.local/state/switchyard/peers/<name>/runs.jsonl` | A peer's History, copied over its link. |
 | `~/.local/state/switchyard/probes.json` | Where each probe stands: up or down since when, failures in a row, its last check. |
 | `~/.local/state/switchyard/probes.jsonl` | Every probe change, one JSON line each (`at`, `probe`, `label`, `status`, `reason`, `down_secs`). |
 | `~/.local/state/switchyard/inspection.json` | Inspection cache: per repo, the HEAD it was read at and per-month counts. Only with `[inspection]`. |
@@ -1433,6 +1470,14 @@ show_count = true     # "● 2" when two failed, build, wait or are overdue
 
 [bar.format]          # text per state instead; {icon} and {count} are replaced
 failed = "{icon} {count}"
+
+# Other machines running Switchyard, read over a link; see Peers.
+[[peer]]
+name = "rime"
+ssh = ["broker", "exec", "YARD_LINK_KEY", "--", "yard-ssh"]
+host = "yard@192.168.1.51"
+yard = "/mnt/Iceberg/yard-peer/yard"   # default "yard"
+attended = ["broker", "exec", "YARD_SSH_KEY", "--", "yard-ssh"]  # optional
 
 # Optional. Serve the read-only summary over HTTP; see Summary.
 [summary]

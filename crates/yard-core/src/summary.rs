@@ -101,6 +101,10 @@ pub struct MachineSummary {
     pub probes_down: Vec<Item>,
     /// Files with something wrong in them.
     pub problems: usize,
+    /// A peer whose link is down: since when, this summary being the last it
+    /// sent. Its lamp is then "grey".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreachable_since: Option<f64>,
 }
 
 /// A task or probe as a line: its id and name, since or at when, and why.
