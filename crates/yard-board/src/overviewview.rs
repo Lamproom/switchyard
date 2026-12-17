@@ -115,7 +115,7 @@ impl OverviewView {
         let hints: Vec<(char, String)> = pinned.iter().map(|(c, t)| (*c, t.id.clone())).collect();
 
         let mut key: Vec<String> = needs.iter().map(|n| format!("n{}\u{1f}{}\u{1f}{}", n.id, n.label, n.why)).collect();
-        key.extend(coming.iter().map(|t| format!("c{}\u{1f}{}\u{1f}{:?}", t.id, t.label, t.next_label)));
+        key.extend(coming.iter().map(|t| format!("c{}\u{1f}{}\u{1f}{:?}", t.id, yard_core::status::name(t), t.next_label)));
         key.extend(pinned.iter().map(|(c, t)| format!("p{c}{}\u{1f}{}\u{1f}{:?}", t.id, t.label, crate::tile::status_of(t))));
         if *self.shown.borrow() == key {
             return hints;
@@ -133,7 +133,7 @@ impl OverviewView {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
             let when = widgets::label(t.next_label.as_deref().unwrap_or(""), &["overview-when"]);
             when.set_width_chars(9);
-            let what = widgets::label(&t.label, &[]);
+            let what = widgets::label(&yard_core::status::name(t), &[]);
             what.set_ellipsize(gtk::pango::EllipsizeMode::End);
             what.set_hexpand(true);
             row.append(&when);

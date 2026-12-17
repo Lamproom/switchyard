@@ -639,12 +639,34 @@ words (`status`) and log reading (`logtail`). Their colors are bar-anchor's
   the board that no `[[tab]]` covers, by name and dashed (a passing exec's
   tags make none). A click picks one chip, Shift+click adds one or takes it
   away again, so Games and Checks show together; `[` and `]` step through
-  the row. Each chip counts its tasks and carries the red "!" while one of
+  the row. Each peer with tasks and the Monitors have chips too (see The
+  swarm and Monitors). Each chip counts its tasks and carries the red "!" while one of
   them failed. The board starts on the first `[[tab]]`'s chip (on All with
   none) and keeps what was picked while it runs. The chips wrap onto a
   second line rather than scroll, and give way to the filter, which
   searches every task. `yard_core::grid::chips` decides the row for both
   boards.
+- **The swarm.** A board shows every machine at all times: each peer's
+  tasks (`rime.daily-report`) come after this machine's, under "All" and
+  under a chip of the peer's own, after the `[[tab]]` chips (a peer's tags
+  make no chips, and a `[[tab]]` is this machine's). Their tiles say whose
+  they are under the name, and the Overview names them "rime · daily
+  report" among what needs you and what comes up. Run, stop, a variant and
+  acknowledge on a peer's tile go over its attended link: while that needs
+  a grant the daemon's answer ("rime: needs a grant for YARD_SSH_KEY") is
+  the toast, and a `confirm` guard still asks first. Opening its log reads
+  it over the link, a second at a time while it is open; the editor,
+  terminal, command and Shelf have nothing to do with another machine and
+  are not offered. While a peer is out of reach its tiles and chip are
+  dimmed, never red, each saying "unreachable since 14:02", and none of it
+  counts as needing you. A peer's fresh failure never opens by itself.
+- **Monitors.** After the peers' chips comes Monitors, while any machine
+  has probes: every machine's probes as lamps instead of tiles, this
+  machine first, then each peer under its name and how its link stands.
+  What is down or held comes first, a row each with why; the rest two by
+  two with how long they have been up. Its chip counts the probes, with the
+  red "!" while one is down on a machine in reach. It is picked alone:
+  Shift+click on another chip leaves it.
 - **Disconnected.** When the daemon's socket closes the board stays up with a
   banner, dims what it last heard and refuses to run anything until it is
   connected again. A hold in progress ends. A line under the tabs (on the

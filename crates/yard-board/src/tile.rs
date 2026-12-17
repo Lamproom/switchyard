@@ -16,6 +16,10 @@ use yard_core::status;
 /// The state a task's lamp, tile and sparkline show, as a bar-anchor status
 /// class: a missed run outranks its phase.
 pub fn status_of(v: &TaskView) -> Status {
+    // Another machine out of reach: dimmed, never red.
+    if v.unreachable.is_some() {
+        return Status::Idle;
+    }
     if status::overdue(v).is_some() {
         return Status::Violet;
     }
@@ -293,6 +297,14 @@ impl Tile {
         } else {
             self.root.remove_css_class("waiting");
         }
+        if v.unreachable.is_some() {
+            self.root.add_css_class("unreachable");
+        } else {
+            self.root.remove_css_class("unreachable");
+        }
+        if v.machine.is_some() {
+            self.root.add_css_class("peer");
+        }
         if v.stale && v.phase == Phase::Idle {
             self.root.add_css_class("stale");
         } else {
@@ -386,7 +398,21 @@ impl Tile {
 }
 
 fn tooltip(v: &TaskView) -> String {
-    let mut lines = vec![v.label.clone()];
+    let mut lines = vec![yard_core::status::name(v)];
+    if v.machine.is_some() {
+        // What it last heard, and how to act on it from here.
+        if let Some(at) = v.unreachable {
+            lines.push(format!(
+                "unreachable since {}: this is what it last showed",
+                yard_core::schedule::next_label(at, crate::board::now_corrected())
+            ));
+        }
+        if let Some(s) = &v.schedule {
+            lines.push(format!("runs {s}"));
+        }
+        lines.push("run, stop and acknowledge go over its attended link, which may need a grant".into());
+        return lines.join("\n");
+    }
     if let Some(m) = &v.message {
         lines.push(m.clone());
     }

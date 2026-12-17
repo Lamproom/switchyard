@@ -35,6 +35,8 @@ pub enum Msg {
     Shelf(ShelfData),
     History(yard_core::protocol::HistoryData),
     Inspection(yard_core::inspect::InspectionData),
+    /// A piece of a log on another machine, for the task it was asked for.
+    Log(String, Result<yard_core::logtail::LogChunk, String>),
 }
 
 thread_local! {
@@ -146,9 +148,14 @@ pub struct Board {
     line: Rc<crate::lineview::LineView>,
     stack: gtk::Stack,
     flow: gtk::FlowBox,
+    /// Every machine's probes, under the Monitors chip.
+    monitors: crate::monitorview::MonitorView,
     grid_scroller: gtk::ScrolledWindow,
     empty: gtk::Label,
     log: LogView,
+    /// A read of a log on another machine is under way, and when the last
+    /// one began.
+    log_fetch: Cell<(bool, Option<Instant>)>,
     shelf_list: gtk::ListBox,
     shelf_scroller: gtk::ScrolledWindow,
     history: Rc<crate::historyview::HistoryView>,
@@ -230,8 +237,10 @@ impl Board {
         empty.set_margin_bottom(30);
         empty.set_wrap(true);
         empty.set_justify(gtk::Justification::Center);
+        let monitors = crate::monitorview::MonitorView::new();
         let grid_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
         grid_box.append(&flow);
+        grid_box.append(&monitors.root);
         grid_box.append(&empty);
         let grid_scroller = gtk::ScrolledWindow::new();
         grid_scroller.set_child(Some(&grid_box));
@@ -336,9 +345,11 @@ impl Board {
             line,
             stack,
             flow,
+            monitors,
             grid_scroller,
             empty,
             log,
+            log_fetch: Cell::new((false, None)),
             shelf_list,
             shelf_scroller,
             history,
@@ -532,6 +543,12 @@ impl Board {
                 self.history.set_data(d);
             }
             Msg::Inspection(d) => self.inspect.set_data(d),
+            Msg::Log(id, got) => {
+                self.log_fetch.set((false, self.log_fetch.get().1));
+                if *self.mode.borrow() == Mode::Log(id) {
+                    self.log.feed(got);
+                }
+            }
             Msg::Shelf(d) => {
                 *self.shelf.borrow_mut() = Some(d);
                 if *self.mode.borrow() == Mode::Shelf {
@@ -601,6 +618,8 @@ impl Board {
 
     fn apply_snapshot(self: &Rc<Self>, s: Snapshot) {
         CLOCK_SKEW.with(|c| c.set(s.now - now()));
+        // Other machines' tiles after this one's.
+        let s = grid::swarm(s);
         let notice = yard_core::protocol::mismatch(s.version, "the board").map(|m| capitalize(&m) + ".");
         self.notice.set_standing(notice.as_deref().map(|n| (n, Tone::Error)));
         let geometry_changed = self.snap.borrow().as_ref().is_none_or(|o| o.board != s.board);
@@ -859,10 +878,36 @@ impl Board {
         }
         if let Mode::Log(id) = self.mode.borrow().clone() {
             self.log.poll();
+            self.fetch_log(&id);
             if let Some(v) = self.task(&id) {
                 self.log.update_head(&v);
             }
         }
+        if self.monitors.root.is_visible() {
+            if let Some(s) = self.snap.borrow().as_ref() {
+                self.monitors.update(s, now);
+            }
+        }
+    }
+
+    /// Reads more of a log that is on another machine, through the daemon
+    /// here, once a second at most and one read at a time.
+    fn fetch_log(&self, id: &str) {
+        let Some(from) = self.log.remote_from() else { return };
+        let (busy, last) = self.log_fetch.get();
+        if busy || last.is_some_and(|t| t.elapsed() < Duration::from_millis(900)) || !self.connected.get() {
+            return;
+        }
+        self.log_fetch.set((true, Some(Instant::now())));
+        let (tx, id) = (self.tx.clone(), id.to_string());
+        std::thread::spawn(move || {
+            let got = match yard_core::protocol::request(&Request::Log { id: id.clone(), run: None, from }) {
+                Ok(Reply { ok: true, log: Some(c), .. }) => Ok(c),
+                Ok(r) => Err(r.error.unwrap_or_else(|| "no log came back".into())),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send_blocking(Msg::Log(id, got));
+        });
     }
 
     // ------------------------------------------------------------- rendering
@@ -1091,8 +1136,18 @@ impl Board {
             .map(|s| (s.tasks.iter().filter(|t| !t.shelf).count(), grid::failed(s.tasks.iter().filter(|t| !t.shelf))))
             .unwrap_or((0, 0));
         self.chips.set_visible(!chips.is_empty() && self.search.text().is_empty());
+        let now = now_corrected();
+        let tips: Vec<String> = match self.snap.borrow().as_ref() {
+            Some(s) => chips.iter().map(|c| c.tip(s, now)).collect(),
+            None => return,
+        };
         let mut key = vec![format!("All {total} {red} {}", picked.is_empty())];
-        key.extend(chips.iter().map(|c| format!("{} {} {} {} {}", c.name, c.count, c.failed, c.configured, picked.contains(&c.name))));
+        key.extend(
+            chips
+                .iter()
+                .zip(&tips)
+                .map(|(c, tip)| format!("{} {} {} {} {} {tip}", c.name, c.count, c.failed, c.configured, picked.contains(&c.name))),
+        );
         if *self.chips_shown.borrow() == key {
             return;
         }
@@ -1101,8 +1156,10 @@ impl Board {
             self.chips.remove(&c);
         }
         let all = grid::Chip { name: "All".into(), configured: true, count: total, failed: red, ..Default::default() };
-        for (c, on, name) in std::iter::once((&all, picked.is_empty(), None))
+        let all_tip = "every task, on every machine".to_string();
+        for ((c, on, name), tip) in std::iter::once((&all, picked.is_empty(), None))
             .chain(chips.iter().map(|c| (c, picked.contains(&c.name), Some(c.name.clone()))))
+            .zip(std::iter::once(&all_tip).chain(&tips))
         {
             let b = gtk::Button::new();
             b.add_css_class("chip");
@@ -1111,6 +1168,12 @@ impl Board {
             }
             if !c.configured {
                 b.add_css_class("loose");
+            }
+            if c.unreachable.is_some() {
+                b.add_css_class("unreachable");
+            }
+            if c.kind != grid::ChipKind::Tags {
+                b.add_css_class(if c.kind == grid::ChipKind::Monitors { "monitors" } else { "machine" });
             }
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
             row.append(&widgets::label(&c.name, &["chip-name"]));
@@ -1122,7 +1185,7 @@ impl Board {
             }
             b.set_child(Some(&row));
             b.set_focusable(false);
-            b.set_tooltip_text(Some(if name.is_some() { "shift+click adds it to the others" } else { "every task" }));
+            b.set_tooltip_text(Some(tip));
             let pressed = if on { gtk::AccessibleTristate::True } else { gtk::AccessibleTristate::False };
             b.update_state(&[gtk::accessible::State::Pressed(pressed)]);
             b.update_property(&[gtk::accessible::Property::Label(&c.spoken())]);
@@ -1148,18 +1211,8 @@ impl Board {
     fn pick_chip(self: &Rc<Self>, name: Option<String>, add: bool) {
         {
             let mut p = self.picked.borrow_mut();
-            let p = p.get_or_insert_with(Vec::new);
-            match name {
-                None => p.clear(),
-                Some(n) if add => {
-                    if let Some(i) = p.iter().position(|x| *x == n) {
-                        p.remove(i);
-                    } else {
-                        p.push(n);
-                    }
-                }
-                Some(n) => *p = vec![n],
-            }
+            let now = grid::pick(p.as_deref().unwrap_or_default(), name.as_deref(), add);
+            *p = Some(now);
         }
         *self.selected.borrow_mut() = None;
         *self.order.borrow_mut() = vec![];
@@ -1169,6 +1222,22 @@ impl Board {
 
     fn render_grid(self: &Rc<Self>, animate: bool) {
         self.render_chips();
+        let monitors = self.search.text().is_empty() && self.picked.borrow().as_deref().is_some_and(grid::monitors_picked);
+        self.monitors.root.set_visible(monitors);
+        self.flow.set_visible(!monitors);
+        if monitors {
+            self.empty.set_visible(false);
+            if !self.order.borrow().is_empty() {
+                self.flow.remove_all();
+                self.order.borrow_mut().clear();
+            }
+            *self.selected.borrow_mut() = None;
+            self.hints.borrow_mut().clear();
+            if let Some(s) = self.snap.borrow().as_ref() {
+                self.monitors.update(s, now_corrected());
+            }
+            return;
+        }
         let list = self.visible_tasks();
         let ids: Vec<String> = list.iter().map(|t| t.id.clone()).collect();
         let now = now_corrected();
@@ -1283,7 +1352,10 @@ impl Board {
         // The log's footer is its file.
         if let Mode::Log(id) = &*self.mode.borrow() {
             if let Some(v) = self.task(id) {
-                self.footer.set_hints(&[("", &v.log), ("t", "tail in a terminal")]);
+                match &v.machine {
+                    Some(m) => self.footer.set_hints(&[("", &format!("the log on {m}, read over its link"))]),
+                    None => self.footer.set_hints(&[("", &v.log), ("t", "tail in a terminal")]),
+                }
                 return;
             }
         }
@@ -1578,9 +1650,26 @@ impl Board {
     }
 
     fn acknowledge(&self, id: &str) {
-        if self.connected.get() && self.task(id).is_some_and(|v| v.phase == Phase::Failed) {
-            self.send_quiet(Request::Ack { phase: AckPhase::All, id: Some(id.to_string()) });
+        let Some(v) = self.task(id).filter(|v| v.phase == Phase::Failed) else { return };
+        if !self.connected.get() {
+            return;
         }
+        let ack = Request::Ack { phase: AckPhase::All, id: Some(id.to_string()) };
+        // Another machine's takes its attended link, which may need a grant:
+        // say so.
+        if v.machine.is_some() {
+            self.send(ack);
+        } else {
+            self.send_quiet(ack);
+        }
+    }
+
+    /// Says what cannot be done here for another machine's task; true when
+    /// it is one.
+    fn elsewhere(&self, v: &TaskView, what: &str) -> bool {
+        let Some(m) = &v.machine else { return false };
+        self.toast(&format!("{} is on {m}: {what} there", v.label), false);
+        true
     }
 
     fn open_log(self: &Rc<Self>, id: &str) {
@@ -1588,6 +1677,7 @@ impl Board {
         self.close_menu();
         self.log_guard.set(Guard::default());
         self.log.load(&v);
+        self.log_fetch.set((false, None));
         match &*self.mode.borrow() {
             Mode::Overview => self.log_from_overview.set(true),
             Mode::Log(_) => {}
@@ -1624,6 +1714,9 @@ impl Board {
                 self.toast(if self.log.has_error() { "Copied the error with context" } else { "Copied the end of the log" }, false);
             }
             'e' => {
+                if self.elsewhere(&v, "open it") {
+                    return;
+                }
                 let (file, line) = v.error.as_ref().map(|e| (e.file.clone(), e.line)).unwrap_or((None, None));
                 if self.send(Request::Open { what: OpenWhat::Editor, id: Some(id.clone()), file, line, tool: None, dir: None }) {
                     self.hide(Close::Asked);
@@ -1647,6 +1740,10 @@ impl Board {
                 self.render(false);
             }
             't' => {
+                if v.machine.is_some() {
+                    self.toast(&format!("In a terminal: yard log {id} -f"), false);
+                    return;
+                }
                 if self.send(Request::Open { what: OpenWhat::Log, id: Some(id.clone()), file: None, line: None, tool: None, dir: None }) {
                     self.acknowledge(&id);
                     self.hide(Close::Asked);
@@ -1896,6 +1993,11 @@ impl Board {
             star: None,
             class: None,
         });
+        if v.machine.is_some() {
+            let title = yard_core::status::name(&v);
+            self.show_menu(id, &title, items, None);
+            return;
+        }
         items.push(MenuItem {
             label: "Open in editor".into(),
             detail: String::new(),

@@ -121,6 +121,20 @@ levelbar.meter.job-bar trough, levelbar.meter.job-bar block { min-height: 2px; }
 .chips button.chip.on .chip-count { color: @ba_fg; }
 .chips .chip-failed { color: @ba_stop; font-weight: bold; }
 .chips flowboxchild { padding: 0; }
+/* A peer's chip, and the probes'; a machine out of reach is dimmed, never red. */
+.chips button.chip.machine .chip-name, .chips button.chip.monitors .chip-name { font-style: italic; }
+.chips button.chip.unreachable { opacity: 0.5; }
+.tile.unreachable { opacity: 0.45; }
+
+/* ---- monitors: every machine's probes ---- */
+.monitors .section { padding-left: 2px; }
+.monitors .unreachable { opacity: 0.45; }
+.monitor { padding: 2px 4px; }
+.monitor .lamp { font-size: 10px; }
+.monitor-name { color: @ba_fg; }
+.monitor-why { font-size: 11.5px; }
+.monitor-why.stop { color: @ba_stop; }
+.monitor-why.caution { color: @ba_caution; }
 
 /* ---- overview ---- */
 /* What needs you: a row per red task, missed run or unapproved schedule. */

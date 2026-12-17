@@ -146,7 +146,10 @@ impl LogView {
         } else {
             self.message.remove_css_class("stop");
         }
-        self.path.set_text(&v.log);
+        match &v.machine {
+            Some(m) => self.path.set_text(&format!("on {m}")),
+            None => self.path.set_text(&v.log),
+        }
         // A run can fail while its log is open.
         if self.task.borrow().as_deref() == Some(v.id.as_str())
             && self.tail.borrow_mut().set_error(v.error.as_ref().map(|e| e.text.as_str()))
@@ -168,6 +171,10 @@ impl LogView {
         if let Some(c) = self.ack_btn.parent() {
             c.set_visible(v.phase == Phase::Failed);
         }
+        // Another machine's repo is not here to open.
+        if let Some(c) = self.open_btn.parent() {
+            c.set_visible(v.machine.is_none());
+        }
         if self.follow.get() {
             self.follow_btn.add_css_class("active");
         } else {
@@ -180,9 +187,13 @@ impl LogView {
         *self.task.borrow_mut() = Some(v.id.clone());
         self.follow.set(matches!(v.phase, Phase::Building | Phase::Running));
         let path = Path::new(&v.log);
-        let mut tail = LogTail::open(path).unwrap_or_else(|| {
-            LogTail::placeholder(path, &format!("No log yet for {}.\nIt will appear at {} on the first run.", v.label, v.log))
-        });
+        let mut tail = match &v.machine {
+            // Read through the daemon, over the link: the board feeds it.
+            Some(m) => LogTail::remote(&v.id, &format!("Reading the log of {} on {m}…", v.label)),
+            None => LogTail::open(path).unwrap_or_else(|| {
+                LogTail::placeholder(path, &format!("No log yet for {}.\nIt will appear at {} on the first run.", v.label, v.log))
+            }),
+        };
         tail.set_error(v.error.as_ref().map(|e| e.text.as_str()));
         *self.tail.borrow_mut() = tail;
         self.show_all();
@@ -241,9 +252,37 @@ impl LogView {
         });
     }
 
+    /// Where the next read of a log on another machine starts (`None`: its
+    /// end); none when the log is here.
+    pub fn remote_from(&self) -> Option<Option<u64>> {
+        let t = self.tail.borrow();
+        t.is_remote().then(|| t.next_from())
+    }
+
+    /// Takes a read of a log on another machine, or why there was none.
+    pub fn feed(&self, got: Result<yard_core::logtail::LogChunk, String>) {
+        let change = match got {
+            Ok(c) => self.tail.borrow_mut().feed(&c),
+            Err(why) => {
+                // Said once, where the log would be; the next read tries again.
+                if self.tail.borrow().next_from().is_some() {
+                    return;
+                }
+                let id = self.task.borrow().clone().unwrap_or_default();
+                *self.tail.borrow_mut() = LogTail::remote(&id, &why);
+                Change::Restarted
+            }
+        };
+        self.show_change(change);
+    }
+
     /// Appends whatever the log gained since the last read.
     pub fn poll(&self) {
         let change = self.tail.borrow_mut().poll();
+        self.show_change(change);
+    }
+
+    fn show_change(&self, change: Change) {
         match change {
             Change::None => return,
             Change::Restarted => self.show_all(),

@@ -129,6 +129,20 @@ pub fn spoken(v: &TaskView, now: f64) -> String {
     format!("{}, {}{place}{guard}", name(v), status_line(v, now))
 }
 
+/// A probe's state in a few words, as the Monitors show it: "up 3h", "down
+/// since 03:40 · HTTP 502", "held behind proxy", "not checked yet".
+pub fn probe_line(p: &crate::model::ProbeView, now: f64) -> String {
+    use crate::probe::Status;
+    match p.status {
+        Status::Up if p.since > 0.0 => format!("up {}", ago(now - p.since).replace(" ago", "")),
+        Status::Up => "up".into(),
+        Status::Down if p.reason.is_empty() => format!("down since {}", crate::schedule::next_label(p.since, now)),
+        Status::Down => format!("down since {} · {}", crate::schedule::next_label(p.since, now), p.reason),
+        Status::Held => format!("held behind {}", p.after.as_deref().unwrap_or("another probe")),
+        Status::Unknown => "not checked yet".into(),
+    }
+}
+
 /// A task's name where machines are mixed: its label, and whose it is when
 /// it is another machine's ("rime · daily report").
 pub fn name(v: &TaskView) -> String {
@@ -173,6 +187,23 @@ pub fn error_code(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_probe_in_a_few_words() {
+        use crate::model::ProbeView;
+        use crate::probe::Status;
+        let p = |status, reason: &str| ProbeView {
+            status,
+            since: 1000.0,
+            reason: reason.into(),
+            after: Some("npm".into()),
+            ..Default::default()
+        };
+        assert_eq!(probe_line(&p(Status::Up, ""), 1000.0 + 3.0 * 3600.0), "up 3h");
+        assert!(probe_line(&p(Status::Down, "HTTP 502"), 1100.0).ends_with(" · HTTP 502"));
+        assert_eq!(probe_line(&p(Status::Held, "x"), 1100.0), "held behind npm");
+        assert_eq!(probe_line(&p(Status::Unknown, ""), 1100.0), "not checked yet");
+    }
     use crate::model::{StepInfo, VariantView};
 
     #[test]
