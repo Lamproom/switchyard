@@ -1,0 +1,15 @@
+#!/bin/sh
+# The demo's ssh to its fake peers: `demo-ssh <demo root> <host> <command>`.
+# rime is a second daemon on this machine with folders of its own; hoarfrost
+# never answers, so the board shows it as unreachable.
+root="$1"
+host="$2"
+case "$host" in
+  rime) ;;
+  *)
+    echo "ssh: connect to host $host port 22: No route to host" >&2
+    exit 255
+    ;;
+esac
+export SWITCHYARD_CONFIG_DIR="$root/peer-$host/config" SWITCHYARD_STATE_DIR="$root/peer-$host/state" SWITCHYARD_RUNTIME_DIR="$root/peer-$host/run"
+exec sh -c "$3"

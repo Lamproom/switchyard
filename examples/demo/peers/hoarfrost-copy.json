@@ -1,0 +1,4 @@
+{"summary":{"name":"hoarfrost","now":0,"lamp":"green","tasks":0},"tasks":[],"probes":[
+ {"id":"rime","label":"rime","kind":"ping","target":"192.168.1.51","status":"up","since":0,"fails":0,"fails_down":2,"next":0},
+ {"id":"plos-telnet","label":"plos telnet","kind":"tcp","target":"play.plainsofsedia.com:4000","status":"up","since":0,"fails":0,"fails_down":2,"next":0},
+ {"id":"internet","label":"internet","kind":"ping","target":"1.1.1.1","status":"up","since":0,"fails":0,"fails_down":2,"next":0}]}

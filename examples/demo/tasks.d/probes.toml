@@ -1,0 +1,10 @@
+# The demo machine's own probes, shown under the Monitors chip.
+[probe.router]
+ping = "127.0.0.1"
+label = "router"
+
+[probe.rime]
+tcp = "127.0.0.1:9"
+label = "rime's peer"
+fails = 1
+timeout = "2s"

@@ -1,0 +1,50 @@
+# The demo's fake NAS peer "rime": scheduled jobs and probes, as a TrueNAS
+# box running Switchyard would have them.
+[defaults]
+dir = "/tmp"
+tags = ["nas"]
+
+[task.daily-report]
+label = "daily report"
+description = "mail the house report"
+schedule = "07:30"
+steps = ["echo 'report: 3 apps updated, 0 errors'"]
+
+[task.plos-backup-pull]
+label = "plos backup pull"
+description = "pull last night's backup"
+schedule = "04:15"
+steps = ["echo 'pulling plos-2026-12-16.tar.zst'; sleep 1; echo 'error: no backup under 30 h on the box'; exit 3"]
+errors = ["generic"]
+
+[task.steam-pull]
+label = "steam pull"
+description = "wishlists and sales"
+schedule = "hourly"
+steps = ["echo 'steam: 41 wishlists'"]
+
+[task.scrub-check]
+label = "scrub check"
+description = "zpool scrub status"
+schedule = "sun 02:00"
+steps = ["echo 'pool Iceberg: scrub repaired 0B with 0 errors'"]
+
+[probe.internet]
+ping = "127.0.0.1"
+label = "internet"
+
+[probe.npm]
+cmd = "true"
+label = "Nginx Proxy Manager"
+after = "internet"
+
+[probe.plex]
+cmd = "echo 'HTTP 502'; exit 1"
+label = "Plex"
+after = "npm"
+fails = 1
+
+[probe.immich]
+cmd = "true"
+label = "Immich"
+after = "npm"

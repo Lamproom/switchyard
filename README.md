@@ -101,7 +101,8 @@ Switchyard replaces that pile with one small daemon and one panel:
 
 These are screenshots of the board running against the fake projects in
 [`examples/demo`](examples/demo), which you can try without touching your own
-setup:
+setup. Two fake peers come with it: rime, a second daemon with scheduled jobs
+and probes, and hoarfrost, which never answers:
 
 ```sh
 cargo build && examples/demo/run-demo.sh
