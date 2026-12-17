@@ -1,10 +1,10 @@
 # Proposal: schedules and monitoring across machines
 
 Status: proposed 2026-12-16, revised the same day with Nate's answers. Every
-question is answered (see Decided at the end). Steps 1 to 7 and 9 of the
-build order are done (2026-12-16) and released in 0.7.0, installed on the
-desktop and both NAS peers. Left: the end of step 8's rollout (the key,
-`unattended` and `sudo` change, Waybill 623f39bf).
+question is answered (see Decided at the end). Every step of the build
+order is done: steps 1 to 7 and 9 on 2026-12-16, released in 0.7.0 and
+installed on the desktop and both NAS peers, and step 8's rollout on
+2026-12-17.
 
 Scheduled jobs and monitors are spread over four schedulers today: Switchyard
 on the desktop, TrueNAS cron on rime, Uptime Kuma on rime, and systemd timers
@@ -583,8 +583,7 @@ in for what it covers, then the old thing is deleted.
    asks for it. Once it holds on both boxes, in one change: `YARD_SSH_KEY`
    to broker's public tier, `unattended = true` on both `[[place]]`
    entries, the `yard` user's `sudo` narrowed to the link verbs, and the
-   boards' "needs a grant" state removed. Until then the key stays private
-   and needs its grant.
+   boards' "needs a grant" state removed.
    The code is built (not yet released): a `[[place]]` is a peer
    (`peer = "<name>"`), and what it offers moved to the peer's own `[serve]`
    table. The tree goes over the attended link itself, hard-linked against
@@ -595,7 +594,14 @@ in for what it covers, then the old thing is deleted.
    0.7.0 on 2026-12-16: `[serve]` on each box and the desktop's `[[place]]`
    tables cut down to `name` (dot-files), an exec tested on each. Left: the
    key, `unattended` and `sudo` change above, once no run started by the old
-   driver is still out (Waybill 623f39bf).
+   driver is still out (Waybill 623f39bf). Done 2026-12-17: `YARD_SSH_KEY`
+   in broker's public tier, forced on each box to
+   `command="<peer>/yard link --attended",from="192.168.1.55",restrict`; the
+   `yard` user's sudo is the two link commands only (Docker dropped); both
+   `[[place]]` entries `unattended = true` (dot-files `890fa66`). With no
+   grant to ask for, the boards never show the "needs a grant" answer; the
+   daemon still gives it for any attended key left in a private tier, so it
+   stays in the code.
 9. **Paperwork.** The homelab skill (cron and Kuma sections), `health.py`,
    the global rule that NAS jobs stay on TrueNAS cron with `run-logged.py`,
    and this repo's non-goals ("not a system monitor", "runs things on this
