@@ -327,7 +327,7 @@ yard ls                    list tasks with their state
 yard run <id> [-p k=v]     run a task, with parameters or --variant
 yard run <id> --at 18:00   run it once later (tomorrow 08:00, fri 17:30, in 30m)
 yard stop <id>             stop a task or cancel its --at run
-yard log <id> [-f]         print or follow a task's log
+yard log <id> [-f]         print or follow a task's log (a peer's too: rime.<id>)
 yard history [id]          what ran, folded into episodes by day
 yard inspect [repo]        what each repo needs from you (with [inspection])
 yard ack [id]              acknowledge failures: clear the red lamps
@@ -335,7 +335,7 @@ yard approve [id]          let a repo's schedule run; list those that wait
 yard exec -- <command>     run a heavy command on the main line, output here
 yard places [--json]       each place: up or down and why, its jobs, load and memory asked
 yard where                 what each target has: at head, behind or failed
-yard probes [--json]       each probe: up, down or held, since when and why
+yard probes [--json]       each probe: up, down or held, since when and why; then each peer's
 yard summary               the read-only summary as JSON: lamp, failing, probes down, next runs
 yard peers [--json]        each linked machine: linked or unreachable since when, and its lamp
 yard link [--attended]     the far end of a link from another machine (an ssh key's forced command)

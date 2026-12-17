@@ -138,6 +138,18 @@ pub enum Request {
         #[serde(default)]
         limit: Option<usize>,
     },
+    /// A task's log, or one run's copy of it in History, from byte `from`
+    /// on (its last [`crate::logtail::MAX_BYTES`] without it): how a board
+    /// reads a log that is not on this machine. The reply's `log` says where
+    /// the text starts; when that is not `from`, the log started over or was
+    /// cut, and the text is all there is now.
+    Log {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<u64>,
+    },
     /// Lets a repo's schedule run as it now stands.
     Approve {
         id: String,
@@ -266,6 +278,9 @@ pub struct Reply {
     /// What `runs` asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runs: Option<Vec<crate::history::RunRecord>>,
+    /// What `log` asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<crate::logtail::LogChunk>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

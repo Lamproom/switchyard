@@ -623,8 +623,9 @@ pub fn summary(rest: &[String]) -> Result<i32> {
     Ok(if red { 1 } else { 0 })
 }
 
-/// `yard probes`: each probe, its state, since when and why. Exits 1 while
-/// one is down, so a script can ask.
+/// `yard probes`: each probe, its state, since when and why, then each
+/// peer's as its link last showed them. Exits 1 while one here is down, so a
+/// script can ask.
 pub fn probes(rest: &[String]) -> Result<i32> {
     use yard_core::probe::Status;
     let snap = snapshot()?;
@@ -633,13 +634,14 @@ pub fn probes(rest: &[String]) -> Result<i32> {
         println!("{}", serde_json::to_string_pretty(&snap.probes)?);
         return Ok(i32::from(down));
     }
-    if snap.probes.is_empty() {
+    let theirs: Vec<&yard_core::model::PeerView> = snap.peers.iter().filter(|p| !p.probes.is_empty()).collect();
+    if snap.probes.is_empty() && theirs.is_empty() {
         eprintln!("no probes: add a [probe.<id>] table to a file in {}", paths::tilde(&paths::overlay_dir()));
         return Ok(0);
     }
     let p = Paint::new();
-    let w = snap.probes.iter().map(|pr| pr.id.len()).max().unwrap_or(4);
-    for pr in &snap.probes {
+    let w = snap.probes.iter().chain(theirs.iter().flat_map(|pe| &pe.probes)).map(|pr| pr.id.len()).max().unwrap_or(4);
+    let show = |pr: &yard_core::model::ProbeView| {
         let for_ = yard_core::model::ago(snap.now - pr.since);
         let (lamp, detail) = match pr.status {
             Status::Up => (p.c("32", "●"), format!("up since {for_}{}", pr.ms.map(|m| format!(" · {m:.0} ms")).unwrap_or_default())),
@@ -655,6 +657,14 @@ pub fn probes(rest: &[String]) -> Result<i32> {
             String::new()
         };
         println!("{lamp} {:w$}  {detail}{failing}  {}", pr.id, p.c("90", &format!("{} {}", pr.kind, pr.target)), w = w);
+    };
+    snap.probes.iter().for_each(show);
+    for pe in theirs {
+        if !snap.probes.is_empty() || snap.peers.len() > 1 {
+            println!();
+        }
+        println!("{}  {}", p.c("1", &pe.name), p.c("90", &yard_core::grid::link_words(pe, snap.now)));
+        pe.probes.iter().for_each(show);
     }
     Ok(i32::from(down))
 }
@@ -934,6 +944,9 @@ pub fn log(rest: &[String]) -> Result<i32> {
     }
     let id = id.ok_or_else(|| anyhow!("usage: yard log <id> [-f] [-n N]"))?;
     let snap = snapshot()?;
+    if !snap.tasks.iter().any(|t| t.id == id) && snap.peers.iter().any(|p| p.tasks.iter().any(|t| t.id == id)) {
+        return peer_log(&id, follow, n);
+    }
     let t = snap.tasks.iter().find(|t| t.id == id).ok_or_else(|| anyhow!("no task named \"{id}\""))?;
     let path = PathBuf::from(&t.log);
     let mut f = std::fs::File::open(&path).map_err(|_| anyhow!("{} has no log yet ({})", t.label, paths::tilde(&path)))?;
@@ -964,6 +977,38 @@ pub fn log(rest: &[String]) -> Result<i32> {
         f.read_to_end(&mut buf)?;
         pos += buf.len() as u64;
         out.write_all(&buf)?;
+        out.flush()?;
+    }
+}
+
+/// `yard log <peer>.<id>`: the log on the peer, read over its link.
+fn peer_log(id: &str, follow: bool, n: Option<usize>) -> Result<i32> {
+    let ask = |from: Option<u64>| -> Result<yard_core::logtail::LogChunk> {
+        let r = request(&Request::Log { id: id.to_string(), run: None, from })?;
+        match (r.ok, r.log) {
+            (true, Some(c)) => Ok(c),
+            _ => Err(anyhow!("{}", r.error.unwrap_or_else(|| "no log came back".into()))),
+        }
+    };
+    let c = ask(None)?;
+    let mut out = std::io::stdout().lock();
+    out.write_all(last_lines(c.text.as_bytes(), n))?;
+    if !follow && !c.text.is_empty() && !c.text.ends_with('\n') {
+        out.write_all(b"\n")?;
+    }
+    out.flush()?;
+    if !follow {
+        return Ok(0);
+    }
+    let mut at = c.end;
+    loop {
+        std::thread::sleep(Duration::from_millis(1000));
+        let c = ask(Some(at))?;
+        if c.from < at {
+            writeln!(out, "----- new run -----")?;
+        }
+        at = c.end;
+        out.write_all(c.text.as_bytes())?;
         out.flush()?;
     }
 }

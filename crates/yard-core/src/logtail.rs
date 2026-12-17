@@ -3,6 +3,7 @@
 //! else, so an index into it is an index into what is on screen.
 
 use crate::errors::strip_ansi;
+use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,28 @@ pub enum Change {
     Added(usize),
 }
 
+/// A piece of a log as the `log` request answers it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct LogChunk {
+    /// Where in the file `text` starts, and where the file ended when read,
+    /// in bytes: the next chunk is asked for from `end`.
+    pub from: u64,
+    pub end: u64,
+    /// The bytes as text; anything not UTF-8 is replaced.
+    pub text: String,
+}
+
+/// A log's bytes from `from` on, or its last [`MAX_BYTES`] from its first
+/// whole line when that is less, or when there is no `from`. A file shorter
+/// than `from` started over: then it is read from the start. `None` when
+/// there is no file.
+pub fn chunk(path: &Path, from: Option<u64>) -> Option<LogChunk> {
+    let len = std::fs::metadata(path).ok()?.len();
+    let (bytes, end) = read(path, from.filter(|f| *f <= len).unwrap_or(0))?;
+    Some(LogChunk { from: end - bytes.len() as u64, end, text: String::from_utf8_lossy(&bytes).into_owned() })
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LogTail {
     path: PathBuf,
@@ -29,6 +52,10 @@ pub struct LogTail {
     open_line: bool,
     error: Option<usize>,
     error_text: Option<String>,
+    /// Fed by [`LogTail::feed`], not read from `path`.
+    fed: bool,
+    /// A chunk was fed.
+    got: bool,
 }
 
 impl LogTail {
@@ -110,8 +137,60 @@ impl LogTail {
         }
     }
 
+    /// A tail of a log on another machine: it shows `text` until the first
+    /// [`LogTail::feed`], and [`LogTail::poll`] reads nothing.
+    pub fn remote(name: &str, text: &str) -> LogTail {
+        LogTail { path: PathBuf::from(name), lines: text.lines().map(clean).collect(), fed: true, ..Default::default() }
+    }
+
+    /// Whether it is fed rather than read.
+    pub fn is_remote(&self) -> bool {
+        self.fed
+    }
+
+    /// Where the next chunk of a remote tail is asked for from: none before
+    /// the first, which is the log's end.
+    pub fn next_from(&self) -> Option<u64> {
+        self.got.then_some(self.offset)
+    }
+
+    /// Takes a chunk of a remote log: what follows the last one, or, when it
+    /// does not start where that one ended, the log anew.
+    pub fn feed(&mut self, c: &LogChunk) -> Change {
+        if self.got && c.from == self.offset {
+            if c.end <= self.offset {
+                return Change::None;
+            }
+            let mut new = split(c.text.as_bytes());
+            let mut from = self.lines.len();
+            if self.open_line && !new.is_empty() {
+                if let Some(last) = self.lines.last_mut() {
+                    last.push_str(&new.remove(0));
+                    from -= 1;
+                }
+            }
+            self.open_line = !c.text.ends_with('\n');
+            self.offset = c.end;
+            self.lines.extend(new);
+            if self.error.is_none() {
+                self.find_error();
+            }
+            return Change::Added(from);
+        }
+        self.got = true;
+        self.lines = split(c.text.as_bytes());
+        self.open_line = !c.text.is_empty() && !c.text.ends_with('\n');
+        self.offset = c.end;
+        self.error = None;
+        self.find_error();
+        Change::Restarted
+    }
+
     /// Takes whatever the file gained since the last read.
     pub fn poll(&mut self) -> Change {
+        if self.fed {
+            return Change::None;
+        }
         let len = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
         if len == self.offset {
             return Change::None;
@@ -231,6 +310,34 @@ mod tests {
         assert_eq!(t.lines(), ["a", "building done", "c"]);
         f.append("d\n");
         assert_eq!(t.poll(), Change::Added(3));
+    }
+
+    #[test]
+    fn a_remote_log_is_fed_in_chunks() {
+        let f = File::new("remote", "a\nbuild");
+        let mut t = LogTail::remote("rime.x", "Reading the log on rime…");
+        assert_eq!((t.next_from(), t.poll()), (None, Change::None));
+        let c = chunk(&f.0, t.next_from()).unwrap();
+        assert_eq!((c.from, c.end), (0, 7));
+        assert_eq!(t.feed(&c), Change::Restarted);
+        assert_eq!(t.lines(), ["a", "build"]);
+        assert_eq!(t.feed(&chunk(&f.0, t.next_from()).unwrap()), Change::None);
+        f.append("ing done\nc\n");
+        assert_eq!(t.feed(&chunk(&f.0, t.next_from()).unwrap()), Change::Added(1));
+        assert_eq!(t.lines(), ["a", "building done", "c"]);
+        // A new run starts the file over: the next chunk is all of it.
+        std::fs::write(&f.0, "new\n").unwrap();
+        let c = chunk(&f.0, t.next_from()).unwrap();
+        assert_eq!((c.from, c.end), (0, 4));
+        assert_eq!(t.feed(&c), Change::Restarted);
+        assert_eq!(t.lines(), ["new"]);
+        // A long log is cut to its end, from a whole line.
+        let long: String = (0..200_000).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&f.0, &long).unwrap();
+        let c = chunk(&f.0, None).unwrap();
+        assert!(c.from > 0 && c.end == long.len() as u64 && c.text.starts_with("line "), "{}", c.from);
+        assert!(c.text.len() as u64 <= MAX_BYTES);
+        assert!(chunk(Path::new("/nonexistent/yard.log"), None).is_none());
     }
 
     #[test]

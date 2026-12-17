@@ -8,6 +8,9 @@ use crate::size::human;
 
 /// A tile's status line: "cargo build 2/3 (try 2) · 1:04", "failed 6m · E0425".
 pub fn status_line(v: &TaskView, now: f64) -> String {
+    if let Some(at) = v.unreachable {
+        return format!("unreachable since {}", crate::schedule::next_label(at, now));
+    }
     let elapsed = now - v.since;
     match v.phase {
         Phase::Building => {
@@ -94,14 +97,19 @@ pub fn failure(v: &TaskView) -> Option<String> {
 
 /// The failure a board opens by itself when it is shown: the newest, once.
 /// `shown` is when the newest one already opened like that failed.
+/// Another machine's failure waits on its tile: opening its log reads it over
+/// the link, and acknowledges it there.
 pub fn fresh_failure(tasks: &[TaskView], shown: f64) -> Option<(String, f64)> {
-    let newest = tasks.iter().filter(|t| t.phase == Phase::Failed).max_by(|a, b| a.since.total_cmp(&b.since))?;
+    let newest = tasks.iter().filter(|t| t.phase == Phase::Failed && t.machine.is_none()).max_by(|a, b| a.since.total_cmp(&b.since))?;
     (newest.since > shown).then(|| (newest.id.clone(), newest.since))
 }
 
 /// The line under a tile's name: its latest parameter value ("seed 7731904"),
-/// or its description.
+/// or its description; another machine's task says whose it is first.
 pub fn subtitle(v: &TaskView) -> String {
+    if let Some(m) = &v.machine {
+        return if v.description.is_empty() { m.clone() } else { format!("{m} · {}", v.description) };
+    }
     if v.last.is_some() && matches!(v.phase, Phase::Running | Phase::Ok | Phase::Idle) {
         if let Some((n, h)) = v.params.iter().find_map(|p| p.history.first().map(|h| (&p.name, &h.value))) {
             return format!("{n} {h}");
@@ -118,7 +126,16 @@ pub fn spoken(v: &TaskView, now: f64) -> String {
         Confirm::None => "",
     };
     let place = v.target.as_ref().map(|t| format!(", {} {}", t.name, t.state())).unwrap_or_default();
-    format!("{}, {}{place}{guard}", v.label, status_line(v, now))
+    format!("{}, {}{place}{guard}", name(v), status_line(v, now))
+}
+
+/// A task's name where machines are mixed: its label, and whose it is when
+/// it is another machine's ("rime · daily report").
+pub fn name(v: &TaskView) -> String {
+    match &v.machine {
+        Some(m) => format!("{m} · {}", v.label),
+        None => v.label.clone(),
+    }
 }
 
 /// The target a tile shows, as a chip and on its edge: the task's own. Other

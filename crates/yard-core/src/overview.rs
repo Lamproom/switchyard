@@ -51,11 +51,13 @@ impl Need {
 }
 
 /// Failures (newest first), then missed runs, then schedules waiting for
-/// approval. Shelved tasks count: a red lamp is red wherever it sits.
+/// approval. Shelved tasks count: a red lamp is red wherever it sits. A
+/// machine out of reach says nothing new: its tiles are dimmed.
 pub fn needs(s: &Snapshot, now: f64) -> Vec<Need> {
     let mut v: Vec<(&TaskView, NeedKind)> = s
         .tasks
         .iter()
+        .filter(|t| t.unreachable.is_none())
         .filter_map(|t| {
             let kind = if t.phase == Phase::Failed {
                 NeedKind::Failed
@@ -73,12 +75,14 @@ pub fn needs(s: &Snapshot, now: f64) -> Vec<Need> {
     v.sort_by(|a, b| {
         rank(a.1).cmp(&rank(b.1)).then(b.0.since.partial_cmp(&a.0.since).unwrap_or(Ordering::Equal)).then(a.0.label.cmp(&b.0.label))
     });
-    v.into_iter().map(|(t, kind)| Need { id: t.id.clone(), kind, label: t.label.clone(), why: status::status_line(t, now) }).collect()
+    v.into_iter().map(|(t, kind)| Need { id: t.id.clone(), kind, label: status::name(t), why: status::status_line(t, now) }).collect()
 }
 
-/// The next scheduled runs, soonest first.
+/// The next scheduled runs, soonest first; a machine's that is out of reach
+/// are not known.
 pub fn coming(s: &Snapshot) -> Vec<&TaskView> {
-    let mut v: Vec<&TaskView> = s.tasks.iter().filter(|t| t.next_run.is_some() && t.approval.is_none() && !t.shelf).collect();
+    let mut v: Vec<&TaskView> =
+        s.tasks.iter().filter(|t| t.next_run.is_some() && t.approval.is_none() && !t.shelf && t.unreachable.is_none()).collect();
     v.sort_by(|a, b| a.next_run.partial_cmp(&b.next_run).unwrap_or(Ordering::Equal).then(a.label.cmp(&b.label)));
     v.truncate(COMING);
     v
@@ -124,6 +128,25 @@ mod tests {
         assert_eq!((n[3].mark(), n[3].action()), ("▲", "run now"));
         assert!(n[3].why.starts_with("missed 03:00"), "{}", n[3].why);
         assert_eq!(n[4].why, "schedule needs approval");
+    }
+
+    #[test]
+    fn a_peer_s_failure_is_named_with_its_machine_and_dimmed_when_out_of_reach() {
+        let theirs = |id: &str, unreachable: Option<f64>| TaskView {
+            phase: Phase::Failed,
+            since: 50.0,
+            machine: Some("rime".into()),
+            unreachable,
+            ..task(&format!("rime.{id}"))
+        };
+        let s =
+            snap(vec![theirs("backup", None), theirs("report", Some(40.0)), TaskView { next_run: Some(9.0), ..theirs("x", Some(1.0)) }]);
+        let n = needs(&s, 100.0);
+        assert_eq!(n.len(), 1);
+        assert_eq!((n[0].id.as_str(), n[0].label.as_str()), ("rime.backup", "rime · rime.backup"));
+        assert!(coming(&s).is_empty());
+        assert_eq!(crate::status::fresh_failure(&s.tasks, 0.0), None);
+        assert!(crate::status::status_line(&s.tasks[1], 100.0).starts_with("unreachable since "));
     }
 
     #[test]

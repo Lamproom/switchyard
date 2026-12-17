@@ -129,8 +129,9 @@ A systemd timer that already exists needs no task: a `[[timer]] unit =
 "<name>"` entry in the user's `config.toml` (ask first) puts its health on
 the board. A task on another machine running Switchyard (a `[[peer]]` in
 the user's config) is `<peer>.<id>` here: `yard peers` shows each machine,
-and `yard run rime.<id>` works only while the user's attended key is
-granted; schedule work on the machine that does it, never from here. A check that something is up (a site, a port, a host, a script's
+`yard log rime.<id>` reads its log over the link, and `yard run rime.<id>`
+works only while the user's attended key is granted; schedule work on the
+machine that does it, never from here. A check that something is up (a site, a port, a host, a script's
 verdict) is a probe, not a scheduled task: a `[probe.<id>]` table in a file
 in `tasks.d` with one of `http`, `tcp`, `ping` or `cmd` (and `every`,
 `fails`, `after`, `keyword`, `cert_days`). It records only changes, hands

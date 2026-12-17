@@ -1093,7 +1093,7 @@ before this machine's daemon hears of it:
 
 | | Requests |
 |---|---|
-| Read-only (`yard link`) | `ping`, `snapshot`, `subscribe` with `"kind":"snapshot"`, `history`, `runs` |
+| Read-only (`yard link`) | `ping`, `snapshot`, `subscribe` with `"kind":"snapshot"`, `history`, `runs`, `log` |
 | Attended (`yard link --attended`) | the above, and `run`, `run_at`, `stop`, `stop_run`, `ack` |
 | Never | everything else: `exec`, `reload`, `shutdown`, the board's own requests |
 
@@ -1131,10 +1131,23 @@ hooks = true                                    # also run hooks.on_finish/on_mi
   open; each snapshot that says a run finished there (`history_rev` moved)
   asks for the runs again.
 - **What is kept.** The peer's last snapshot, reduced to its summary (see
-  Summary), and its History, copied record by record into
-  `~/.local/state/switchyard/peers/<name>/runs.jsonl` (trimmed like this
-  machine's own). The copy is what lets a board show a peer's runs while it
-  is away, and keeps the place to resume from.
+  Summary), its tasks and its probes, in
+  `~/.local/state/switchyard/peers/<name>/copy.json`; and its History,
+  copied record by record into `peers/<name>/runs.jsonl` (trimmed like this
+  machine's own). A task keeps what a board draws (its id as
+  `<peer>.<id>`, label, description, tags, guards, phase and since, step,
+  message, error, last run, typical time, variants, schedule, next and
+  missed runs) and not what only matters where it runs (paths, command,
+  parameters, memory, use); a peer's execs are left out. A probe leaves out
+  when it was checked, how long that took and when it is checked next. So
+  an unchanged peer changes nothing here, however often its probes run. The
+  copy is what lets a board show a peer's tasks, probes and runs while it is
+  away, across a restart here too, and keeps the place to resume from.
+- **Logs.** `log` for `<peer>.<id>` (`yard log rime.daily-report`, a
+  board's log of a peer's tile) goes to the peer over the read-only link
+  that is open anyway, and its answer comes back as if the task were here.
+  While the link is down the answer is "rime is unreachable since 14:02";
+  a peer whose `yard` is too old to send logs says so.
 - **Losing it.** When the link ends (the peer is off, its daemon stopped,
   ssh refused), the peer is `down` with the last thing ssh or the far end
   said, and dialed again after 10 seconds, doubling to 5 minutes while it
@@ -1161,9 +1174,13 @@ hooks = true                                    # also run hooks.on_finish/on_mi
 
 The snapshot lists `peers`, each with `name`, `host`, `state`
 (`connecting`, `up` or `down`), `since`, `reason`, `attended` (whether an
-`attended` command is set), `summary` (its last `MachineSummary`) and `runs`
-(records copied). `yard peers` prints them and exits 1 while one is
-unreachable.
+`attended` command is set), `summary` (its last `MachineSummary`), `runs`
+(records copied), `tasks` (each task as above, with `machine` its name and,
+while the link is down, `unreachable` since when) and `probes`. The
+snapshot's own `machine` is what this machine is called among its peers
+(`[summary] name`, else its host name). `yard peers` prints them and exits 1
+while one is unreachable; `yard probes` prints each peer's probes after this
+machine's.
 
 ## Summary
 
@@ -1371,6 +1388,7 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | `~/.local/state/switchyard/timers/<id>.log` | A watched timer's last run, from the journal. |
 | `~/.local/state/switchyard/hooks.log` | What `hooks.on_finish`, `hooks.on_missed` and `hooks.on_probe` printed, run by run. |
 | `~/.local/state/switchyard/peers/<name>/runs.jsonl` | A peer's History, copied over its link. |
+| `~/.local/state/switchyard/peers/<name>/copy.json` | A peer's last summary, tasks and probes, as its link last showed them. |
 | `~/.local/state/switchyard/probes.json` | Where each probe stands: up or down since when, failures in a row, its last check. |
 | `~/.local/state/switchyard/probes.jsonl` | Every probe change, one JSON line each (`at`, `probe`, `label`, `status`, `reason`, `down_secs`). |
 | `~/.local/state/switchyard/inspection.json` | Inspection cache: per repo, the HEAD it was read at and per-month counts. Only with `[inspection]`. |
@@ -1741,6 +1759,7 @@ and stream events.
 {"cmd":"mark","id":"kepler-deck","commit":"ad6132a","failed":null}
 {"cmd":"exec","dir":"/home/me/code/kepler","argv":["make","test"],"env":{"PATH":"..."},"mem":"4G","follow":true}
 {"cmd":"ack","phase":"all","id":"undertow"}
+{"cmd":"log","id":"rime.daily-report","from":48113}
 {"cmd":"toggle","anchor":{"monitor":"DP-2","edge":"bottom","x":2310,"y":1428,"reserved":[0,0,0,24]}}
 {"cmd":"subscribe","kind":"board"}
 ```
@@ -1770,6 +1789,15 @@ keep the connection open and stream that one run:
 
 A run that has already ended is answered from the history; one nobody knows
 is an error reply.
+
+`log` reads a task's log (or, with `"run":<id>`, that run's copy in
+History) from byte `from` on, or its last 768 KB from a whole line without
+it, and answers `{"ok":true,"log":{"from":n,"end":n,"text":"..."}}`. The
+next read asks from `end`; an answer whose `from` is not what was asked
+means the log started over (a new run) or was cut, and its text is all
+there is now. A task with no log yet answers an empty `log` and a
+`message`. It is how a board reads a log that is on another machine, and
+the one log request a read-only link passes on.
 
 `exec` takes `"on":"<place>"` (or `"here"`) for `--on` and `--here`. A run on
 a place says where it went in its `queued` and `building` messages ("frost

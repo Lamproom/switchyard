@@ -1,7 +1,8 @@
 //! The grid both boards draw: which tiles, in what order, with which letters,
 //! and how the selection moves over them.
 
-use crate::model::{Phase, Snapshot, TaskView};
+use crate::model::{Phase, ProbeView, Snapshot, TaskView};
+use crate::probe::Status as ProbeStatus;
 use crate::search::{floor, score};
 use std::cmp::Ordering;
 
@@ -15,50 +16,127 @@ pub fn is_exec(t: &TaskView) -> bool {
     t.id.starts_with("exec.")
 }
 
-/// One chip on the Tasks tab: a `[[tab]]`, or a tag no `[[tab]]` covers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The Monitors chip's name: the probes, per machine, instead of tiles.
+pub const MONITORS: &str = "Monitors";
+
+/// What a chip picks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChipKind {
+    /// This machine's tasks with one of its tags.
+    #[default]
+    Tags,
+    /// Every task of one peer.
+    Machine,
+    /// No tiles: every machine's probes.
+    Monitors,
+}
+
+/// One chip on the Tasks tab: a `[[tab]]`, a peer, the Monitors, or a tag no
+/// `[[tab]]` covers.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Chip {
     pub name: String,
     pub tags: Vec<String>,
-    /// From a `[[tab]]`; the others are tags of their own.
+    /// From a `[[tab]]` (or a peer, or the Monitors); the others are tags of
+    /// their own.
     pub configured: bool,
     pub count: usize,
     pub failed: usize,
+    pub kind: ChipKind,
+    /// A peer's link is down: since when. Its chip is dimmed.
+    pub unreachable: Option<f64>,
 }
 
 impl Chip {
     fn has(&self, t: &TaskView) -> bool {
-        !t.shelf && t.tags.iter().any(|g| self.tags.contains(g))
+        match self.kind {
+            ChipKind::Tags => !t.shelf && t.machine.is_none() && t.tags.iter().any(|g| self.tags.contains(g)),
+            ChipKind::Machine => t.machine.as_deref() == Some(self.name.as_str()),
+            ChipKind::Monitors => false,
+        }
     }
 
     /// What a screen reader says for it.
     pub fn spoken(&self) -> String {
-        TabLabel { name: self.name.clone(), count: self.count, failed: self.failed }.spoken()
+        let s = TabLabel { name: self.name.clone(), count: self.count, failed: self.failed }.spoken();
+        match self.unreachable {
+            Some(_) => format!("{s}, unreachable"),
+            None => s,
+        }
+    }
+
+    /// Its tooltip.
+    pub fn tip(&self, s: &Snapshot, now: f64) -> String {
+        match self.kind {
+            ChipKind::Tags if self.configured => "shift+click adds it to the others".into(),
+            ChipKind::Tags => format!("the tag {}; shift+click adds it to the others", self.name),
+            ChipKind::Machine => {
+                let p = s.peers.iter().find(|p| p.name == self.name);
+                let link = p.map(|p| link_words(p, now)).unwrap_or_default();
+                format!("{}'s tasks: {link}; shift+click adds it to the others", self.name)
+            }
+            ChipKind::Monitors => "the probes of every machine".into(),
+        }
     }
 }
 
+/// How a peer's link stands, in words: "linked since 09:12", "unreachable
+/// since 14:02: Connection refused", "connecting".
+pub fn link_words(p: &crate::model::PeerView, now: f64) -> String {
+    let at = crate::schedule::next_label(p.since, now);
+    match p.state.as_str() {
+        "up" => format!("linked since {at}"),
+        "down" if p.reason.is_empty() => format!("unreachable since {at}"),
+        "down" => format!("unreachable since {at}: {}", p.reason),
+        _ => "connecting".into(),
+    }
+}
+
+/// The whole swarm as a board draws it: this machine's tasks, then each
+/// peer's (`<peer>.<id>`), in the config's order. Everything else is this
+/// machine's.
+pub fn swarm(mut s: Snapshot) -> Snapshot {
+    let theirs: Vec<TaskView> = s.peers.iter().flat_map(|p| p.tasks.iter().cloned()).collect();
+    s.tasks.extend(theirs);
+    s
+}
+
 /// The Tasks tab's chips: each `[[tab]]` with tags, in the order written,
-/// then each tag of a task on the board that none of them covers, by name.
-/// Execs come and go, so their tags make no chips. A `[[tab]]` without tags
-/// is everything, which the "All" chip already is.
+/// each peer with tasks, the Monitors when any machine has probes, then each
+/// tag of a task on the board that none of them covers, by name. Execs come
+/// and go, so their tags make no chips; nor do a peer's tasks', which its own
+/// chip covers. A `[[tab]]` without tags is everything, which the "All" chip
+/// already is.
 pub fn chips(s: &Snapshot) -> Vec<Chip> {
     let mut v: Vec<Chip> = s
         .tabs
         .iter()
         .filter(|t| !t.tags.is_empty())
-        .map(|t| Chip { name: t.name.clone(), tags: t.tags.clone(), configured: true, count: 0, failed: 0 })
+        .map(|t| Chip { name: t.name.clone(), tags: t.tags.clone(), configured: true, ..Default::default() })
         .collect();
+    let covered = |v: &[Chip], g: &String| v.iter().any(|c| c.tags.contains(g));
     let mut loose: Vec<&String> = s
         .tasks
         .iter()
-        .filter(|t| !t.shelf && !is_exec(t))
+        .filter(|t| !t.shelf && !is_exec(t) && t.machine.is_none())
         .flat_map(|t| &t.tags)
-        .filter(|g| !v.iter().any(|c| c.tags.contains(g)))
+        .filter(|g| !covered(&v, g))
         .collect();
     loose.sort();
     loose.dedup();
-    v.extend(loose.into_iter().map(|g| Chip { name: g.clone(), tags: vec![g.clone()], configured: false, count: 0, failed: 0 }));
-    for c in &mut v {
+    for p in s.peers.iter().filter(|p| s.tasks.iter().any(|t| t.machine.as_deref() == Some(p.name.as_str()))) {
+        let unreachable = (p.state == "down").then_some(p.since);
+        v.push(Chip { name: p.name.clone(), configured: true, kind: ChipKind::Machine, unreachable, ..Default::default() });
+    }
+    let groups = monitors(s);
+    if groups.iter().any(|g| !g.probes.is_empty()) {
+        let count = groups.iter().map(|g| g.probes.len()).sum();
+        let failed =
+            groups.iter().filter(|g| g.unreachable.is_none()).flat_map(|g| &g.probes).filter(|p| p.status == ProbeStatus::Down).count();
+        v.push(Chip { name: MONITORS.into(), configured: true, kind: ChipKind::Monitors, count, failed, ..Default::default() });
+    }
+    v.extend(loose.into_iter().map(|g| Chip { name: g.clone(), tags: vec![g.clone()], ..Default::default() }));
+    for c in v.iter_mut().filter(|c| c.kind != ChipKind::Monitors) {
         c.count = s.tasks.iter().filter(|t| c.has(t)).count();
         c.failed = failed(s.tasks.iter().filter(|t| c.has(t)));
     }
@@ -68,18 +146,94 @@ pub fn chips(s: &Snapshot) -> Vec<Chip> {
 /// The chip a board starts on: the first `[[tab]]`, as the first tab was;
 /// none ("All") without one.
 pub fn first_chip(chips: &[Chip]) -> Option<String> {
-    chips.iter().find(|c| c.configured).map(|c| c.name.clone())
+    chips.iter().find(|c| c.configured && c.kind == ChipKind::Tags).map(|c| c.name.clone())
+}
+
+/// What is picked after a click on a chip (`None`: All), with Shift (`add`)
+/// or without. The Monitors show alone: a click on them picks only them, and
+/// adding another chip leaves them.
+pub fn pick(picked: &[String], name: Option<&str>, add: bool) -> Vec<String> {
+    match name {
+        None => vec![],
+        Some(MONITORS) => vec![MONITORS.into()],
+        Some(n) if add => {
+            let mut p: Vec<String> = picked.iter().filter(|x| *x != MONITORS).cloned().collect();
+            match p.iter().position(|x| x == n) {
+                Some(i) => {
+                    p.remove(i);
+                }
+                None => p.push(n.into()),
+            }
+            p
+        }
+        Some(n) => vec![n.into()],
+    }
+}
+
+/// Whether the Monitors are what is picked.
+pub fn monitors_picked(picked: &[String]) -> bool {
+    picked.iter().any(|p| p == MONITORS)
 }
 
 /// The tiles under the chips picked by name (none picked: every task off
-/// the Shelf): pinned ones in place, the rest by name, and passing execs
-/// after them all so they take no other tile's letter. A name no chip has
-/// any more counts as none.
+/// the Shelf): this machine's first, then each peer's in the config's
+/// order; pinned ones in place, the rest by name, and passing execs after
+/// them all so they take no other tile's letter. A name no chip has any
+/// more counts as none.
 pub fn chip_order<'a>(s: &'a Snapshot, chips: &[Chip], picked: &[String]) -> Vec<&'a TaskView> {
     let on: Vec<&Chip> = chips.iter().filter(|c| picked.contains(&c.name)).collect();
     let mut list: Vec<&TaskView> = s.tasks.iter().filter(|t| !t.shelf && (on.is_empty() || on.iter().any(|c| c.has(t)))).collect();
-    list.sort_by_cached_key(|t| (is_exec(t), t.pin.is_none(), t.pin.unwrap_or(0), t.label.to_lowercase(), t.id.clone()));
+    let rank = |t: &TaskView| match &t.machine {
+        None => 0,
+        Some(m) => 1 + s.peers.iter().position(|p| &p.name == m).unwrap_or(s.peers.len()),
+    };
+    list.sort_by_cached_key(|t| (is_exec(t), rank(t), t.pin.is_none(), t.pin.unwrap_or(0), t.label.to_lowercase(), t.id.clone()));
     list
+}
+
+/// One machine's probes, as the Monitors show them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Monitors<'a> {
+    /// Its name; empty for this machine when the daemon gave none.
+    pub machine: String,
+    /// It is another machine.
+    pub peer: bool,
+    /// Its link is down: since when.
+    pub unreachable: Option<f64>,
+    /// How its link stands, for a peer ("unreachable since 14:02").
+    pub link: Option<&'a crate::model::PeerView>,
+    pub probes: Vec<&'a ProbeView>,
+}
+
+/// The probes of every machine: this one's, then each peer's that has any,
+/// in the config's order; down ones first, then held, unknown and up, each
+/// by name.
+pub fn monitors(s: &Snapshot) -> Vec<Monitors<'_>> {
+    let order = |p: &ProbeView| match p.status {
+        ProbeStatus::Down => 0,
+        ProbeStatus::Held => 1,
+        ProbeStatus::Unknown => 2,
+        ProbeStatus::Up => 3,
+    };
+    fn sorted(v: &[ProbeView], order: impl Fn(&ProbeView) -> u8) -> Vec<&ProbeView> {
+        let mut v: Vec<&ProbeView> = v.iter().collect();
+        v.sort_by_cached_key(|p| (order(p), p.label.to_lowercase(), p.id.clone()));
+        v
+    }
+    let mut out = vec![];
+    if !s.probes.is_empty() {
+        out.push(Monitors { machine: s.machine.clone(), peer: false, unreachable: None, link: None, probes: sorted(&s.probes, order) });
+    }
+    for p in s.peers.iter().filter(|p| !p.probes.is_empty()) {
+        out.push(Monitors {
+            machine: p.name.clone(),
+            peer: true,
+            unreachable: (p.state == "down").then_some(p.since),
+            link: Some(p),
+            probes: sorted(&p.probes, order),
+        });
+    }
+    out
 }
 
 /// `[` and `]`: from the chips picked to the one before or after, through
@@ -118,9 +272,10 @@ pub fn recent<'a>(s: &'a Snapshot, shown: &[String]) -> Vec<&'a TaskView> {
     v
 }
 
-/// How many of these tasks are red.
+/// How many of these tasks are red. A task on a machine that is out of
+/// reach is dimmed, not red.
 pub fn failed<'a>(tasks: impl IntoIterator<Item = &'a TaskView>) -> usize {
-    tasks.into_iter().filter(|t| t.phase == Phase::Failed).count()
+    tasks.into_iter().filter(|t| t.phase == Phase::Failed && t.unreachable.is_none()).count()
 }
 
 /// One tab as the tab row shows it.
@@ -312,6 +467,74 @@ mod tests {
         assert_eq!(step_chip(&c, &pick(&["Games"]), -1), None);
         assert_eq!(step_chip(&c, &[], -1).as_deref(), Some("desk"));
         assert_eq!(step_chip(&c, &pick(&["desk"]), 1), None);
+    }
+
+    #[test]
+    fn the_swarm_puts_this_machine_first_and_each_peer_under_its_chip() {
+        use crate::model::PeerView;
+        use crate::probe::Status;
+        let probe = |id: &str, status: Status| ProbeView { id: id.into(), label: id.into(), status, ..Default::default() };
+        let theirs = |peer: &str, id: &str, tags: &[&str]| TaskView { machine: Some(peer.into()), ..tagged(id, tags) }.for_peer(peer);
+        let mut s = tabbed(vec![tagged("zebra", &["games"]), tagged("app", &["work"])]);
+        s.machine = "frost".into();
+        s.probes = vec![probe("dns", Status::Up), probe("web", Status::Down)];
+        s.peers = vec![
+            PeerView {
+                name: "rime".into(),
+                state: "up".into(),
+                tasks: vec![TaskView { phase: Phase::Failed, ..theirs("rime", "backup", &["games"]) }, theirs("rime", "aaa", &["nas"])],
+                probes: vec![probe("smart", Status::Held)],
+                ..Default::default()
+            },
+            PeerView {
+                name: "hoarfrost".into(),
+                state: "down".into(),
+                since: 7.0,
+                probes: vec![probe("plex", Status::Down), probe("npm", Status::Up)],
+                ..Default::default()
+            },
+        ];
+        let s = swarm(s);
+        assert_eq!(ids(chip_order(&s, &[], &[])), ["app", "zebra", "rime.aaa", "rime.backup"]);
+        let c = chips(&s);
+        let got: Vec<(&str, ChipKind, usize, usize)> = c.iter().map(|c| (c.name.as_str(), c.kind, c.count, c.failed)).collect();
+        // A peer's tags make no chips, and a `[[tab]]` is this machine's.
+        assert_eq!(
+            got,
+            [
+                ("Games", ChipKind::Tags, 1, 0),
+                ("Ships", ChipKind::Tags, 0, 0),
+                ("rime", ChipKind::Machine, 2, 1),
+                (MONITORS, ChipKind::Monitors, 5, 1),
+                ("work", ChipKind::Tags, 1, 0)
+            ]
+        );
+        assert_eq!(first_chip(&c).as_deref(), Some("Games"));
+        assert_eq!(ids(chip_order(&s, &c, &["rime".into()])), ["rime.aaa", "rime.backup"]);
+        assert!(chip_order(&s, &c, &[MONITORS.into()]).is_empty());
+        // Down first; a peer without probes has no group, one out of reach is dimmed.
+        let m = monitors(&s);
+        let got: Vec<(&str, Option<f64>, Vec<&str>)> =
+            m.iter().map(|g| (g.machine.as_str(), g.unreachable, g.probes.iter().map(|p| p.id.as_str()).collect())).collect();
+        assert_eq!(
+            got,
+            [("frost", None, vec!["web", "dns"]), ("rime", None, vec!["smart"]), ("hoarfrost", Some(7.0), vec!["plex", "npm"])]
+        );
+        // Without tabs, the board still starts on All, not on a machine.
+        let bare = Snapshot { tasks: s.tasks.clone(), peers: s.peers.clone(), ..Default::default() };
+        assert_eq!(first_chip(&chips(&bare)), None);
+    }
+
+    #[test]
+    fn the_monitors_are_picked_alone() {
+        let p = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(pick(&p(&["Games"]), Some(MONITORS), true), p(&[MONITORS]));
+        assert_eq!(pick(&p(&[MONITORS]), Some("Games"), true), p(&["Games"]));
+        assert_eq!(pick(&p(&["Games"]), Some("desk"), true), p(&["Games", "desk"]));
+        assert_eq!(pick(&p(&["Games", "desk"]), Some("desk"), true), p(&["Games"]));
+        assert_eq!(pick(&p(&["Games"]), Some("desk"), false), p(&["desk"]));
+        assert_eq!(pick(&p(&["Games"]), None, true), p(&[]));
+        assert!(monitors_picked(&p(&[MONITORS])) && !monitors_picked(&p(&["Games"])));
     }
 
     #[test]

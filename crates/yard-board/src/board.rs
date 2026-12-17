@@ -1100,7 +1100,7 @@ impl Board {
         while let Some(c) = self.chips.first_child() {
             self.chips.remove(&c);
         }
-        let all = grid::Chip { name: "All".into(), tags: vec![], configured: true, count: total, failed: red };
+        let all = grid::Chip { name: "All".into(), configured: true, count: total, failed: red, ..Default::default() };
         for (c, on, name) in std::iter::once((&all, picked.is_empty(), None))
             .chain(chips.iter().map(|c| (c, picked.contains(&c.name), Some(c.name.clone()))))
         {

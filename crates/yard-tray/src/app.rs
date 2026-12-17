@@ -1521,7 +1521,13 @@ impl App {
             return;
         }
         let board = || s.tasks.iter().filter(|t| !t.shelf);
-        let all = grid::Chip { name: "All".into(), tags: vec![], configured: true, count: board().count(), failed: grid::failed(board()) };
+        let all = grid::Chip {
+            name: "All".into(),
+            configured: true,
+            count: board().count(),
+            failed: grid::failed(board()),
+            ..Default::default()
+        };
         let picked = self.picked.clone().unwrap_or_else(|| grid::first_chip(&chips).into_iter().collect());
         let mut clicked = None;
         ui.horizontal_wrapped(|ui| {

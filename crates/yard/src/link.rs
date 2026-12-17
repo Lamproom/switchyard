@@ -10,13 +10,18 @@ use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 use yard_core::protocol::{request, Reply, Request, SubKind, VERSION};
 
-/// What a link may ask. A read-only link reads state and History; an
+/// What a link may ask. A read-only link reads state, History and logs; an
 /// attended one (`--attended`, the key that needs a person) may also start,
 /// stop and acknowledge.
 pub fn allowed(req: &Request, attended: bool) -> Result<(), String> {
     let read = matches!(
         req,
-        Request::Ping | Request::Snapshot | Request::Subscribe { kind: SubKind::Snapshot } | Request::History { .. } | Request::Runs { .. }
+        Request::Ping
+            | Request::Snapshot
+            | Request::Subscribe { kind: SubKind::Snapshot }
+            | Request::History { .. }
+            | Request::Runs { .. }
+            | Request::Log { .. }
     );
     let control =
         matches!(req, Request::Run { .. } | Request::RunAt { .. } | Request::Stop { .. } | Request::StopRun { .. } | Request::Ack { .. });
@@ -107,6 +112,7 @@ mod tests {
         assert!(allowed(&Request::Snapshot, false).is_ok());
         assert!(allowed(&Request::Runs { after: 0.0, limit: None }, false).is_ok());
         assert!(allowed(&Request::Subscribe { kind: SubKind::Snapshot }, false).is_ok());
+        assert!(allowed(&Request::Log { id: "x".into(), run: Some(3), from: None }, false).is_ok());
         assert!(allowed(&Request::Subscribe { kind: SubKind::Board }, true).is_err());
         assert!(allowed(&run, false).unwrap_err().contains("attended"));
         assert!(allowed(&run, true).is_ok());

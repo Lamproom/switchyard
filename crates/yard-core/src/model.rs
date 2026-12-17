@@ -275,6 +275,48 @@ pub struct TaskView {
     /// while it is here or waits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
+    /// Another machine's task, as a peer's link shows it here: that machine's
+    /// name. Its id is then `<machine>.<id>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// That machine's link is down: since when (unix seconds, this machine's
+    /// clock). What the task shows is the last it heard.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreachable: Option<f64>,
+}
+
+impl TaskView {
+    /// This task as another machine's board shows it: `<peer>.<id>`, with
+    /// what only matters where it runs (its paths, command, parameters,
+    /// memory and use) left out, so a peer's copy stays small and changes
+    /// only when its state does.
+    pub fn for_peer(&self, peer: &str) -> TaskView {
+        TaskView {
+            id: format!("{peer}.{}", self.id),
+            label: self.label.clone(),
+            description: self.description.clone(),
+            tags: self.tags.clone(),
+            heavy: self.heavy,
+            confirm: self.confirm,
+            stop_confirm: self.stop_confirm,
+            phase: self.phase,
+            since: self.since,
+            step: self.step.clone(),
+            message: self.message.clone(),
+            error: self.error.clone(),
+            last: self.last.clone(),
+            typical: self.typical,
+            variants: self.variants.clone(),
+            has_run: self.has_run,
+            schedule: self.schedule.clone(),
+            next_run: self.next_run,
+            next_label: self.next_label.clone(),
+            overdue: self.overdue.clone(),
+            watched: self.watched,
+            machine: Some(peer.to_string()),
+            ..Default::default()
+        }
+    }
 }
 
 /// A repo's schedule that does not run before someone approved it.
@@ -551,6 +593,10 @@ pub struct Snapshot {
     /// Each peer this daemon links to, in the config's order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<PeerView>,
+    /// What this machine is called among its peers (`[summary] name`, else
+    /// its host name).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub machine: String,
 }
 
 /// Another machine's daemon, as its link shows it.
@@ -573,6 +619,13 @@ pub struct PeerView {
     pub summary: Option<crate::summary::MachineSummary>,
     /// Records copied from its History.
     pub runs: usize,
+    /// Its tasks as of its last snapshot (see [`TaskView::for_peer`]), each
+    /// with `unreachable` set while its link is down; kept while it is.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<TaskView>,
+    /// Its probes as of its last snapshot (see [`ProbeView::steady`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub probes: Vec<ProbeView>,
 }
 
 /// A probe and where it stands.
@@ -604,6 +657,15 @@ pub struct ProbeView {
     pub after: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+}
+
+impl ProbeView {
+    /// The probe without what moves at every check (when it was checked, how
+    /// long that took, when it is checked next): another machine's copy,
+    /// which then changes only when the probe's state does.
+    pub fn steady(&self) -> ProbeView {
+        ProbeView { checked: None, ms: None, next: 0.0, ..self.clone() }
+    }
 }
 
 /// A place: another machine whose Docker takes execs, as a lane of the main

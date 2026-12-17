@@ -1,10 +1,13 @@
 //! Links to other machines' daemons: one SSH session to `yard link` on each
 //! peer, kept open, carrying its snapshots and the runs it finishes. The
 //! runs are copied into `peers/<name>/runs.jsonl`, so its History can be read
-//! here while it is away. See "Links" in docs/design.md.
+//! here while it is away, and its tasks and probes into
+//! `peers/<name>/copy.json`, so a board shows them while it is. A log is read
+//! over the same link. See "Links" in docs/design.md.
 
 use super::*;
 use std::process::{Child, ChildStdin, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use yard_core::config::PeerConfig;
 use yard_core::summary::MachineSummary;
@@ -21,14 +24,73 @@ pub enum PeerEvent {
     Down(String),
 }
 
+/// What is kept of a peer's last snapshot, here and in `copy.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+struct Copy {
+    summary: Option<MachineSummary>,
+    /// As a board here shows them: `<peer>.<id>`, see [`TaskView::for_peer`].
+    tasks: Vec<TaskView>,
+    probes: Vec<ProbeView>,
+}
+
+impl Copy {
+    /// What of a snapshot is kept: none of what moves with every check or
+    /// every second, so an unchanged peer changes nothing here.
+    fn of(snap: &Snapshot, name: &str) -> Copy {
+        Copy {
+            summary: Some(MachineSummary::of(snap, name)),
+            tasks: snap.tasks.iter().filter(|t| !yard_core::grid::is_exec(t)).map(|t| t.for_peer(name)).collect(),
+            probes: snap.probes.iter().map(ProbeView::steady).collect(),
+        }
+    }
+
+    fn load(name: &str) -> Copy {
+        std::fs::read_to_string(copy_file(name)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    fn save(&self, name: &str) {
+        let path = copy_file(name);
+        if let Some(d) = path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        if let Ok(text) = serde_json::to_string(self) {
+            let _ = crate::history::write_whole(&path, &text);
+        }
+    }
+}
+
+/// The far end's stdin, and who waits for each answer it has not given yet,
+/// in the order asked (`None`: the link's own `runs`). Requests and answers
+/// keep their order on a link, so the next answer is the oldest waiter's.
+#[derive(Default)]
+struct Wire {
+    stdin: Option<ChildStdin>,
+    waiting: VecDeque<Option<Sender<Reply>>>,
+}
+
+impl Wire {
+    /// Sends one request; false when the link is gone.
+    fn ask(&mut self, req: &Request, waiter: Option<Sender<Reply>>) -> bool {
+        let Some(stdin) = self.stdin.as_mut() else { return false };
+        let line = serde_json::to_string(req).unwrap_or_default();
+        let ok = stdin.write_all(line.as_bytes()).and_then(|()| stdin.write_all(b"\n")).and_then(|()| stdin.flush()).is_ok();
+        if ok && !matches!(req, Request::Subscribe { .. }) {
+            self.waiting.push_back(waiter);
+        }
+        ok
+    }
+}
+
 /// One peer: its config, how its link stands, and what it last said.
 pub struct Peer {
     pub cfg: PeerConfig,
     state: &'static str,
     since: f64,
     reason: String,
-    summary: Option<MachineSummary>,
+    copy: Copy,
     runs: usize,
+    wire: Arc<Mutex<Wire>>,
     /// Which dial this is; events from an older one are dropped.
     gen: u64,
     next_try: f64,
@@ -39,13 +101,15 @@ pub struct Peer {
 impl Peer {
     fn new(cfg: PeerConfig, t: f64) -> Peer {
         let runs = mirror_count(&cfg.name);
+        let copy = Copy::load(&cfg.name);
         Peer {
             cfg,
             state: "connecting",
             since: t,
             reason: String::new(),
-            summary: None,
+            copy,
             runs,
+            wire: Arc::new(Mutex::new(Wire::default())),
             gen: 0,
             next_try: t,
             wait: RETRY.0,
@@ -68,6 +132,11 @@ pub fn mirror_file(name: &str) -> PathBuf {
     paths::state_dir().join("peers").join(name).join("runs.jsonl")
 }
 
+/// Where its last tasks and probes are kept.
+fn copy_file(name: &str) -> PathBuf {
+    paths::state_dir().join("peers").join(name).join("copy.json")
+}
+
 fn mirror_count(name: &str) -> usize {
     std::fs::read_to_string(mirror_file(name)).map(|t| t.lines().count()).unwrap_or(0)
 }
@@ -85,6 +154,7 @@ impl Daemon {
     /// Takes the peers as the config now says: a changed one is dialed
     /// again, a removed one hung up on.
     pub(super) fn reload_peers(&mut self) {
+        self.machine = crate::sys::machine_name(&self.cfg);
         let (usable, why) = self.cfg.usable_peers();
         let file = paths::tilde(&paths::config_file());
         self.problems.extend(why.into_iter().map(|message| Problem { file: file.clone(), message }));
@@ -110,9 +180,9 @@ impl Daemon {
             }
             p.gen += 1;
             p.next_try = f64::MAX;
-            let (cfg, gen, tx, child) = (p.cfg.clone(), p.gen, self.tx.clone(), p.child.clone());
+            let (cfg, gen, tx, child, wire) = (p.cfg.clone(), p.gen, self.tx.clone(), p.child.clone(), p.wire.clone());
             std::thread::spawn(move || {
-                let why = link(&cfg, gen, &tx, &child);
+                let why = link(&cfg, gen, &tx, &child, &wire);
                 let _ = tx.send(Msg::Peer(cfg.name.clone(), gen, PeerEvent::Down(why)));
                 let _ = tx.send(Msg::Wake);
             });
@@ -124,7 +194,7 @@ impl Daemon {
         let Some(p) = self.peers.iter_mut().find(|p| p.cfg.name == name && p.gen == gen) else { return };
         match ev {
             PeerEvent::Snapshot(snap) => {
-                let mut s = MachineSummary::of(&snap, name);
+                let mut c = Copy::of(&snap, name);
                 if p.state != "up" {
                     p.state = "up";
                     p.since = t;
@@ -133,12 +203,18 @@ impl Daemon {
                     self.dirty = true;
                 }
                 // Its clock moves every time; what it says need not.
-                let same = p.summary.as_ref().is_some_and(|o| {
+                let at = snap.now;
+                if let (Some(s), Some(o)) = (c.summary.as_mut(), p.copy.summary.as_ref()) {
                     s.now = o.now;
-                    *o == s
-                });
-                s.now = snap.now;
-                p.summary = Some(s);
+                }
+                let same = p.copy == c;
+                if let Some(s) = c.summary.as_mut() {
+                    s.now = at;
+                }
+                if !same {
+                    c.save(name);
+                }
+                p.copy = c;
                 self.dirty |= !same;
             }
             PeerEvent::Runs(recs, count, first) => {
@@ -180,15 +256,20 @@ impl Daemon {
     pub(super) fn peer_views(&self) -> Vec<PeerView> {
         self.peers
             .iter()
-            .map(|p| PeerView {
-                name: p.cfg.name.clone(),
-                host: p.cfg.host.clone(),
-                state: p.state.into(),
-                since: p.since,
-                reason: p.reason.clone(),
-                attended: p.cfg.attended.is_some(),
-                summary: p.summary.clone(),
-                runs: p.runs,
+            .map(|p| {
+                let unreachable = (p.state == "down").then_some(p.since);
+                PeerView {
+                    name: p.cfg.name.clone(),
+                    host: p.cfg.host.clone(),
+                    state: p.state.into(),
+                    since: p.since,
+                    reason: p.reason.clone(),
+                    attended: p.cfg.attended.is_some(),
+                    summary: p.copy.summary.clone(),
+                    runs: p.runs,
+                    tasks: p.copy.tasks.iter().map(|t| TaskView { unreachable, ..t.clone() }).collect(),
+                    probes: p.copy.probes.clone(),
+                }
             })
             .collect()
     }
@@ -220,14 +301,17 @@ fn shell_words(s: &str) -> String {
 }
 
 /// Holds one link open until it drops; returns why it did.
-fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Child>>>) -> String {
+fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Child>>>, wire: &Arc<Mutex<Wire>>) -> String {
     let mut child = match link_command(&cfg.ssh, &cfg.host, &cfg.yard, false).spawn() {
         Ok(c) => c,
         Err(e) => return format!("could not run {}: {e}", cfg.ssh.first().map(String::as_str).unwrap_or("ssh")),
     };
-    let (Some(mut stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
+    let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
         return "no pipes to ssh".into();
     };
+    if let Ok(mut w) = wire.lock() {
+        *w = Wire { stdin: Some(stdin), waiting: VecDeque::new() };
+    }
     // ssh's own complaints, the last line kept as the reason.
     let said = Arc::new(Mutex::new(String::new()));
     {
@@ -248,12 +332,9 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
     }
     let (mut after, mut seen) = mirror_cursor(&cfg.name);
     let mut first = after == 0.0;
-    let ask = |stdin: &mut ChildStdin, req: &Request| -> bool {
-        let line = serde_json::to_string(req).unwrap_or_default();
-        stdin.write_all(line.as_bytes()).and_then(|()| stdin.write_all(b"\n")).and_then(|()| stdin.flush()).is_ok()
-    };
-    let mut ok = ask(&mut stdin, &Request::Subscribe { kind: SubKind::Snapshot });
-    ok = ok && ask(&mut stdin, &Request::Runs { after, limit: None });
+    let ask = |req: &Request| -> bool { wire.lock().is_ok_and(|mut w| w.ask(req, None)) };
+    let mut ok = ask(&Request::Subscribe { kind: SubKind::Snapshot });
+    ok = ok && ask(&Request::Runs { after, limit: None });
     let mut rev = None;
     let mut refused = None;
     for line in BufReader::new(stdout).lines() {
@@ -265,7 +346,7 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
             if let Event::Snapshot(snap) = Event::decode(&line) {
                 // A run finished there: copy it.
                 if rev.is_some_and(|r| r != snap.history_rev) {
-                    ok = ask(&mut stdin, &Request::Runs { after, limit: None });
+                    ok = ask(&Request::Runs { after, limit: None });
                 }
                 rev = Some(snap.history_rev);
                 let _ = tx.send(Msg::Peer(cfg.name.clone(), gen, PeerEvent::Snapshot(snap)));
@@ -274,6 +355,12 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
             continue;
         }
         let Ok(reply) = serde_json::from_str::<Reply>(&line) else { continue };
+        // Someone here asked for this one (a log): it is theirs.
+        let waiter = wire.lock().ok().and_then(|mut w| w.waiting.pop_front()).flatten();
+        if let Some(w) = waiter {
+            let _ = w.send(reply);
+            continue;
+        }
         if let Some(runs) = reply.runs {
             let new: Vec<RunRecord> = runs.into_iter().filter(|r| !(r.ended == after && seen.contains(&r.run))).collect();
             if new.is_empty() {
@@ -291,7 +378,7 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
             // copy when this one was.
             let full = new.len() >= crate::runlog::RUNS_MAX / 2;
             if full {
-                ok = ask(&mut stdin, &Request::Runs { after, limit: None });
+                ok = ask(&Request::Runs { after, limit: None });
             }
             let _ = tx.send(Msg::Peer(cfg.name.clone(), gen, PeerEvent::Runs(new, count, first)));
             first = first && full;
@@ -300,7 +387,10 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
             refused = Some(e);
         }
     }
-    drop(stdin);
+    // Whoever still waits hears that the link went.
+    if let Ok(mut w) = wire.lock() {
+        *w = Wire::default();
+    }
     let code = slot.lock().ok().and_then(|mut s| s.take()).and_then(|mut c| {
         let _ = c.kill();
         c.wait().ok()
@@ -336,7 +426,7 @@ fn append_mirror(name: &str, recs: &[RunRecord]) -> usize {
 /// request as that peer knows it.
 fn for_peer(peers: &[Peer], req: &Request) -> Option<(PeerConfig, Request)> {
     let id = match req {
-        Request::Run { id, .. } | Request::RunAt { id, .. } | Request::Stop { id, .. } => id,
+        Request::Run { id, .. } | Request::RunAt { id, .. } | Request::Stop { id, .. } | Request::Log { id, .. } => id,
         Request::Ack { id: Some(id), .. } => id,
         _ => return None,
     };
@@ -348,7 +438,7 @@ fn for_peer(peers: &[Peer], req: &Request) -> Option<(PeerConfig, Request)> {
             *id = theirs(id);
             *confirm = confirm.as_deref().map(theirs);
         }
-        Request::Ack { id: Some(id), .. } => *id = theirs(id),
+        Request::Ack { id: Some(id), .. } | Request::Log { id, .. } => *id = theirs(id),
         _ => {}
     }
     Some((p.cfg.clone(), req))
@@ -360,13 +450,43 @@ impl Daemon {
     /// task of this machine's own keeps its id, dots and all.
     pub(super) fn send_to_peer(&self, req: &Request, stream: &mut Stream) -> bool {
         let id_here = match req {
-            Request::Run { id, .. } | Request::RunAt { id, .. } | Request::Stop { id, .. } | Request::Ack { id: Some(id), .. } => id,
+            Request::Run { id, .. }
+            | Request::RunAt { id, .. }
+            | Request::Stop { id, .. }
+            | Request::Ack { id: Some(id), .. }
+            | Request::Log { id, .. } => id,
             _ => return false,
         };
-        if self.def(id_here).is_some() || self.rt.contains_key(id_here) {
+        if self.def(id_here).is_some() || self.rt.contains_key(id_here) || self.watched(id_here) {
             return false;
         }
         let Some((cfg, theirs)) = for_peer(&self.peers, req) else { return false };
+        if let Request::Log { .. } = theirs {
+            // Read over the link that is open anyway.
+            let Some(p) = self.peers.iter().find(|p| p.cfg.name == cfg.name) else { return false };
+            if p.state != "up" {
+                let at = yard_core::schedule::next_label(p.since, now());
+                write_reply(stream, Reply::err(format!("{} is unreachable since {at}: its log is there", cfg.name)));
+                return true;
+            }
+            let (wire, name) = (p.wire.clone(), cfg.name.clone());
+            let Ok(mut stream) = stream.try_clone() else { return true };
+            std::thread::spawn(move || {
+                let (tx, rx) = channel();
+                let sent = wire.lock().is_ok_and(|mut w| w.ask(&theirs, Some(tx)));
+                let reply = match rx.recv_timeout(LOG_WAIT) {
+                    _ if !sent => Reply::err(format!("{name}: the link is down")),
+                    Ok(r) if !r.ok && r.error.as_deref().is_some_and(|e| e.contains("unknown variant")) => {
+                        Reply::err(format!("{name} runs an older yard that does not send logs: update it there"))
+                    }
+                    Ok(r) => r,
+                    Err(RecvTimeoutError::Timeout) => Reply::err(format!("{name} did not send the log in time")),
+                    Err(RecvTimeoutError::Disconnected) => Reply::err(format!("{name}: the link went down")),
+                };
+                write_reply(&mut stream, reply);
+            });
+            return true;
+        }
         let Some(attended) = cfg.attended.clone() else {
             write_reply(
                 stream,
@@ -388,6 +508,8 @@ impl Daemon {
 
 /// How long an attended request may take, ssh and all.
 const ATTENDED_WAIT: Duration = Duration::from_secs(30);
+/// How long a log read over an open link may take.
+const LOG_WAIT: Duration = Duration::from_secs(20);
 
 /// One request over a fresh attended link: dial, ask, read the one answer,
 /// hang up.

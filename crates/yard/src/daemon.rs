@@ -416,6 +416,8 @@ pub struct Daemon {
     prstate: BTreeMap<String, probes::ProbeState>,
     /// Other machines' daemons, each with its link.
     peers: Vec<peers::Peer>,
+    /// What this machine is called among them.
+    machine: String,
     /// The main line's lanes on places: tasks on each, oldest first.
     lanes: BTreeMap<String, Vec<String>>,
     /// Lanes the last scheduling pass found full, for the boards.
@@ -726,6 +728,21 @@ fn utc_offset() -> i32 {
     chrono::Local::now().offset().fix().local_minus_utc()
 }
 
+impl Daemon {
+    /// A systemd timer this daemon only watches.
+    fn watched(&self, id: &str) -> bool {
+        self.watch.iter().any(|w| w.id() == id)
+    }
+
+    /// Where a task's live log is: a task's own, or a watched timer's.
+    fn log_path(&self, id: &str) -> Option<PathBuf> {
+        match self.def(id) {
+            Some(d) => Some(d.log.clone()),
+            None => self.watched(id).then(|| timer_log(id)),
+        }
+    }
+}
+
 /// Where a watched timer's last run's journal is written.
 fn timer_log(id: &str) -> PathBuf {
     paths::state_dir().join("timers").join(format!("{}.log", manifest::unit_safe(id)))
@@ -838,6 +855,7 @@ impl Daemon {
             probes: vec![],
             prstate: BTreeMap::new(),
             peers: vec![],
+            machine: String::new(),
             lanes: BTreeMap::new(),
             full: Default::default(),
             waits: HashMap::new(),
@@ -1173,6 +1191,37 @@ impl Daemon {
                 std::thread::spawn(move || {
                     let runs = crate::runlog::read_after(after, limit.unwrap_or(crate::runlog::RUNS_MAX).min(crate::runlog::RUNS_MAX));
                     write_reply(&mut stream, Reply { ok: true, runs: Some(runs), ..Default::default() });
+                });
+                return;
+            }
+            Request::Log { id, run, from } => {
+                let live = self.log_path(&id);
+                if live.is_none() && run.is_none() {
+                    write_reply(&mut stream, Reply::err(format!("no task named \"{id}\"")));
+                    return;
+                }
+                std::thread::spawn(move || {
+                    // A past run's own copy, when its record is this task's.
+                    let path = match run {
+                        Some(run) => match crate::runlog::find(run).filter(|r| r.task == id) {
+                            Some(r) => r.log.map(PathBuf::from),
+                            None => {
+                                write_reply(&mut stream, Reply::err(format!("{id} has no run {run} in History")));
+                                return;
+                            }
+                        },
+                        None => live,
+                    };
+                    let reply = match path.and_then(|p| yard_core::logtail::chunk(&p, from)) {
+                        Some(c) => Reply { ok: true, log: Some(c), ..Default::default() },
+                        None => Reply {
+                            ok: true,
+                            log: Some(Default::default()),
+                            message: Some(format!("{id} has no log yet")),
+                            ..Default::default()
+                        },
+                    };
+                    write_reply(&mut stream, reply);
                 });
                 return;
             }
@@ -3308,6 +3357,8 @@ impl Daemon {
             target: None,
             repo_targets: vec![],
             place: None,
+            machine: None,
+            unreachable: None,
         }
     }
 
@@ -3599,6 +3650,8 @@ impl Daemon {
                         v
                     },
                     place: r.place.clone(),
+                    machine: None,
+                    unreachable: None,
                     next_label: next.map(|(n, once)| {
                         let l = yard_core::schedule::next_label(n, t);
                         if once {
@@ -3716,6 +3769,7 @@ impl Daemon {
             places: self.place_views(),
             probes: self.probe_views(),
             peers: self.peer_views(),
+            machine: self.machine.clone(),
         }
     }
 

@@ -624,11 +624,25 @@ fn a_link_reads_and_only_an_attended_one_acts() {
         let out = child.wait_with_output().unwrap();
         String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect()
     };
+    let o = sb.cmd().args(["history", "good", "--json"]).output().unwrap();
+    let run = serde_json::from_slice::<Value>(&o.stdout).unwrap()["records"][0]["run"].as_u64().unwrap();
+    let past = format!(r#"{{"cmd":"log","id":"good","run":{run}}}"#);
     let r = talk(
         &[],
-        &[r#"{"cmd":"snapshot"}"#, r#"{"cmd":"runs","after":0}"#, r#"{"cmd":"run","id":"good"}"#, r#"{"cmd":"reload"}"#, r#"not json"#],
+        &[
+            r#"{"cmd":"snapshot"}"#,
+            r#"{"cmd":"runs","after":0}"#,
+            r#"{"cmd":"run","id":"good"}"#,
+            r#"{"cmd":"reload"}"#,
+            r#"not json"#,
+            r#"{"cmd":"log","id":"good"}"#,
+            &past,
+        ],
     );
-    assert_eq!(r.len(), 5, "{r:?}");
+    assert_eq!(r.len(), 7, "{r:?}");
+    // Its log, and one run's copy of it.
+    assert!(r[5]["log"]["text"].as_str().unwrap_or("").contains("hello"), "{}", r[5]);
+    assert!(r[6]["log"]["text"].as_str().unwrap_or("").contains("hello"), "{}", r[6]);
     assert!(r[0]["snapshot"]["tasks"].as_array().is_some_and(|t| t.iter().any(|t| t["id"] == "good")), "{}", r[0]);
     assert!(r[1]["runs"].as_array().is_some_and(|a| a.iter().any(|x| x["task"] == "good")), "{}", r[1]);
     assert!(r[2]["error"].as_str().unwrap_or("").contains("attended"), "{}", r[2]);
@@ -644,8 +658,9 @@ fn a_link_reads_and_only_an_attended_one_acts() {
 }
 
 /// Two daemons linked: A dials B through its `ssh` (here a script that runs
-/// `yard link` with B's folders), shows B's state, copies its History, says
-/// when B goes away and links again when it is back.
+/// `yard link` with B's folders), shows B's state, tasks and probes, copies
+/// its History, reads its logs, says when B goes away (keeping what it last
+/// showed, across a restart too) and links again when it is back.
 #[test]
 #[cfg(unix)]
 fn a_peer_is_linked_copied_lost_and_found_again() {
@@ -654,6 +669,8 @@ fn a_peer_is_linked_copied_lost_and_found_again() {
     a.stop_daemon();
     b.run("good");
     until("good ran on b", 20, || outcomes(&b, "good") == ["ok"]);
+    std::fs::write(b.root.join("config/tasks.d/probes.toml"), "[probe.itself]\ncmd = \"true\"\nevery = \"10s\"\nfails = 1\n").unwrap();
+    b.cmd().arg("reload").output().unwrap();
     let fake = a.root.join("fake-ssh");
     std::fs::write(
         &fake,
@@ -689,6 +706,18 @@ fn a_peer_is_linked_copied_lost_and_found_again() {
     assert!(p["summary"]["tasks"].as_u64().unwrap_or(0) > 0, "{p}");
     let copied = std::fs::read_to_string(a.root.join("state/peers/bee/runs.jsonl")).unwrap();
     assert!(copied.contains("\"task\":\"good\""), "{copied}");
+    // Its tasks, as a board here shows them, and its probes.
+    let task = |p: &Value, id: &str| p["tasks"].as_array().and_then(|t| t.iter().find(|t| t["id"] == id).cloned()).unwrap_or(Value::Null);
+    assert_eq!(task(&p, "bee.good")["machine"], "bee", "{p}");
+    assert_eq!(task(&p, "bee.good")["last"]["outcome"], "ok", "{p}");
+    until("bee's probe", 20, || {
+        peer(&a)["probes"].as_array().is_some_and(|v| v.iter().any(|x| x["id"] == "itself" && x["status"] == "up"))
+    });
+    // Its log, read over the link.
+    let o = a.cmd().args(["log", "bee.good"]).output().unwrap();
+    assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("hello"), "{o:?}");
+    let o = a.cmd().args(["log", "bee.nothing"]).output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("no task named"), "{o:?}");
 
     // A run that fails there turns its lamp red here, and is copied once.
     b.run("bad");
@@ -709,6 +738,15 @@ fn a_peer_is_linked_copied_lost_and_found_again() {
     assert!(String::from_utf8_lossy(&o.stdout).contains("unreachable since"), "{o:?}");
     let sum: Value = serde_json::from_slice(&a.cmd().arg("summary").output().unwrap().stdout).unwrap();
     assert_eq!(sum["machines"][1]["lamp"], "grey", "{sum}");
+    // Its tiles stay, dimmed, and its log is out of reach.
+    assert!(task(&peer(&a), "bee.bad")["unreachable"].is_number(), "{}", peer(&a));
+    let o = a.cmd().args(["log", "bee.good"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&o.stderr).contains("bee is unreachable since"), "{o:?}");
+    // What it last showed outlives a restart here.
+    a.stop_daemon();
+    a.start();
+    assert_eq!(task(&peer(&a), "bee.bad")["phase"], "failed", "{}", peer(&a));
+    assert_eq!(peer(&a)["probes"][0]["id"], "itself", "{}", peer(&a));
     b.start();
     until("bee linked again", 40, || peer(&a)["state"] == "up");
     // Nothing copied twice.
