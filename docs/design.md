@@ -1074,6 +1074,42 @@ failed. A tile without a target shows none, whatever the rest of its repo has.
 `yard where` prints one row per repo and one column per target name;
 `--json` gives the same rows for scripts and agents.
 
+## Links
+
+Switchyard runs on every machine that has scheduled work (the desktop and
+the NAS boxes). No machine is in charge; each daemon knows the others as
+peers, through links.
+
+A link is one long-lived SSH session from one daemon to `yard link` on
+another, carrying the protocol's JSON lines: requests on its stdin, replies
+and subscription events on its stdout, each a whole line. Whoever dials,
+the dialer reads the other's state, so a machine with no SSH server (the
+desktop) dials out and needs no open port.
+
+`yard link` passes on only what a link may ask, and refuses the rest itself
+before this machine's daemon hears of it:
+
+| | Requests |
+|---|---|
+| Read-only (`yard link`) | `ping`, `snapshot`, `subscribe` with `"kind":"snapshot"`, `history`, `runs` |
+| Attended (`yard link --attended`) | the above, and `run`, `run_at`, `stop`, `stop_run`, `ack` |
+| Never | everything else: `exec`, `reload`, `shutdown`, the board's own requests |
+
+A refused request is answered `{"ok":false,"error":"..."}` and the link goes
+on. Which of the two a caller gets is up to the far machine's
+`authorized_keys`: each key's line forces one command (`command="yard link"`
+for the read-only key, `command="yard link --attended"` for the key that
+needs a person), with `from=` the dialing machine and `restrict`, so a key
+never runs anything of the caller's choosing. On a machine whose daemon runs
+as another user, the forced command reaches it with `sudo -n` and the
+daemon's `SWITCHYARD_RUNTIME_DIR`.
+
+`runs` (`{"cmd":"runs","after":1765900000,"limit":500}`) answers the
+finished runs that ended at `after` or later, in the order they ended, at
+most `limit` (and at most 2000), in `runs`: what a peer copies of another's
+History. A record that ended exactly at `after` may come again, so a copy
+drops run ids it already has.
+
 ## Summary
 
 A dashboard that shows how the house is doing (frosty.house, a wall

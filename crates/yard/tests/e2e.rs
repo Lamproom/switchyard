@@ -603,6 +603,46 @@ fn the_summary_answers_only_what_it_should_to_whom_it_should() {
     }
 }
 
+/// `yard link`, the far end of a link: requests in, whole lines out. It
+/// reads state and History, refuses control unless attended, and refuses the
+/// rest outright, before the daemon hears of it.
+#[test]
+fn a_link_reads_and_only_an_attended_one_acts() {
+    let sb = Sandbox::new("link");
+    sb.run("good");
+    until("good ran", 20, || outcomes(&sb, "good") == ["ok"]);
+    let talk = |args: &[&str], lines: &[&str]| -> Vec<Value> {
+        use std::io::Write;
+        let mut c = sb.cmd();
+        c.arg("link").args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        for l in lines {
+            writeln!(stdin, "{l}").unwrap();
+        }
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    };
+    let r = talk(
+        &[],
+        &[r#"{"cmd":"snapshot"}"#, r#"{"cmd":"runs","after":0}"#, r#"{"cmd":"run","id":"good"}"#, r#"{"cmd":"reload"}"#, r#"not json"#],
+    );
+    assert_eq!(r.len(), 5, "{r:?}");
+    assert!(r[0]["snapshot"]["tasks"].as_array().is_some_and(|t| t.iter().any(|t| t["id"] == "good")), "{}", r[0]);
+    assert!(r[1]["runs"].as_array().is_some_and(|a| a.iter().any(|x| x["task"] == "good")), "{}", r[1]);
+    assert!(r[2]["error"].as_str().unwrap_or("").contains("attended"), "{}", r[2]);
+    assert!(r[3]["error"].as_str().unwrap_or("").contains("may not"), "{}", r[3]);
+    assert!(r[4]["error"].as_str().unwrap_or("").contains("bad request"), "{}", r[4]);
+    // Nothing reached the daemon: good ran once.
+    assert_eq!(outcomes(&sb, "good"), ["ok"]);
+
+    // Attended, the same run goes through.
+    let r = talk(&["--attended"], &[r#"{"cmd":"run","id":"good"}"#]);
+    assert_eq!(r[0]["ok"], true, "{:?}", r);
+    until("good ran again", 20, || outcomes(&sb, "good").len() == 2);
+}
+
 /// Probes record only changes: down once, held behind what they depend on,
 /// up again, each change told to `hooks.on_probe`.
 #[test]

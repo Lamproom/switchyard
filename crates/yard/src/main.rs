@@ -6,6 +6,7 @@ mod cli;
 mod daemon;
 mod history;
 mod inspect;
+mod link;
 mod remote;
 mod runlog;
 mod runner;
@@ -46,6 +47,9 @@ usage: yard <command> [args]
                            or held behind another, since when and why
   summary                  the read-only summary [summary] serves, as JSON:
                            lamp, failing, overdue, probes down, next runs
+  link [--attended]        the far end of a link from another machine's
+                           daemon (an ssh key's forced command): JSON lines
+                           on stdin and stdout, read-only unless --attended
   mark <id> [--commit sha] [--failed reason]
                            record a run done outside Switchyard (a deploy
                            by hand): ok at head or sha, or failed
@@ -109,6 +113,7 @@ fn dispatch(args: &[String]) -> Result<i32> {
         "places" => cli::places(rest),
         "probes" => cli::probes(rest),
         "summary" => cli::summary(rest),
+        "link" => link::serve(rest),
         "status" => cli::status(),
         "history" => cli::history(rest),
         "inspect" | "inspection" => cli::inspect(rest),

@@ -130,6 +130,14 @@ pub enum Request {
         limit: Option<usize>,
     },
     Reload,
+    /// Finished runs that ended at `after` (unix seconds) or later, in the
+    /// order they ended, at most `limit`: what a peer mirrors of another's
+    /// History. A record that ended exactly at `after` may come again.
+    Runs {
+        after: f64,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
     /// Lets a repo's schedule run as it now stands.
     Approve {
         id: String,
@@ -255,6 +263,9 @@ pub struct Reply {
     /// The run an `exec` started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<u64>,
+    /// What `runs` asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs: Option<Vec<crate::history::RunRecord>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

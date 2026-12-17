@@ -336,6 +336,7 @@ yard places [--json]       each place: up or down and why, its jobs, load and me
 yard where                 what each target has: at head, behind or failed
 yard probes [--json]       each probe: up, down or held, since when and why
 yard summary               the read-only summary as JSON: lamp, failing, probes down, next runs
+yard link [--attended]     the far end of a link from another machine (an ssh key's forced command)
 yard mark <id>             record a deploy done outside Switchyard
 yard add                   scaffold a .yard.toml in the current repo
 yard adopt cron            turn your crontab into scheduled tasks

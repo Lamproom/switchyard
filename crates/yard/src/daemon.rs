@@ -1157,6 +1157,13 @@ impl Daemon {
                 });
                 return;
             }
+            Request::Runs { after, limit } => {
+                std::thread::spawn(move || {
+                    let runs = crate::runlog::read_after(after, limit.unwrap_or(crate::runlog::RUNS_MAX).min(crate::runlog::RUNS_MAX));
+                    write_reply(&mut stream, Reply { ok: true, runs: Some(runs), ..Default::default() });
+                });
+                return;
+            }
             Request::Shelf => {
                 self.shelf_data(stream);
                 return;

@@ -94,6 +94,16 @@ fn newest<'a>(lines: impl Iterator<Item = &'a str>, task: Option<&str>, limit: u
     out
 }
 
+/// How many records one `runs` request gets at most.
+pub const RUNS_MAX: usize = 2000;
+
+/// Records that ended at `after` or later, in the order they ended, at most
+/// `limit`: the first ones after a peer's mirror leaves off.
+pub fn read_after(after: f64, limit: usize) -> Vec<RunRecord> {
+    let Ok(text) = std::fs::read_to_string(file()) else { return vec![] };
+    text.lines().filter_map(|l| serde_json::from_str::<RunRecord>(l).ok()).filter(|r| r.ended >= after).take(limit).collect()
+}
+
 /// The record of one run, wherever it is in the file.
 pub fn find(run: u64) -> Option<RunRecord> {
     let text = std::fs::read_to_string(file()).ok()?;
