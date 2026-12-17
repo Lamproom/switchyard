@@ -2,7 +2,7 @@
 
 Status: proposed 2026-12-16, revised the same day with Nate's answers. Every
 question is answered (see Decided at the end). Step 1 of the build order is
-done (2026-12-16); the rest is not built.
+done and step 2 is built but for links (2026-12-16); the rest is not built.
 
 Scheduled jobs and monitors are spread over four schedulers today: Switchyard
 on the desktop, TrueNAS cron on rime, Uptime Kuma on rime, and systemd timers
@@ -460,10 +460,13 @@ in for what it covers, then the old thing is deleted.
    (Waybill f954ea71: a DNS-only token for frosty.house, before renewal
    starts about 2027-01-30). The desktop has no direct webhook yet: while
    rime is down its alarms reach Waybill only.
-2. **The daemon as a peer.** Headless mode, system scope, probes,
-   `on_missed`, `timeout`, container tasks, links, the read-only summary.
-   A musl build in the release workflow. Spec, README and skill in the same
-   commits.
+2. **The daemon as a peer.** Built 2026-12-16 except links: headless system
+   scope (`c2937e9`), `timeout` (`de07fa4`), `on_missed` (`34920d7`), the
+   musl release archive (`f4f6520`), probes with `hooks.on_probe`
+   (`0a7009e`), container tasks with `image` (`6ecc6ae`) and the read-only
+   summary, `[summary]` and `yard summary` (`27c4b0e`). Still to build:
+   links (`yard link`, `yard link --attended`, `[[peer]]`), which step 7
+   puts to use.
 3. **hoarfrost's peer.** It runs nothing today, so nothing can break. Its
    probes of rime's apps, Internet and the plos box go live here.
 4. **rime's peer, and Kuma goes: build, swap, delete.**
