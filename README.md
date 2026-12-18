@@ -48,7 +48,7 @@
   </tr>
   <tr>
     <td><b>Or with</b></td>
-    <td>AUR <code>lamproom-switchyard</code> (<a href="packaging/aur">PKGBUILD</a>)</td>
+    <td><code>paru -S lamproom-switchyard-bin</code> (<a href="https://github.com/Lamproom/pkgbuilds#install">setup</a>)</td>
     <td><code>brew tap lamproom/switchyard https://github.com/Lamproom/switchyard</code><br><code>brew install switchyard</code></td>
     <td><code>scoop bucket add switchyard https://github.com/Lamproom/switchyard</code><br><code>scoop install switchyard</code></td>
   </tr>
@@ -170,6 +170,13 @@ cargo build && examples/demo/run-demo.sh
 | **Script headers** | Any script with `# @yard.label ...` comments becomes a task without a manifest. |
 
 ## Install
+
+**On Arch**, add [Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds#install) to your paru config once, then:
+
+```sh
+paru -Sy --pkgbuilds && paru -S lamproom-switchyard-bin
+yard setup
+```
 
 The one-liners at the top download the latest release for your machine,
 put `yard` and its board in `~/.local/bin` (or `%LOCALAPPDATA%\Programs\switchyard`
