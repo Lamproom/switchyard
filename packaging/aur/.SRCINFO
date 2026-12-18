@@ -1,6 +1,6 @@
 pkgbase = lamproom-switchyard
 	pkgdesc = A dispatch board for the scripts you keep writing
-	pkgver = 0.8.0
+	pkgver = 0.9.0
 	pkgrel = 1
 	url = https://github.com/Lamproom/switchyard
 	arch = x86_64
@@ -13,7 +13,7 @@ pkgbase = lamproom-switchyard
 	depends = glibc
 	optdepends = libnotify: failure notifications
 	optdepends = git: repo badges on the board
-	source = switchyard-0.8.0.tar.gz::https://github.com/Lamproom/switchyard/archive/v0.8.0.tar.gz
-	sha256sums = 63dca2e77043a963d5327c4df83ebfe76f78ba5d15c382ab3cc109c95adb2616
+	source = switchyard-0.9.0.tar.gz::https://github.com/Lamproom/switchyard/archive/v0.9.0.tar.gz
+	sha256sums = 213e29ee90297207a0322a89b075eaf542ee6b42b04b6e296d719c1b87cfa0fc
 
 pkgname = lamproom-switchyard

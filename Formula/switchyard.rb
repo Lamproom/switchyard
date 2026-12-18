@@ -2,26 +2,26 @@
 class Switchyard < Formula
   desc "A dispatch board for the scripts you keep writing"
   homepage "https://github.com/Lamproom/switchyard"
-  version "0.8.0"
+  version "0.9.0"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/Lamproom/switchyard/releases/download/v0.8.0/switchyard-aarch64-apple-darwin.tar.gz"
-      sha256 "7c6088db79dcbbc1dcaf9dbf13648f195d981d0c7a07d7944d191aacccf2a3e6"
+      url "https://github.com/Lamproom/switchyard/releases/download/v0.9.0/switchyard-aarch64-apple-darwin.tar.gz"
+      sha256 "33426c5098abfa2ee093789dc2457ce39046c6fc913fd407d910af14bd5fd396"
     else
-      url "https://github.com/Lamproom/switchyard/releases/download/v0.8.0/switchyard-x86_64-apple-darwin.tar.gz"
-      sha256 "2906001b1ef785ce985c2a64871db2b38d8b8134374a6255bd1bb83389cd7baf"
+      url "https://github.com/Lamproom/switchyard/releases/download/v0.9.0/switchyard-x86_64-apple-darwin.tar.gz"
+      sha256 "b004683263dd89488e28c6523634d682222f82e73730b546e2f343a7af16b253"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/Lamproom/switchyard/releases/download/v0.8.0/switchyard-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "9147f44adeb1ba82605ed47129995a194870607e97882f3b03076b9641647634"
+      url "https://github.com/Lamproom/switchyard/releases/download/v0.9.0/switchyard-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "70e8b1a5724a0e86fa0a0606e33d452b967d377505661a98b784f8497e17d1e3"
     else
-      url "https://github.com/Lamproom/switchyard/releases/download/v0.8.0/switchyard-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "bd0b6a7399a9ce06215e9c6fdb04ffafda06fff1e9fe88d8ae451ecdde8f104f"
+      url "https://github.com/Lamproom/switchyard/releases/download/v0.9.0/switchyard-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "36761e3cab191f3b5941c4057ad26ed912fba253223bacb82f08fada5536a758"
     end
   end
 
