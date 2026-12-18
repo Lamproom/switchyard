@@ -44,26 +44,24 @@ jobs:
           pattern: switchyard-*
           path: artifacts
           merge-multiple: true
-      - name: Update the Homebrew formula, Scoop manifest and AUR PKGBUILD
+      - name: Update the Homebrew formula and Scoop manifest
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.release.outputs.tag }}
           VERSION: ${{ needs.release.outputs.version }}
         run: |
           sum() { grep " $1\$" artifacts/SHA256SUMS | cut -d' ' -f1; }
-          src_sha=$(curl -fsSL "https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$TAG.tar.gz" | sha256sum | cut -d' ' -f1)
           python3 packaging/render.py "$VERSION" \
             "$(sum switchyard-aarch64-apple-darwin.tar.gz)" \
             "$(sum switchyard-x86_64-apple-darwin.tar.gz)" \
             "$(sum switchyard-x86_64-unknown-linux-gnu.tar.gz)" \
             "$(sum switchyard-aarch64-unknown-linux-gnu.tar.gz)" \
-            "$(sum switchyard-x86_64-pc-windows-msvc.zip)" \
-            "$src_sha"
+            "$(sum switchyard-x86_64-pc-windows-msvc.zip)"
           # Author the commit as whoever pushed the tag, never github-actions[bot],
           # which would otherwise be listed as a repository contributor.
           git config user.name "$GITHUB_ACTOR"
           git config user.email "$GITHUB_ACTOR_ID+$GITHUB_ACTOR@users.noreply.github.com"
-          git add Formula bucket packaging/aur
+          git add Formula bucket
           git commit -m "chore(release): update package manifests for $TAG" || exit 0
           git push origin main
 
