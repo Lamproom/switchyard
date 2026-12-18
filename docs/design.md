@@ -1521,6 +1521,7 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | `~/.local/state/switchyard/inspection.json` | Inspection cache: per repo, the HEAD it was read at and per-month counts. Only with `[inspection]`. |
 | `$XDG_RUNTIME_DIR/switchyard/yard.sock` | Daemon socket (macOS: under `$TMPDIR`; Windows: `yard.port`, a localhost port and token). |
 | `$XDG_RUNTIME_DIR/switchyard/daemon.lock` | Held by the running daemon, so two started at once cannot both serve. |
+| `~/.local/state/switchyard/daemon.lock` | Held by the running daemon too, so one started with another `XDG_RUNTIME_DIR` (a sandbox, a nested session) cannot run the same schedules a second time. |
 | `$XDG_RUNTIME_DIR/switchyard/runs/` | Run specs, exit files, scratch directories, and a phase's environment until its runner takes it. Mode 0700, the files that hold definitions or environments 0600. |
 | `$XDG_RUNTIME_DIR/switchyard/runs/active.json` | The runs going on, for the next daemon. |
 | `$XDG_RUNTIME_DIR/switchyard/runs/queue.json` | The main line's queue, for the next daemon. |

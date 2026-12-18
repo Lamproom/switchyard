@@ -2022,6 +2022,49 @@ fn only_one_of_many_daemons_started_at_once_runs() {
 }
 
 #[test]
+fn a_daemon_with_another_runtime_dir_leaves_state_in_use_alone() {
+    let mut sb = Sandbox::new("same-state");
+    let other = sb.root.join("other-run");
+    let second = |sb: &Sandbox| {
+        let mut c = sb.cmd();
+        c.env("SWITCHYARD_RUNTIME_DIR", &other).arg("daemon").stdout(Stdio::null()).stderr(Stdio::piped());
+        c.spawn().unwrap()
+    };
+    let mut c = second(&sb);
+    let start = Instant::now();
+    while c.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(20) {
+            let _ = c.kill();
+            let _ = c.wait();
+            panic!("a second daemon runs on the first one's state");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let o = c.wait_with_output().unwrap();
+    assert!(!o.status.success(), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("SWITCHYARD_STATE_DIR"), "{o:?}");
+    assert!(sb.request(r#"{"cmd":"ping"}"#).is_some_and(|r| r.contains("switchyard")));
+
+    // With the first one gone the state is free again.
+    sb.stop_daemon();
+    let mut c = second(&sb);
+    let start = Instant::now();
+    let up = loop {
+        let o = sb.cmd().env("SWITCHYARD_RUNTIME_DIR", &other).args(["__request", r#"{"cmd":"ping"}"#]).output().unwrap();
+        if String::from_utf8_lossy(&o.stdout).contains("switchyard") {
+            break true;
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let _ = c.kill();
+    let _ = c.wait();
+    assert!(up, "the state stayed locked after its daemon left");
+}
+
+#[test]
 fn every_exec_caller_gets_its_own_exit_code_however_many_there_are() {
     let sb = Sandbox::new("exec-many");
     let work = sb.root.join("work");

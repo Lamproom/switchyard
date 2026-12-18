@@ -50,6 +50,7 @@ pub struct Listener {
     /// Held for as long as this daemon lives; the OS drops it however the
     /// daemon exits.
     _lock: std::fs::File,
+    _state_lock: std::fs::File,
     #[cfg(unix)]
     inner: std::os::unix::net::UnixListener,
     /// The socket file as bound, so cleanup never removes another's.
@@ -73,6 +74,7 @@ impl Listener {
         if daemon_alive() {
             return Err(anyhow!("a Switchyard daemon is already running ({})", path.display()));
         }
+        let state_lock = lock_state()?;
         let _ = std::fs::remove_file(&path);
         #[cfg(unix)]
         {
@@ -81,7 +83,7 @@ impl Listener {
             let inner = std::os::unix::net::UnixListener::bind(&path).with_context(|| format!("binding {}", path.display()))?;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
             let id = file_id(&path);
-            Ok(Listener { _lock: lock, inner, id })
+            Ok(Listener { _lock: lock, _state_lock: state_lock, inner, id })
         }
         #[cfg(windows)]
         {
@@ -89,7 +91,7 @@ impl Listener {
             let port = inner.local_addr()?.port();
             let token = random_token();
             std::fs::write(&path, format!("{port} {token}\n"))?;
-            Ok(Listener { _lock: lock, inner, token })
+            Ok(Listener { _lock: lock, _state_lock: state_lock, inner, token })
         }
     }
 
@@ -129,8 +131,21 @@ impl Listener {
     }
 }
 
-/// Takes the runtime directory's daemon lock. A daemon on its way out holds
-/// it a moment longer than its socket, so a restart waits a little for it.
+/// Takes the state directory's daemon lock. The runtime directory's only stops
+/// a second daemon that shares it: a shell with an `XDG_RUNTIME_DIR` of its own
+/// finds no socket there and starts one on the user's real tasks, and every
+/// schedule then runs twice.
+fn lock_state() -> Result<std::fs::File> {
+    let dir = crate::paths::state_dir();
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    lock(&dir).context(
+        "another daemon may be using this state directory; a second one needs its own \
+         SWITCHYARD_CONFIG_DIR, SWITCHYARD_STATE_DIR and SWITCHYARD_RUNTIME_DIR",
+    )
+}
+
+/// Takes a directory's daemon lock. A daemon on its way out holds it a moment
+/// longer than its socket, so a restart waits a little for it.
 fn lock(dir: &std::path::Path) -> Result<std::fs::File> {
     let path = dir.join("daemon.lock");
     let f = std::fs::OpenOptions::new()
