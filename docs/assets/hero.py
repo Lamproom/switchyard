@@ -640,11 +640,11 @@ hero = kit.Hero(T, STILL, ALT, changes={
 })
 # The camera: the editor, the board above the lamps, a faithful crop of the
 # 1920x1080 desk.
-VIEW = kit.View(244, 1080 - 1184.6 * kit.CANVAS_H / kit.CANVAS_W, 1184.6)
+VIEW = kit.View(290, 1080 - 1172 * kit.CANVAS_H / kit.CANVAS_W, 1172)
 hero.view(VIEW)
 
 # Neovide on the file the failure points into.
-EX, EY, EW, EH = 292, 486, 540, 470
+EX, EY, EW, EH = 322, 486, 540, 470
 hero.window(EX, EY, EW, EH, "neovide \u00b7 ~/Sites/ledger-api")
 svg: Svg = hero.svg
 CODE = [
