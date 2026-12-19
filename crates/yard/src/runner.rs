@@ -19,7 +19,7 @@ fn load(path: &str, phase: &str) -> Result<RunSpec> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
     let spec: RunSpec = serde_json::from_str(&text)?;
     #[cfg(windows)]
-    crate::supervise::job::enter(&crate::spec::unit_name(&spec.task, spec.run, phase));
+    crate::supervise::job::enter(&crate::spec::unit_name(&spec.task, spec.run, spec.tries, phase));
     // A run that began under a daemon from before these files has a spec that
     // does not mention one; its launch under this daemon comes with it.
     let env_file = crate::spec::env_file(spec.run, phase);

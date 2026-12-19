@@ -125,6 +125,10 @@ systemd-run --user --unit switchyard-<task>-<run>-build \
   --working-directory <dir> -- yard __build <spec.json>
 ```
 
+A run sent on to another place because its first could not be reached keeps
+its number while its first unit may still be ending, so the second try is
+`switchyard-<task>-<run>.2-build`, and so on.
+
 The phase's environment is not on that command line, nor in the unit's
 properties, where others can read it: the daemon writes it to a file of mode
 0600 next to the spec, and the runner reads and deletes the file before it

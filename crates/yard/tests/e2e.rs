@@ -2764,10 +2764,12 @@ fn an_exec_from_a_repo_with_remote_runs_on_a_peer() {
 
     let to_b = link_to(&a, &b, "to-b");
     let to_a = link_to(&a, &a, "to-a");
+    // It leaves something that outlasts SIGTERM, so the first try's unit is
+    // still there when the run starts again for the next place.
     let refused = a.root.join("no-grant");
     write_script(
         &refused,
-        "#!/bin/sh\necho '{\"error\":\"no_grant\",\"names\":[\"YARD_SSH_KEY\"],\"ask_human\":\"broker grant YARD_SSH_KEY --for 1h\"}' >&2\nexit 77\n",
+        "#!/bin/sh\n(trap '' TERM; sleep 4) >/dev/null 2>&1 &\necho '{\"error\":\"no_grant\",\"names\":[\"YARD_SSH_KEY\"],\"ask_human\":\"broker grant YARD_SSH_KEY --for 1h\"}' >&2\nexit 77\n",
     );
     let peer = |name: &str, ssh: &Path, attended: &Path| {
         format!(

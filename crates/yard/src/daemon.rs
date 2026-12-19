@@ -176,6 +176,9 @@ struct Pending {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RunRec {
     id: u64,
+    /// [`RunSpec::tries`].
+    #[serde(default)]
+    tries: usize,
     task: String,
     phase: RunPhase,
     #[serde(default)]
@@ -1983,6 +1986,7 @@ impl Daemon {
         let _ = std::fs::create_dir_all(&scratch);
         let spec = RunSpec {
             run,
+            tries: p.tried.len(),
             task: def.id.clone(),
             label: def.label.clone(),
             steps: steps.clone(),
@@ -2009,6 +2013,7 @@ impl Daemon {
         let heavy = def.heavy && !steps.is_empty();
         let rec = RunRec {
             id: run,
+            tries: spec.tries,
             task: def.id.clone(),
             phase: if steps.is_empty() { RunPhase::Launch } else { RunPhase::Build },
             handle: Handle::default(),
@@ -2192,7 +2197,7 @@ impl Daemon {
             return;
         }
         let spawn = Spawn {
-            name: unit_name(&def.id, rec.id, phase_name),
+            name: unit_name(&def.id, rec.id, rec.tries, phase_name),
             description: format!("switchyard: {} {}", def.label, phase_name),
             dir: &def.dir,
             program: self.exe.clone(),

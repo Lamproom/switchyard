@@ -8,6 +8,10 @@ use yard_core::manifest::{Retry, Step, Watch};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunSpec {
     pub run: u64,
+    /// How many places it was sent to before this one, none of which could be
+    /// reached. Part of the unit's name ([`unit_name`]).
+    #[serde(default)]
+    pub tries: usize,
     pub task: String,
     pub label: String,
     pub steps: Vec<Step>,
@@ -140,9 +144,12 @@ pub fn exit_file(run: u64, phase: &str) -> PathBuf {
     yard_core::paths::runs_dir().join(format!("{run}.{phase}.exit"))
 }
 
-/// What a phase is called to the supervisor: its unit's or job's name.
-pub fn unit_name(task: &str, run: u64, phase: &str) -> String {
-    format!("switchyard-{}-{run}-{phase}", yard_core::manifest::unit_safe(task))
+/// What a phase is called to the supervisor: its unit's or job's name. A run
+/// sent on to another place keeps its number, and the unit of the try before
+/// may still be ending, so each further try has a name of its own.
+pub fn unit_name(task: &str, run: u64, tries: usize, phase: &str) -> String {
+    let again = if tries > 0 { format!(".{}", tries + 1) } else { String::new() };
+    format!("switchyard-{}-{run}{again}-{phase}", yard_core::manifest::unit_safe(task))
 }
 
 /// A phase's environment: private to the user, read and deleted by the runner
