@@ -9,7 +9,8 @@
 //! through a symbolic link or outside the stage. The runner marks a stage
 //! `run` (its run here) when it starts and `held` when it ends; `serve_release`
 //! marks it `collected`. Stages go when a later one is opened: a day after
-//! they were collected or never ran, a week after they ended uncollected.
+//! they were collected or never ran, a week after they ended uncollected. They
+//! go beside the request (through `<work>/gone`), never before its answer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -67,12 +68,15 @@ impl Stager {
             }
         }
         let work = self.work();
-        sweep(&work, &self.serve.docker);
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let stage = format!("{secs}-{:08x}", rand());
         let dir = work.join("runs").join(&stage);
         let made = std::fs::create_dir_all(dir.join("src")).and_then(|()| std::fs::create_dir_all(work.join("last")));
         made.map_err(|e| format!("{}: {e}", dir.display()))?;
+        // Old trees take minutes to delete on spinning disks, longer than the
+        // sender waits for an answer.
+        let (w, docker) = (work.clone(), self.serve.docker.clone());
+        std::thread::spawn(move || sweep(&w, &docker));
         self.own(&dir);
         self.own(&dir.join("src"));
         let last = work.join("last").join(key);
@@ -282,7 +286,15 @@ fn walk(base: &Path, path: &str, send: &mut dyn FnMut(Chunk) -> bool) -> Result<
 /// Removes the stages nobody needs: collected or never run a day on, ended
 /// and never collected a week on. A stage some `last` link leads to stays,
 /// for the next tree from there to link against.
+///
+/// One link sweeps at a time. Each stage moves to `<work>/gone` whole before
+/// it is deleted, so one whose link ended halfway is finished by the next.
 fn sweep(work: &Path, docker: &[String]) {
+    let Ok(lock) = std::fs::File::create(work.join("sweep.lock")) else { return };
+    if lock.try_lock().is_err() {
+        return;
+    }
+    let trash = work.join("gone");
     let kept: BTreeSet<String> = std::fs::read_dir(work.join("last"))
         .into_iter()
         .flatten()
@@ -302,10 +314,11 @@ fn sweep(work: &Path, docker: &[String]) {
         let ran = std::fs::read_to_string(d.join("run")).ok().map(|r| r.trim().to_string());
         let done = d.join("collected").exists() || (ran.is_none() && !d.join("held").exists());
         let gone = (age > DAY && done) || (age > 7 * DAY && ran.as_deref().is_none_or(|r| !running(docker, r)));
-        if gone {
-            let _ = std::fs::remove_dir_all(&d);
+        if gone && std::fs::create_dir_all(&trash).is_ok() {
+            let _ = std::fs::rename(&d, trash.join(&name));
         }
     }
+    let _ = std::fs::remove_dir_all(&trash);
 }
 
 /// Whether a run's container is still going.
@@ -391,6 +404,61 @@ mod tests {
 
     fn entry(path: &str, body: &str, mtime: i64) -> FileEntry {
         FileEntry { path: path.into(), size: body.len() as u64, mtime, mode: 0o644, link: None }
+    }
+
+    /// A stage nobody has touched for `days`, with these marks in it.
+    fn old_stage(work: &Path, name: &str, days: u64, marks: &[(&str, &str)]) -> PathBuf {
+        let d = work.join("runs").join(name);
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        for (f, text) in marks {
+            std::fs::write(d.join(f), text).unwrap();
+        }
+        let t = std::time::SystemTime::now() - std::time::Duration::from_secs(days * DAY + 60);
+        std::fs::File::open(&d).unwrap().set_modified(t).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_sweep_takes_what_nobody_needs() {
+        let d = std::env::temp_dir().join(format!("yard-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let docker = ["false".to_string()];
+        let done = [("run", "1"), ("held", ""), ("collected", "")];
+        let collected = old_stage(&d, "1-a", 1, &done);
+        let never_ran = old_stage(&d, "1-b", 1, &[]);
+        let waiting = old_stage(&d, "1-c", 1, &[("run", "2"), ("held", "")]);
+        let last = old_stage(&d, "1-d", 9, &done);
+        let fresh = old_stage(&d, "1-e", 0, &done);
+        std::fs::create_dir_all(d.join("last")).unwrap();
+        symlink("../runs/1-d", &d.join("last/key")).unwrap();
+        // One an earlier sweep did not finish.
+        std::fs::create_dir_all(d.join("gone/0-z/src")).unwrap();
+
+        // While another link sweeps, this one leaves it alone.
+        let lock = std::fs::File::create(d.join("sweep.lock")).unwrap();
+        lock.lock().unwrap();
+        sweep(&d, &docker);
+        assert!(collected.exists() && d.join("gone/0-z").exists());
+        drop(lock);
+
+        sweep(&d, &docker);
+        assert!(!collected.exists() && !never_ran.exists() && !d.join("gone").exists());
+        assert!(waiting.exists() && last.exists() && fresh.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_stage_does_not_wait_for_the_sweep() {
+        let d = std::env::temp_dir().join(format!("yard-slow-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        // Asking whether this one still runs takes a while.
+        old_stage(&d, "1-a", 9, &[("run", "1")]);
+        let mut cfg = serve(&d);
+        cfg.docker = vec!["sh".into(), "-c".into(), "sleep 5".into()];
+        let t = std::time::Instant::now();
+        Stager::new(cfg).stage("key", vec![entry("src/a", "a", 1)]).unwrap();
+        assert!(t.elapsed().as_secs() < 4, "opened after {:?}", t.elapsed());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

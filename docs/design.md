@@ -982,7 +982,10 @@ to stderr, leaving stdout the command's own.
    directory>`, rsync's quick check) and answers which files it lacks. Only
    those go, in `serve_put` chunks, so a second run sends only what changed;
    `serve_staged` checks that all arrived and makes the stage the last one.
-   The log says "1203 files, 4 sent to frost (61 KB) in 0.3s".
+   The log says "1203 files, 4 sent to frost (61 KB) in 0.3s". Opening a
+   stage also starts a sweep of the old ones, one at a time per place and
+   beside the request: deleting trees can take minutes on spinning disks, and
+   the sender takes a place that says nothing for five minutes as down.
 2. **Hand-over.** `serve_exec` gives the place the job: the stage, the
    command, the folder in the tree, the image, the memory it asks for, its
    caches, `also`, volumes and outputs, and the environment `[remote].env`
@@ -1528,6 +1531,7 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | `$XDG_RUNTIME_DIR/switchyard/runs/<run>.stop` | Asks the runner of a run on a place to stop its container and bring the outputs back. |
 | `<serve work>/runs/<stage>/src` | On a place: a run's tree, and its outputs until the sender collects them. Beside it `run`, `held` and `collected` mark how far it got. |
 | `<serve work>/runs/<stage>/also/<name>` | On a place: a run's copy of each `[remote].also` folder, kept with its tree. |
+| `<serve work>/gone/` | On a place: stages on their way out, until the sweep has deleted them. |
 | `<serve work>/last/<hash>` | On a place: a link to the last stage from one machine and directory, which the next stage hard-links unchanged files against. |
 | `<serve work>/cache/<repo>-<hash>/` | On a place: a repository's `[remote].caches`, one folder each, kept until removed by hand. |
 | `$XDG_RUNTIME_DIR/switchyard/tray.lock` | Held by the running `yard-tray`, so a second launch opens its board instead. |
