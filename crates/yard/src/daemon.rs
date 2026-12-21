@@ -3,8 +3,10 @@
 mod peers;
 mod places;
 mod probes;
+mod roundhouse;
 mod serve;
 mod summary;
+pub use roundhouse::socket_path as roundhouse_socket;
 pub use summary::summary_text;
 
 use crate::approvals::Approvals;
@@ -117,6 +119,8 @@ enum Msg {
     ProbeChecked(String, Result<f64, String>),
     /// From a peer's link thread: its name, which dial, and what it said.
     Peer(String, u64, peers::PeerEvent),
+    /// Local Roundhouse compact lamp view update (`None` when unreachable).
+    Health(Option<serde_json::Value>),
     /// How busy a place's jobs are, or why it could not be asked.
     PlaceLoad(String, Result<crate::remote::Load, String>),
     Wake,
@@ -443,6 +447,10 @@ pub struct Daemon {
     serve: Option<yard_core::config::ServeConfig>,
     /// Served runs that ended killed for memory, for their senders to ask.
     served_oom: std::collections::HashSet<u64>,
+    /// Local Roundhouse compact lamp view, when `rh.sock` answers.
+    health: Option<serde_json::Value>,
+    /// Handle updating the watched Roundhouse socket path on reload.
+    rh_watch: roundhouse::RhWatch,
 }
 
 /// The Inspection tab's state. Idle unless `[inspection]` is configured.
@@ -537,7 +545,7 @@ fn handle_conn(stream: Stream, tx: Sender<Msg>, listener: &Listener) {
         match serde_json::from_str::<Request>(&line) {
             Ok(req) => {
                 let sub = matches!(req, Request::Subscribe { .. });
-                follows |= matches!(req, Request::Follow { .. } | Request::Exec { follow: true, .. });
+                follows |= matches!(req, Request::Follow { .. } | Request::Exec { follow: true, .. } | Request::PeerRhWatch { .. });
                 // Asks git and reads the repo's manifest, so not on the event loop.
                 let from = match &req {
                     Request::Exec { dir, .. } => Some(ExecFrom::of(Path::new(dir))),
@@ -884,10 +892,13 @@ impl Daemon {
             owner: crate::remote::owner(),
             serve: None,
             served_oom: Default::default(),
+            health: None,
+            rh_watch: roundhouse::RhWatch::default(),
         }
     }
 
     fn event_loop(&mut self, rx: Receiver<Msg>) {
+        self.rh_watch.start(self.tx.clone());
         while !SHUTDOWN.load(Ordering::SeqCst) {
             let msg = match rx.recv_timeout(Duration::from_millis(1500)) {
                 Ok(m) => m,
@@ -959,6 +970,7 @@ impl Daemon {
                 Msg::PlaceChecked(name, r) => self.place_checked(&name, r),
                 Msg::ProbeChecked(id, r) => self.probe_checked(&id, r),
                 Msg::Peer(name, gen, ev) => self.peer_event(&name, gen, ev),
+                Msg::Health(h) => self.health_event(h),
                 Msg::PlaceLoad(name, r) => self.place_load(&name, r),
                 Msg::Wake => {}
             }
@@ -1016,6 +1028,7 @@ impl Daemon {
         self.reload_places();
         self.reload_probes(found.probes);
         self.reload_summary();
+        self.reload_roundhouse();
         self.reload_peers();
         // A new tile starts as the last one of its name was left: red, if so.
         let ids: Vec<String> = self.tasks.iter().map(|t| t.id.clone()).chain(self.watch.iter().map(|w| w.id())).collect();
@@ -1377,6 +1390,15 @@ impl Daemon {
                 }
                 r
             }
+            Request::RhCall { .. } | Request::RhWatch { .. } => Reply::err("rh_call and rh_watch are link commands"),
+            Request::PeerRhCall { peer, req } => {
+                self.peer_rh_call(&peer, req, stream);
+                return;
+            }
+            Request::PeerRhWatch { peer } => {
+                self.peer_rh_watch(&peer, conn, stream);
+                return;
+            }
             Request::Shutdown => {
                 SHUTDOWN.store(true, Ordering::SeqCst);
                 Reply::msg("shutting down")
@@ -1453,6 +1475,7 @@ impl Daemon {
         for run in gone {
             self.lost_caller(run);
         }
+        self.unwatch_peer_rh(conn);
     }
 
     fn lost_caller(&mut self, run: u64) {
@@ -3810,6 +3833,7 @@ impl Daemon {
             peers: self.peer_views(),
             machine: self.machine.clone(),
             serve: self.serve_view(),
+            health: self.health.clone(),
         }
     }
 

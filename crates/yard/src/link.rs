@@ -7,6 +7,7 @@
 
 use anyhow::Result;
 use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use yard_core::protocol::{request, Reply, Request, SubKind, VERSION};
 use yard_core::serve::{Chunk, ChunkLine, LinkVerb};
@@ -29,6 +30,8 @@ pub fn allowed(req: &Request, attended: bool) -> Result<(), String> {
             | Request::History { .. }
             | Request::Runs { .. }
             | Request::Log { .. }
+            | Request::RhWatch { .. }
+            | Request::RhCall { .. }
     );
     let control = matches!(
         req,
@@ -92,6 +95,121 @@ fn serve_verb(v: LinkVerb, stager: &mut Option<Result<crate::stage::Stager, Stri
     })
 }
 
+/// Only read-only Roundhouse commands may cross a link.
+pub fn rh_call_allowed(req: &serde_json::Value) -> bool {
+    matches!(req.get("cmd").and_then(|c| c.as_str()), Some("ping" | "snapshot" | "trend"))
+}
+
+struct RhWatcher {
+    stop: Arc<AtomicBool>,
+    #[cfg(unix)]
+    stream: Arc<Mutex<Option<std::os::unix::net::UnixStream>>>,
+}
+
+impl RhWatcher {
+    fn cancel(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
+        if let Ok(mut s) = self.stream.lock() {
+            if let Some(st) = s.take() {
+                let _ = st.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn rh_call_local(req: &serde_json::Value) -> Reply {
+    use std::io::BufReader;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+    if !rh_call_allowed(req) {
+        return Reply::err("only ping, snapshot and trend may be called on roundhouse");
+    }
+    let (cfg, _) = yard_core::config::Config::load();
+    let Some(path) = crate::daemon::roundhouse_socket(&cfg) else {
+        return Reply::err("roundhouse socket path is not configured");
+    };
+    let mut s = match UnixStream::connect(&path) {
+        Ok(s) => s,
+        Err(e) => return Reply::err(format!("roundhouse is not reachable: {e}")),
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+    let line = serde_json::to_string(req).unwrap_or_default();
+    if s.write_all(line.as_bytes()).and_then(|()| s.write_all(b"\n")).and_then(|()| s.flush()).is_err() {
+        return Reply::err("failed writing to roundhouse");
+    }
+    let mut buf = String::new();
+    match BufReader::new(s).read_line(&mut buf) {
+        Ok(0) => Reply::err("roundhouse closed the connection"),
+        Ok(_) => match serde_json::from_str::<serde_json::Value>(&buf) {
+            Ok(v) => Reply { ok: true, rh: Some(v), ..Default::default() },
+            Err(e) => Reply::err(format!("bad reply from roundhouse: {e}")),
+        },
+        Err(e) => Reply::err(format!("failed reading from roundhouse: {e}")),
+    }
+}
+
+#[cfg(not(unix))]
+fn rh_call_local(req: &serde_json::Value) -> Reply {
+    if !rh_call_allowed(req) {
+        return Reply::err("only ping, snapshot and trend may be called on roundhouse");
+    }
+    Reply::err("roundhouse is not supported on this platform")
+}
+
+#[cfg(unix)]
+fn start_rh_watch(out: Arc<Mutex<std::io::Stdout>>) -> RhWatcher {
+    use std::io::BufReader;
+    use std::os::unix::net::UnixStream;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stream_slot: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
+    let w = RhWatcher { stop: stop.clone(), stream: stream_slot.clone() };
+    std::thread::spawn(move || {
+        let (cfg, _) = yard_core::config::Config::load();
+        let Some(path) = crate::daemon::roundhouse_socket(&cfg) else { return };
+        let Ok(mut s) = UnixStream::connect(&path) else { return };
+        if s.write_all(br#"{"cmd":"subscribe","kind":"remote_board"}"#).and_then(|()| s.write_all(b"\n")).and_then(|()| s.flush()).is_err()
+        {
+            return;
+        }
+        let Ok(read_half) = s.try_clone() else { return };
+        if let Ok(mut slot) = stream_slot.lock() {
+            if stop.load(Ordering::SeqCst) {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+            *slot = Some(s);
+        }
+        for line in BufReader::new(read_half).lines() {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(line) = line else { break };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            if v.get("event").and_then(|e| e.as_str()) == Some("snapshot") {
+                if let Some(snap) = v.get("snapshot") {
+                    let ev = serde_json::json!({"event": "rh_snapshot", "snap": snap});
+                    let ok = out.lock().is_ok_and(|mut o| writeln!(o, "{ev}").and_then(|()| o.flush()).is_ok());
+                    if !ok {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Ok(mut slot) = stream_slot.lock() {
+            *slot = None;
+        }
+    });
+    w
+}
+
+#[cfg(not(unix))]
+fn start_rh_watch(_out: Arc<Mutex<std::io::Stdout>>) -> RhWatcher {
+    RhWatcher { stop: Arc::new(AtomicBool::new(true)) }
+}
+
 /// Runs until the other end hangs up.
 pub fn serve(args: &[String]) -> Result<i32> {
     let attended = match args {
@@ -106,6 +224,7 @@ pub fn serve(args: &[String]) -> Result<i32> {
     };
     let err = |m: String| serde_json::to_string(&Reply { version: Some(VERSION), ..Reply::err(m) }).unwrap_or_default();
     let mut stager = None;
+    let mut rh_watch: Option<RhWatcher> = None;
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -162,6 +281,25 @@ pub fn serve(args: &[String]) -> Result<i32> {
             });
             continue;
         }
+        if let Request::RhWatch { on } = req {
+            if let Some(prev) = rh_watch.take() {
+                prev.cancel();
+            }
+            if on {
+                rh_watch = Some(start_rh_watch(out.clone()));
+            }
+            if !say(&out, &serde_json::to_string(&Reply::ok()).unwrap_or_default()) {
+                break;
+            }
+            continue;
+        }
+        if let Request::RhCall { req } = req {
+            let reply = serde_json::to_string(&rh_call_local(&req)).unwrap_or_default();
+            if !say(&out, &reply) {
+                break;
+            }
+            continue;
+        }
         let reply = match request(&req) {
             Ok(r) => serde_json::to_string(&r).unwrap_or_default(),
             Err(e) => err(format!("{NO_DAEMON}: {e}")),
@@ -169,6 +307,9 @@ pub fn serve(args: &[String]) -> Result<i32> {
         if !say(&out, &reply) {
             break;
         }
+    }
+    if let Some(prev) = rh_watch.take() {
+        prev.cancel();
     }
     Ok(0)
 }
@@ -199,5 +340,20 @@ mod tests {
         let served = Request::ServeExec { job: Box::default() };
         assert!(allowed(&served, true).is_ok() && allowed(&served, false).is_err());
         assert!(allowed(&Request::ServePoll { run: 1, offset: 0 }, true).is_ok());
+        assert!(allowed(&Request::RhWatch { on: true }, false).is_ok());
+        assert!(allowed(&Request::RhCall { req: serde_json::json!({"cmd": "ping"}) }, false).is_ok());
+        assert!(allowed(&Request::PeerRhWatch { peer: "rime".into() }, true).is_err());
+        assert!(allowed(&Request::PeerRhCall { peer: "rime".into(), req: serde_json::json!({"cmd": "ping"}) }, true).is_err());
+    }
+
+    #[test]
+    fn rh_call_only_allows_read_only_commands() {
+        for ok in ["ping", "snapshot", "trend"] {
+            assert!(rh_call_allowed(&serde_json::json!({"cmd": ok})), "{ok}");
+        }
+        for bad in ["quit", "ack", "unack", "session", "toggle", "show", "hide", "subscribe", "board_visible"] {
+            assert!(!rh_call_allowed(&serde_json::json!({"cmd": bad})), "{bad}");
+        }
+        assert!(!rh_call_allowed(&serde_json::json!({})));
     }
 }

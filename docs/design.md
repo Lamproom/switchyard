@@ -559,6 +559,13 @@ Exactly one of `http`, `tcp`, `ping` and `cmd` says what is checked.
 | `YARD_DOWN_SECS` | on `up`, how long it was down |
 | `YARD_TAGS` | its tags, space-separated |
 
+`hooks.on_health` runs the same way when local Roundhouse (`rh.sock`, optional
+`[roundhouse].socket`) enters `act`, changes its `act` reasons, or recovers
+from `act` (socket loss never fires a recovery), with `YARD_HEALTH_LEVEL`,
+`YARD_HEALTH_PREV`, `YARD_HEALTH_REASONS`, `YARD_HEALTH_KEYS` and
+`YARD_MACHINE`. When available, the compact Roundhouse lamp view is included as
+`health` on snapshots, `PeerView` and `MachineSummary`.
+
 `yard probes` prints each probe with its lamp ("up since 09:12", "down since
 03:40: HTTP 502", "failing since 03:41, held behind proxy") and
 exits 1 while any is down; `--json` prints the snapshot's `probes`.
@@ -1184,7 +1191,7 @@ before this machine's daemon hears of it:
 
 | | Requests |
 |---|---|
-| Read-only (`yard link`) | `ping`, `snapshot`, `summary` with `"here":true`, `subscribe` with `"kind":"snapshot"`, `history`, `runs`, `log` |
+| Read-only (`yard link`) | `ping`, `snapshot`, `summary` with `"here":true`, `subscribe` with `"kind":"snapshot"`, `history`, `runs`, `log`, `rh_watch`, `rh_call` |
 | Attended (`yard link --attended`) | the above, and `run`, `run_at`, `stop`, `stop_run`, `ack`; for a place, `serve_exec`, `serve_poll` and the stage verbs `serve_stage`, `serve_put`, `serve_staged`, `serve_collect`, `serve_release` (see A run on a place) |
 | Never | everything else: `exec`, `reload`, `shutdown`, the board's own requests |
 
@@ -1518,7 +1525,7 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | `~/.local/state/switchyard/logs/<task>.log` | Default log location. The previous run is kept as `<task>.log.1`. |
 | `~/.local/state/switchyard/logs/exec/<task>.<run>.log` | One log per `yard exec` run. |
 | `~/.local/state/switchyard/timers/<id>.log` | A watched timer's last run, from the journal. |
-| `~/.local/state/switchyard/hooks.log` | What `hooks.on_finish`, `hooks.on_missed` and `hooks.on_probe` printed, run by run. |
+| `~/.local/state/switchyard/hooks.log` | What `hooks.on_finish`, `hooks.on_missed`, `hooks.on_probe` and `hooks.on_health` printed, run by run. |
 | `~/.local/state/switchyard/peers/<name>/runs.jsonl` | A peer's History, copied over its link. |
 | `~/.local/state/switchyard/peers/<name>/copy.json` | A peer's last summary, tasks and probes, as its link last showed them. |
 | `~/.local/state/switchyard/peers/<name>/summary.json` | The last summary a peer sent of itself with its lists (jobs, probes, changes), written at most every 10 minutes. |
@@ -1657,6 +1664,9 @@ host = "yard@192.168.1.51"
 yard = "/mnt/Iceberg/yard-peer/yard"   # default "yard"
 attended = ["broker", "exec", "YARD_SSH_KEY", "--", "yard-ssh"]  # optional
 hooks = false                          # true: hooks here also run for its runs
+
+[roundhouse]
+# socket = "/run/rh-peer/rh.sock"   # default: $ROUNDHOUSE_RUNTIME_DIR/rh.sock or $XDG_RUNTIME_DIR/roundhouse/rh.sock
 
 # Optional. Serve the read-only summary over HTTP; see Summary.
 [summary]
@@ -1901,6 +1911,10 @@ and stream events.
 {"cmd":"ack","phase":"all","id":"undertow"}
 {"cmd":"log","id":"rime.daily-report","from":48113}
 {"cmd":"summary","here":true}
+{"cmd":"rh_call","req":{"cmd":"snapshot","full":true}}
+{"cmd":"rh_watch","on":true}
+{"cmd":"peer_rh_call","peer":"rime","req":{"cmd":"trend","span":3600}}
+{"cmd":"peer_rh_watch","peer":"rime"}
 {"cmd":"toggle","anchor":{"monitor":"DP-2","edge":"bottom","x":2310,"y":1428,"reserved":[0,0,0,24]}}
 {"cmd":"subscribe","kind":"board"}
 ```
@@ -1916,7 +1930,8 @@ that was a snapshot its banner says so.
 
 Events on a subscription are `{"event":"snapshot",...}` (full state),
 `{"event":"show","anchor":...}`, `{"event":"hide"}` and
-`{"event":"toggle","anchor":...}`. The bar subscription receives only
+`{"event":"toggle","anchor":...}`. A watched peer's live Roundhouse stream
+sends `{"event":"rh_snapshot","snap":{...}}`. The bar subscription receives only
 `{"event":"bar",...}` lines, already in waybar's JSON format.
 
 `exec` answers with the `task` and the `run` it started; every request is a

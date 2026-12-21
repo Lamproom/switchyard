@@ -551,7 +551,7 @@ impl App {
                 Event::Show { anchor } => self.show(anchor),
                 Event::Hide => self.hide(),
                 Event::Toggle { anchor } => self.toggle(anchor),
-                Event::Bar(_) | Event::Undecoded { state: false } => {}
+                Event::Bar(_) | Event::RhSnapshot { .. } | Event::Undecoded { state: false } => {}
                 Event::Undecoded { state: true } => {
                     self.notice = Some("The daemon sent something this board cannot read: restart the board.".into());
                 }

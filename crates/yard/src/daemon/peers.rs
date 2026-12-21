@@ -22,6 +22,7 @@ const LISTS_SAVE: f64 = 600.0;
 /// What a link thread tells the event loop.
 pub enum PeerEvent {
     Snapshot(Box<Snapshot>),
+    RhSnapshot(Box<serde_json::Value>),
     /// Records it copied, how many the copy now holds, and whether they are
     /// the first copy (all its History so far: hooks hear none of them).
     Runs(Vec<RunRecord>, usize, bool),
@@ -36,6 +37,9 @@ struct Copy {
     /// As a board here shows them: `<peer>.<id>`, see [`TaskView::for_peer`].
     tasks: Vec<TaskView>,
     probes: Vec<ProbeView>,
+    /// Its Roundhouse compact lamp view (`View`), when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    health: Option<serde_json::Value>,
 }
 
 impl Copy {
@@ -46,6 +50,7 @@ impl Copy {
             summary: Some(MachineSummary::of(snap, name)),
             tasks: snap.tasks.iter().filter(|t| !yard_core::grid::is_exec(t)).map(|t| t.for_peer(name)).collect(),
             probes: snap.probes.iter().map(ProbeView::steady).collect(),
+            health: snap.health.clone(),
         }
     }
 
@@ -105,6 +110,8 @@ pub struct Peer {
     /// The last summary it sent of itself, with its lists, and when that was
     /// written down.
     lists: Arc<Mutex<(Option<MachineSummary>, f64)>>,
+    /// Local clients watching this peer's live Roundhouse snapshots.
+    rh_watchers: Vec<(u64, Stream)>,
 }
 
 /// What the summary needs of a peer to ask it for its lists.
@@ -136,6 +143,7 @@ impl Peer {
             next_try: t,
             wait: RETRY.0,
             child: Arc::new(Mutex::new(None)),
+            rh_watchers: vec![],
         }
     }
 
@@ -279,23 +287,23 @@ impl Daemon {
         let Some(p) = self.peers.iter_mut().find(|p| p.cfg.name == name && p.gen == gen) else { return };
         match ev {
             PeerEvent::Snapshot(snap) => {
-                let mut c = Copy::of(&snap, name);
-                if p.state != "up" {
+                let c = Copy::of(&snap, name);
+                let came_up = p.state != "up";
+                if came_up {
                     p.state = "up";
                     p.since = t;
                     p.reason.clear();
                     p.wait = RETRY.0;
                     self.dirty = true;
                 }
+                if came_up && !p.rh_watchers.is_empty() {
+                    if let Ok(mut w) = p.wire.lock() {
+                        let (tx, _rx) = channel();
+                        w.ask(&Request::RhWatch { on: true }, Some(tx));
+                    }
+                }
                 // Its clock moves every time; what it says need not.
-                let at = snap.now;
-                if let (Some(s), Some(o)) = (c.summary.as_mut(), p.copy.summary.as_ref()) {
-                    s.now = o.now;
-                }
-                let same = p.copy == c;
-                if let Some(s) = c.summary.as_mut() {
-                    s.now = at;
-                }
+                let same = copy_same(&p.copy, &c);
                 if !same {
                     c.save(name);
                 }
@@ -303,6 +311,20 @@ impl Daemon {
                 self.dirty |= !same;
                 self.dirty |= p.serve != snap.serve;
                 p.serve = snap.serve.clone();
+            }
+            PeerEvent::RhSnapshot(snap) => {
+                if p.rh_watchers.is_empty() {
+                    return;
+                }
+                let line = format!("{}\n", serde_json::to_string(&Event::RhSnapshot { snap: *snap }).unwrap_or_default());
+                let had = p.rh_watchers.len();
+                p.rh_watchers.retain_mut(|(_, s)| s.write_all(line.as_bytes()).and_then(|()| s.flush()).is_ok());
+                if had > 0 && p.rh_watchers.is_empty() && p.state == "up" {
+                    if let Ok(mut w) = p.wire.lock() {
+                        let (tx, _rx) = channel();
+                        w.ask(&Request::RhWatch { on: false }, Some(tx));
+                    }
+                }
             }
             PeerEvent::Runs(recs, count, first) => {
                 p.runs = count;
@@ -374,6 +396,7 @@ impl Daemon {
                     runs: p.runs,
                     tasks: p.copy.tasks.iter().map(|t| TaskView { unreachable, ..t.clone() }).collect(),
                     probes: p.copy.probes.clone(),
+                    health: p.copy.health.clone(),
                 }
             })
             .collect()
@@ -448,14 +471,20 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
             break;
         }
         if line.starts_with("{\"event\"") {
-            if let Event::Snapshot(snap) = Event::decode(&line) {
-                // A run finished there: copy it.
-                if rev.is_some_and(|r| r != snap.history_rev) {
-                    ok = ask(&Request::Runs { after, limit: None });
+            match Event::decode(&line) {
+                Event::Snapshot(snap) => {
+                    // A run finished there: copy it.
+                    if rev.is_some_and(|r| r != snap.history_rev) {
+                        ok = ask(&Request::Runs { after, limit: None });
+                    }
+                    rev = Some(snap.history_rev);
+                    let _ = tx.send(Msg::Peer(cfg.name.clone(), gen, PeerEvent::Snapshot(snap)));
+                    let _ = tx.send(Msg::Wake);
                 }
-                rev = Some(snap.history_rev);
-                let _ = tx.send(Msg::Peer(cfg.name.clone(), gen, PeerEvent::Snapshot(snap)));
-                let _ = tx.send(Msg::Wake);
+                Event::RhSnapshot { snap } => {
+                    let _ = tx.send(Msg::Peer(cfg.name.clone(), gen, PeerEvent::RhSnapshot(Box::new(snap))));
+                }
+                _ => {}
             }
             continue;
         }
@@ -611,10 +640,98 @@ impl Daemon {
     }
 }
 
+/// Compares two peer copies while ignoring moving clock timestamps (`summary.now`
+/// and `health.now`) so unchanged peers do not rewrite `copy.json`.
+fn copy_same(a: &Copy, b: &Copy) -> bool {
+    if a.tasks != b.tasks || a.probes != b.probes {
+        return false;
+    }
+    let ah = a.health.as_ref().map(roundhouse::strip_now);
+    let bh = b.health.as_ref().map(roundhouse::strip_now);
+    if ah != bh {
+        return false;
+    }
+    match (&a.summary, &b.summary) {
+        (Some(sa), Some(sb)) => {
+            let mut sa = sa.clone();
+            let mut sb = sb.clone();
+            sa.now = 0.0;
+            sb.now = 0.0;
+            sa.health = sa.health.as_ref().map(roundhouse::strip_now);
+            sb.health = sb.health.as_ref().map(roundhouse::strip_now);
+            sa == sb
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// How long an attended request may take, ssh and all.
 const ATTENDED_WAIT: Duration = Duration::from_secs(30);
 /// How long a log read over an open link may take.
 const LOG_WAIT: Duration = Duration::from_secs(20);
+/// How long a read-only Roundhouse call over an open link may take.
+const RH_CALL_WAIT: Duration = Duration::from_secs(10);
+
+impl Daemon {
+    /// Forwards a read-only Roundhouse command to a peer over its open link.
+    pub(super) fn peer_rh_call(&self, peer: &str, req: serde_json::Value, mut stream: Stream) {
+        let Some(p) = self.peers.iter().find(|p| p.cfg.name == peer) else {
+            write_reply(&mut stream, Reply::err(format!("no peer named \"{peer}\"")));
+            return;
+        };
+        if p.state != "up" {
+            write_reply(&mut stream, Reply::err(format!("{peer} is unreachable")));
+            return;
+        }
+        let (wire, name) = (p.wire.clone(), p.cfg.name.clone());
+        std::thread::spawn(move || {
+            let (tx, rx) = channel();
+            let sent = wire.lock().is_ok_and(|mut w| w.ask(&Request::RhCall { req }, Some(tx)));
+            let reply = match rx.recv_timeout(RH_CALL_WAIT) {
+                _ if !sent => Reply::err(format!("{name}: the link is down")),
+                Ok(r) => r,
+                Err(RecvTimeoutError::Timeout) => Reply::err(format!("{name} did not answer roundhouse request in time")),
+                Err(RecvTimeoutError::Disconnected) => Reply::err(format!("{name}: the link went down")),
+            };
+            write_reply(&mut stream, reply);
+        });
+    }
+
+    /// Registers a client to receive live Roundhouse snapshots from `peer`,
+    /// turning on the remote watch on the 0 -> 1 transition.
+    pub(super) fn peer_rh_watch(&mut self, peer: &str, conn: u64, mut stream: Stream) {
+        let Some(p) = self.peers.iter_mut().find(|p| p.cfg.name == peer) else {
+            write_reply(&mut stream, Reply::err(format!("no peer named \"{peer}\"")));
+            return;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        write_reply(&mut stream, Reply::ok());
+        let was_empty = p.rh_watchers.is_empty();
+        p.rh_watchers.push((conn, stream));
+        if was_empty && p.state == "up" {
+            if let Ok(mut w) = p.wire.lock() {
+                let (tx, _rx) = channel();
+                w.ask(&Request::RhWatch { on: true }, Some(tx));
+            }
+        }
+    }
+
+    /// Removes a closed client from every peer's Roundhouse watch list and
+    /// stops the remote watch on the 1 -> 0 transition.
+    pub(super) fn unwatch_peer_rh(&mut self, conn: u64) {
+        for p in &mut self.peers {
+            let had = !p.rh_watchers.is_empty();
+            p.rh_watchers.retain(|(c, _)| *c != conn);
+            if had && p.rh_watchers.is_empty() && p.state == "up" {
+                if let Ok(mut w) = p.wire.lock() {
+                    let (tx, _rx) = channel();
+                    w.ask(&Request::RhWatch { on: false }, Some(tx));
+                }
+            }
+        }
+    }
+}
 
 /// One request over a fresh attended link: dial, ask, read the one answer,
 /// hang up.
@@ -647,5 +764,53 @@ fn attended_request(cfg: &PeerConfig, attended: &[String], req: &Request) -> Res
             }
             Err(said.last().cloned().filter(|l| !l.is_empty()).unwrap_or_else(|| "the attended link gave no answer".into()))
         }
+    }
+}
+
+#[cfg(test)]
+mod rh_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn copy_same_ignores_moving_clocks() {
+        let a = Copy {
+            summary: Some(MachineSummary {
+                name: "rime".into(),
+                now: 1.0,
+                health: Some(json!({"now": 1.0, "lamp": {"level": "calm"}})),
+                ..Default::default()
+            }),
+            health: Some(json!({"now": 1.0, "lamp": {"level": "calm"}})),
+            ..Default::default()
+        };
+        let b = Copy {
+            summary: Some(MachineSummary {
+                name: "rime".into(),
+                now: 9.0,
+                health: Some(json!({"now": 9.0, "lamp": {"level": "calm"}})),
+                ..Default::default()
+            }),
+            health: Some(json!({"now": 9.0, "lamp": {"level": "calm"}})),
+            ..Default::default()
+        };
+        assert!(copy_same(&a, &b));
+        let mut c = b;
+        c.health = Some(json!({"now": 9.0, "lamp": {"level": "act"}}));
+        assert!(!copy_same(&a, &c));
+    }
+
+    #[test]
+    fn watch_refcount_tracks_transitions() {
+        let cfg = PeerConfig {
+            name: "rime".into(),
+            ssh: vec!["ssh".into()],
+            host: "h".into(),
+            yard: "yard".into(),
+            attended: None,
+            hooks: false,
+        };
+        let p = Peer::new(cfg, 0.0);
+        assert!(p.rh_watchers.is_empty());
     }
 }
