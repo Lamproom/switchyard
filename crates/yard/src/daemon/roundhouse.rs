@@ -36,10 +36,12 @@ pub(super) fn strip_now(v: &Value) -> Value {
     out
 }
 
+#[cfg(any(unix, test))]
 fn health_level(v: Option<&Value>) -> &str {
     v.and_then(|v| v.pointer("/lamp/level")).and_then(Value::as_str).unwrap_or("")
 }
 
+#[cfg(any(unix, test))]
 fn act_reason_keys(v: Option<&Value>) -> Vec<String> {
     let mut keys: Vec<String> = v
         .and_then(|v| v.pointer("/lamp/reasons"))
@@ -61,6 +63,7 @@ fn act_reason_keys(v: Option<&Value>) -> Vec<String> {
     keys
 }
 
+#[cfg(any(unix, test))]
 fn act_reason_texts(v: Option<&Value>) -> Vec<String> {
     v.and_then(|v| v.pointer("/lamp/reasons"))
         .and_then(Value::as_array)
@@ -74,6 +77,7 @@ fn act_reason_texts(v: Option<&Value>) -> Vec<String> {
 /// Returns `(level, prev, act_keys, act_texts)` when health enters `act`,
 /// changes which `act` reasons are lit, or recovers from `act`.
 /// Losing the socket (`next == None`) never fires a false recovery.
+#[cfg(any(unix, test))]
 pub(super) fn health_transition(prev: Option<&Value>, next: Option<&Value>) -> Option<(String, String, Vec<String>, Vec<String>)> {
     let next_val = next?;
     let prev_level = health_level(prev);
@@ -209,6 +213,7 @@ impl Daemon {
         self.rh_watch.set_path(socket_path(&self.cfg));
     }
 
+    #[cfg(unix)]
     pub(super) fn health_event(&mut self, next: Option<Value>) {
         let same = match (&self.health, &next) {
             (Some(a), Some(b)) => strip_now(a) == strip_now(b),
@@ -227,6 +232,7 @@ impl Daemon {
         }
     }
 
+    #[cfg(unix)]
     fn health_hook(&self, level: &str, prev: &str, keys: &[String], reasons: &[String]) {
         let Some(cmd) = self.cfg.hooks.on_health.clone().filter(|c| !c.trim().is_empty()) else { return };
         let mut env = self.base_env.clone();

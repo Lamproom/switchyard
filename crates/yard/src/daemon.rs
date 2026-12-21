@@ -6,6 +6,7 @@ mod probes;
 mod roundhouse;
 mod serve;
 mod summary;
+#[cfg(unix)]
 pub use roundhouse::socket_path as roundhouse_socket;
 pub use summary::summary_text;
 
@@ -120,6 +121,7 @@ enum Msg {
     /// From a peer's link thread: its name, which dial, and what it said.
     Peer(String, u64, peers::PeerEvent),
     /// Local Roundhouse compact lamp view update (`None` when unreachable).
+    #[cfg(unix)]
     Health(Option<serde_json::Value>),
     /// How busy a place's jobs are, or why it could not be asked.
     PlaceLoad(String, Result<crate::remote::Load, String>),
@@ -970,6 +972,7 @@ impl Daemon {
                 Msg::PlaceChecked(name, r) => self.place_checked(&name, r),
                 Msg::ProbeChecked(id, r) => self.probe_checked(&id, r),
                 Msg::Peer(name, gen, ev) => self.peer_event(&name, gen, ev),
+                #[cfg(unix)]
                 Msg::Health(h) => self.health_event(h),
                 Msg::PlaceLoad(name, r) => self.place_load(&name, r),
                 Msg::Wake => {}
