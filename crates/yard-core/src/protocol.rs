@@ -269,6 +269,25 @@ pub enum Request {
         #[serde(default)]
         failed: Option<String>,
     },
+    /// On a link: start (`true`) or stop (`false`) streaming local Roundhouse
+    /// live snapshots (`rh_snapshot` events).
+    RhWatch {
+        on: bool,
+    },
+    /// On a link: forward one read-only Roundhouse command (`ping`,
+    /// `snapshot`, `trend`) to local `rh.sock`.
+    RhCall {
+        req: serde_json::Value,
+    },
+    /// Subscribe to a peer's live Roundhouse snapshots (`rh_snapshot` events).
+    PeerRhWatch {
+        peer: String,
+    },
+    /// Forward one read-only Roundhouse command to a peer over its link.
+    PeerRhCall {
+        peer: String,
+        req: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -313,6 +332,9 @@ pub struct Reply {
     /// What `summary` asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<Box<crate::summary::Summary>>,
+    /// What `rh_call` or `peer_rh_call` asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rh: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -358,6 +380,10 @@ pub enum Event {
         anchor: Option<Anchor>,
     },
     Bar(BarLine),
+    /// A live Roundhouse snapshot streamed from a watched peer.
+    RhSnapshot {
+        snap: serde_json::Value,
+    },
     /// A line this version cannot read. The subscription goes on.
     #[serde(skip)]
     Undecoded {

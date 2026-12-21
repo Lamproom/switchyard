@@ -121,6 +121,9 @@ pub struct MachineSummary {
     /// Probes going down and up again, newest first: the last
     /// [`CHANGE_SECS`], at most [`CHANGES`].
     pub probe_changes: Vec<ProbeChange>,
+    /// Compact Roundhouse lamp view (`View`), when Roundhouse is running there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<serde_json::Value>,
 }
 
 /// A task or exec, as the summary's list of jobs has it.
@@ -381,7 +384,13 @@ pub struct ProbeCounts {
 
 impl MachineSummary {
     pub fn of(snap: &Snapshot, name: &str) -> MachineSummary {
-        let mut m = MachineSummary { name: name.to_string(), now: snap.now, tasks: snap.tasks.len(), ..Default::default() };
+        let mut m = MachineSummary {
+            name: name.to_string(),
+            now: snap.now,
+            tasks: snap.tasks.len(),
+            health: snap.health.clone(),
+            ..Default::default()
+        };
         let item =
             |id: &str, label: &str, at: f64, why: String| Item { id: id.into(), label: label.into(), at, why, status: String::new() };
         for t in &snap.tasks {

@@ -41,9 +41,19 @@ pub struct Config {
     pub here: HereConfig,
     /// Serve the read-only summary over HTTP; `None` serves nothing.
     pub summary: Option<crate::summary::SummaryConfig>,
+    /// Optional local Roundhouse daemon socket for fleet health and live stats.
+    pub roundhouse: RoundhouseConfig,
     /// Other machines' daemons this one keeps a link to.
     #[serde(rename = "peer")]
     pub peers: Vec<PeerConfig>,
+}
+
+/// Local Roundhouse daemon location for health bridging and `yard link`.
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoundhouseConfig {
+    /// Override the Roundhouse socket path (`rh.sock`).
+    pub socket: Option<String>,
 }
 
 /// Another machine running Switchyard, read over a link (`yard link` there,
@@ -281,6 +291,9 @@ pub struct HooksConfig {
     /// When a probe goes down or comes back up, with `YARD_PROBE`,
     /// `YARD_STATUS` and the rest describing it.
     pub on_probe: Option<String>,
+    /// When local Roundhouse health enters `act`, changes `act` reasons, or
+    /// recovers from `act`, with `YARD_HEALTH_*` and `YARD_MACHINE` set.
+    pub on_health: Option<String>,
 }
 
 /// A systemd timer someone else installed, watched as a read-only tile.
@@ -344,6 +357,7 @@ impl Default for Config {
             serve: None,
             here: HereConfig::default(),
             summary: None,
+            roundhouse: RoundhouseConfig::default(),
             peers: vec![],
         }
     }

@@ -605,6 +605,9 @@ pub struct Snapshot {
     /// peers read to choose where an exec goes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub serve: Option<PlaceView>,
+    /// Local Roundhouse compact lamp view (`View`), when `rh.sock` answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<serde_json::Value>,
 }
 
 /// Another machine's daemon, as its link shows it.
@@ -634,6 +637,9 @@ pub struct PeerView {
     /// Its probes as of its last snapshot (see [`ProbeView::steady`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub probes: Vec<ProbeView>,
+    /// Its Roundhouse compact lamp view (`View`), when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<serde_json::Value>,
 }
 
 /// A probe and where it stands.
