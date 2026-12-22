@@ -2,33 +2,38 @@
 class Switchyard < Formula
   desc "A dispatch board for the scripts you keep writing"
   homepage "https://github.com/Lamproom/switchyard"
-  version "0.10.0"
+  version "0.11.0"
   license "MIT"
 
   on_macos do
-    if Hardware::CPU.arm?
-      url "https://github.com/Lamproom/switchyard/releases/download/v0.10.0/switchyard-aarch64-apple-darwin.tar.gz"
-      sha256 "09697d7918913bdfafd29acfc5cd0dc42eb702a4b644b44ba002e9b154ea2d6b"
-    else
-      url "https://github.com/Lamproom/switchyard/releases/download/v0.10.0/switchyard-x86_64-apple-darwin.tar.gz"
-      sha256 "d3f1bf018fceca5de0dfc4f7645357a4667235d9a374681fa5fff1dc71173455"
-    end
+    url "https://github.com/Lamproom/switchyard/archive/refs/tags/v0.11.0.tar.gz"
+    sha256 "a222b6906d4281716d35951e18b802b24557c2361ac6efaa23ec7ff373e8fa06"
+    depends_on "rust" => :build
   end
 
   on_linux do
-    if Hardware::CPU.arm?
-      url "https://github.com/Lamproom/switchyard/releases/download/v0.10.0/switchyard-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "812c61f3ae853d20dc68b78ee851816e0bfea82240624d89c870dfabc1fd5f3e"
+    if Hardware::CPU.intel?
+      url "https://github.com/Lamproom/switchyard/releases/download/v0.11.0/switchyard-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "802e877774c8883d9402500901c222400a479897c5bbb9882b3b862426c45ef1"
     else
-      url "https://github.com/Lamproom/switchyard/releases/download/v0.10.0/switchyard-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "c83466043a5e39d306920b1370e0da86ba06f3563053c0bd8c0580b573c66ce9"
+      url "https://github.com/Lamproom/switchyard/archive/refs/tags/v0.11.0.tar.gz"
+      sha256 "a222b6906d4281716d35951e18b802b24557c2361ac6efaa23ec7ff373e8fa06"
+      depends_on "rust" => :build
     end
   end
 
   def install
-    bin.install "yard"
-    bin.install "yard-tray" if File.exist?("yard-tray")
-    bin.install "yard-board" if File.exist?("yard-board")
+    if File.exist?("Cargo.toml")
+      pkgs = OS.mac? ? ["-p", "yard", "-p", "yard-tray"] : ["-p", "yard", "-p", "yard-board"]
+      system "cargo", "build", "--release", "--locked", *pkgs
+      bin.install "target/release/yard"
+      bin.install "target/release/yard-tray" if OS.mac?
+      bin.install "target/release/yard-board" if OS.linux?
+    else
+      bin.install "yard"
+      bin.install "yard-tray" if File.exist?("yard-tray")
+      bin.install "yard-board" if File.exist?("yard-board")
+    end
   end
 
   def caveats
