@@ -1,0 +1,22 @@
+name = "switchyard"
+bins = ["yard", "yard-board"]
+build_args = ["-p", "yard", "-p", "yard-board"]
+windows_bins = ["yard", "yard-tray"]
+windows_build_args = ["-p", "yard", "-p", "yard-tray"]
+windows_archive = "zip"
+musl_bins = ["yard"]
+musl_build_args = ["-p", "yard"]
+notes_file = "docs/releases/{version}.md"
+post_release = '''
+sum() { grep " $1\$" "$DIST_DIR/SHA256SUMS" | cut -d' ' -f1; }
+src_sha="$(curl -fsSL "https://github.com/Lamproom/switchyard/archive/refs/tags/${TAG}.tar.gz" | sha256sum | cut -d' ' -f1)"
+python3 packaging/render.py "$VERSION" \
+  "$src_sha" \
+  "$(sum switchyard-x86_64-unknown-linux-gnu.tar.gz)" \
+  "$(sum switchyard-x86_64-pc-windows-msvc.zip)"
+git add Formula bucket
+if ! git diff --cached --quiet; then
+  git commit -m "chore(release): update package manifests for $TAG"
+  git push origin main
+fi
+'''

@@ -3,9 +3,9 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/Lamproom/switchyard/main/install.sh | sh
 #
-# Downloads the latest release for this machine into ~/.local/bin and runs
-# `yard setup`, which starts Switchyard at login. From a checkout of the repo
-# it builds from source instead.
+# Downloads the latest prebuilt release for x86_64 Linux into ~/.local/bin and
+# runs `yard setup`, which starts Switchyard at login. On macOS, aarch64 Linux,
+# or from a checkout of the repo, it builds from source instead.
 #
 # Options (after `sh -s --` when piped):
 #   --source         build from source (needs Rust; Linux also needs gtk4 and gtk4-layer-shell)
@@ -55,12 +55,32 @@ case "$os" in
   *) die "unsupported OS: $os (on Windows use install.ps1)" ;;
 esac
 
+# Only x86_64 Linux ships a prebuilt tarball; macOS and aarch64 Linux build from source.
+if [ "$os" = Darwin ] || [ "$arch" = aarch64 ]; then
+  source=1
+fi
+
 mkdir -p "$dir"
 
 if [ -n "$source" ]; then
-  [ -n "$here" ] || die "--source needs a checkout: git clone https://github.com/$REPO && cd switchyard && ./install.sh"
-  command -v cargo >/dev/null 2>&1 || die "Rust is not installed: https://rustup.rs"
-  cd "$here"
+  command -v cargo >/dev/null 2>&1 || die "Rust is not installed: https://rustup.rs (prebuilt tarballs ship for x86_64 Linux and x86_64 Windows only)"
+  tmp=""
+  if [ -n "$here" ] && [ -f "$here/Cargo.toml" ] && [ -d "$here/crates/yard" ]; then
+    build_dir="$here"
+  else
+    command -v git >/dev/null 2>&1 || die "git is needed to build from source"
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    if [ "$version" = latest ]; then
+      say "cloning $REPO (default branch)"
+      git clone --depth 1 "https://github.com/$REPO.git" "$tmp/src"
+    else
+      say "cloning $REPO at $version"
+      git clone --depth 1 --branch "$version" "https://github.com/$REPO.git" "$tmp/src"
+    fi
+    build_dir="$tmp/src"
+  fi
+  cd "$build_dir"
   say "building from source"
   if [ "$os" = Linux ]; then pkgs="-p yard -p yard-board"; else pkgs="-p yard -p yard-tray"; fi
   # Keep a release build from starving the desktop.

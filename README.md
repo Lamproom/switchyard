@@ -18,7 +18,6 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Lamproom/switchyard/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/switchyard/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/Lamproom/switchyard/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/switchyard?color=88c0d0&amp;label=release" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-a3be8c" alt="Linux, macOS and Windows">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
@@ -178,7 +177,8 @@ paru -Sy --pkgbuilds && paru -S lamproom-switchyard-bin
 yard setup
 ```
 
-The one-liners at the top download the latest release for your machine,
+The one-liners at the top download the latest prebuilt release for `x86_64`
+Linux or Windows (macOS and `aarch64` Linux build from source via `cargo`),
 put `yard` and its board in `~/.local/bin` (or `%LOCALAPPDATA%\Programs\switchyard`
 on Windows) and run `yard setup`. Nothing needs an app store, and nothing is
 quarantined: files fetched by `curl`, `brew` or `scoop` are not flagged the way
