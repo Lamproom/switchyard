@@ -2,7 +2,8 @@
 //! most needs you, tag chips to narrow the list, and a card per repo with
 //! its details and the clean-up actions.
 
-use crate::historyview::{state_lamp, Shape, BRIGHT, CAUTION, DIM, FROST, GO, IDLE, STOP};
+use crate::historyview::{state_lamp, Shape};
+use bar_anchor::look::Ink;
 use bar_anchor::widgets;
 use gtk::prelude::*;
 use gtk::{cairo, glib};
@@ -30,11 +31,11 @@ struct Held {
 }
 
 fn lamp_widget(lamp: Lamp) -> gtk::DrawingArea {
-    let (c, shape, word) = match lamp {
-        Lamp::Act => (STOP, Shape::Cross, "act on this"),
-        Lamp::Tidy => (CAUTION, Shape::Triangle, "tidy this"),
-        Lamp::Clear => (GO, Shape::Dot, "clear"),
-        Lamp::Quiet => (IDLE, Shape::Ring, "quiet"),
+    let (c, shape, word): (fn(&Ink) -> (f64, f64, f64), Shape, &str) = match lamp {
+        Lamp::Act => (|i| i.stop, Shape::Cross, "act on this"),
+        Lamp::Tidy => (|i| i.caution, Shape::Triangle, "tidy this"),
+        Lamp::Clear => (|i| i.go, Shape::Dot, "clear"),
+        Lamp::Quiet => (|i| i.idle, Shape::Ring, "quiet"),
     };
     state_lamp(c, shape, lamp != Lamp::Quiet, word)
 }
@@ -45,7 +46,8 @@ fn sparkline(values: Vec<u32>, labels: Vec<String>) -> gtk::DrawingArea {
     a.set_content_width(250);
     a.set_content_height(46);
     a.set_halign(gtk::Align::Start);
-    a.set_draw_func(move |_, cr, w, h| {
+    a.set_draw_func(move |area, cr, w, h| {
+        let ink = Ink::of(area);
         let (w, h) = (w as f64, h as f64);
         let (pad, base) = (4.0, h - 13.0);
         let n = values.len().max(2);
@@ -53,7 +55,7 @@ fn sparkline(values: Vec<u32>, labels: Vec<String>) -> gtk::DrawingArea {
         let step = (w - pad * 2.0) / (n - 1) as f64;
         let pts: Vec<(f64, f64)> =
             values.iter().enumerate().map(|(i, v)| (pad + i as f64 * step, base - (*v as f64 / max) * (base - 4.0))).collect();
-        cr.set_source_rgba(BRIGHT.0, BRIGHT.1, BRIGHT.2, 0.1);
+        cr.set_source_rgba(ink.bright.0, ink.bright.1, ink.bright.2, 0.1);
         cr.set_line_width(1.0);
         cr.move_to(pad, base + 0.5);
         cr.line_to(w - pad, base + 0.5);
@@ -65,20 +67,20 @@ fn sparkline(values: Vec<u32>, labels: Vec<String>) -> gtk::DrawingArea {
             }
             cr.line_to(last.0, base);
             cr.close_path();
-            cr.set_source_rgba(FROST.0, FROST.1, FROST.2, 0.16);
+            cr.set_source_rgba(ink.frost.0, ink.frost.1, ink.frost.2, 0.16);
             let _ = cr.fill();
             cr.move_to(first.0, first.1);
             for p in &pts[1..] {
                 cr.line_to(p.0, p.1);
             }
-            cr.set_source_rgb(FROST.0, FROST.1, FROST.2);
+            cr.set_source_rgb(ink.frost.0, ink.frost.1, ink.frost.2);
             cr.set_line_width(1.6);
             cr.set_line_join(cairo::LineJoin::Round);
             let _ = cr.stroke();
             cr.arc(last.0, last.1, 2.6, 0.0, 2.0 * PI);
             let _ = cr.fill();
         }
-        cr.set_source_rgb(DIM.0, DIM.1, DIM.2);
+        cr.set_source_rgb(ink.dim.0, ink.dim.1, ink.dim.2);
         cr.set_font_size(8.0);
         let names = ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"];
         for (i, l) in labels.iter().enumerate() {

@@ -1,7 +1,7 @@
 //! The log page: a task's log, opened on its first real error.
 
 use crate::board::name_key_button;
-use bar_anchor::palette::{hex, mix, BRIGHT, FROST, GO, STOP, WELL};
+use bar_anchor::palette::{self, hex, mix};
 use bar_anchor::widgets::set_status;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -72,12 +72,13 @@ impl LogView {
         let buf = text.buffer();
         let table = buf.tag_table();
         // The error block is a red well with light red text, readable at 4.5:1.
-        let err_bg = hex(mix(WELL, STOP, 0.25));
-        let err_fg = hex(mix(STOP, BRIGHT, 0.7));
+        let pal = palette::active();
+        let err_bg = hex(mix(pal.well, pal.stop, 0.25));
+        let err_fg = hex(mix(pal.stop, pal.bright, 0.7));
         table.add(&gtk::TextTag::builder().name("err").paragraph_background(err_bg.as_str()).foreground(err_fg.as_str()).build());
-        table.add(&gtk::TextTag::builder().name("mark").foreground(hex(FROST).as_str()).build());
-        table.add(&gtk::TextTag::builder().name("good").foreground(hex(GO).as_str()).build());
-        table.add(&gtk::TextTag::builder().name("bad").foreground(hex(STOP).as_str()).build());
+        table.add(&gtk::TextTag::builder().name("mark").foreground(hex(pal.frost).as_str()).build());
+        table.add(&gtk::TextTag::builder().name("good").foreground(hex(pal.go).as_str()).build());
+        table.add(&gtk::TextTag::builder().name("bad").foreground(hex(pal.stop).as_str()).build());
 
         let scroller = gtk::ScrolledWindow::new();
         scroller.set_child(Some(&text));

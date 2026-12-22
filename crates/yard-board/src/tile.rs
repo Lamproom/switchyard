@@ -1,7 +1,7 @@
 //! A task tile: lamp, name, subtitle, status line, progress, sparkline and
 //! repo badges. Built once per task and updated in place from snapshots.
 
-use crate::historyview::BRIGHT;
+use bar_anchor::look::Ink;
 use bar_anchor::motion::{Motion, Spring};
 use bar_anchor::widgets::{self, set_status, Status};
 use gtk::prelude::*;
@@ -205,7 +205,8 @@ impl Tile {
             let Some(t) = weak.upgrade() else { return };
             let (r, g, b, _) = rgba(area);
             let (w, h) = (w as f64, h as f64);
-            cr.set_source_rgba(BRIGHT.0, BRIGHT.1, BRIGHT.2, 0.08);
+            let bright = Ink::of(area).bright;
+            cr.set_source_rgba(bright.0, bright.1, bright.2, 0.08);
             rounded(cr, 0.0, 0.0, w, h, h / 2.0);
             let _ = cr.fill();
             let frac = t.progress_fraction();

@@ -7,7 +7,7 @@
 //! (`depotview`). On the Overview it is full: always shown, the train and
 //! the timeline together, with no switch.
 
-use crate::historyview::{BRIGHT, CAUTION, DIM, FG, FROST, GO, STOP};
+use bar_anchor::look::Ink;
 use bar_anchor::widgets::{self, set_status, Status};
 use gtk::cairo;
 use gtk::prelude::*;
@@ -184,12 +184,13 @@ impl LineView {
             }
         });
         let plan = self.plan.clone();
-        self.chart.set_draw_func(move |_, cr, w, h| {
+        self.chart.set_draw_func(move |area, cr, w, h| {
+            let ink = Ink::of(area);
             let p = plan.borrow();
             if p.tracks.is_empty() {
-                draw_chart(&p, cr, w as f64, h as f64)
+                draw_chart(&p, cr, w as f64, h as f64, &ink)
             } else {
-                crate::depotview::draw(&p, cr, w as f64)
+                crate::depotview::draw(&p, cr, w as f64, &ink)
             }
         });
         let plan = self.plan.clone();
@@ -449,7 +450,7 @@ fn set(cr: &cairo::Context, c: (f64, f64, f64), a: f64) {
     cr.set_source_rgba(c.0, c.1, c.2, a);
 }
 
-fn draw_chart(p: &Plan, cr: &cairo::Context, w: f64, _h: f64) {
+fn draw_chart(p: &Plan, cr: &cairo::Context, w: f64, _h: f64, ink: &Ink) {
     if p.rows.is_empty() {
         return;
     }
@@ -462,11 +463,11 @@ fn draw_chart(p: &Plan, cr: &cairo::Context, w: f64, _h: f64) {
     cr.set_line_width(1.0);
     for (t, l) in p.ticks() {
         let tx = x(t).round() + 0.5;
-        cr.set_source_rgba(BRIGHT.0, BRIGHT.1, BRIGHT.2, if t == 0.0 { 0.0 } else { 0.06 });
+        cr.set_source_rgba(ink.bright.0, ink.bright.1, ink.bright.2, if t == 0.0 { 0.0 } else { 0.06 });
         cr.move_to(tx, AXIS_H - 2.0);
         cr.line_to(tx, bottom);
         let _ = cr.stroke();
-        set(cr, if t == 0.0 { CAUTION } else { DIM }, 1.0);
+        set(cr, if t == 0.0 { ink.caution } else { ink.dim }, 1.0);
         let width = cr.text_extents(&l).map(|e| e.width()).unwrap_or(0.0);
         cr.move_to(tx - width / 2.0, AXIS_H - 5.0);
         let _ = cr.show_text(&l);
@@ -479,7 +480,7 @@ fn draw_chart(p: &Plan, cr: &cairo::Context, w: f64, _h: f64) {
         if text.chars().count() > 32 {
             text = text.chars().take(31).collect::<String>() + "…";
         }
-        set(cr, if r.kind == RowKind::Next { DIM } else { FG }, 1.0);
+        set(cr, if r.kind == RowKind::Next { ink.dim } else { ink.fg }, 1.0);
         let width = cr.text_extents(&text).map(|e| e.width()).unwrap_or(0.0);
         cr.move_to(LABEL_W - 10.0 - width, mid + 3.5);
         let _ = cr.show_text(&text);
@@ -487,13 +488,13 @@ fn draw_chart(p: &Plan, cr: &cairo::Context, w: f64, _h: f64) {
         let (w0, w1) = (x(r.asked), x(r.start.min(0.0)));
         if r.waited() >= 1.0 && w1 - w0 >= 1.0 {
             let (top, ht) = (mid - 3.5, 7.0);
-            set(cr, CAUTION, 0.12);
+            set(cr, ink.caution, 0.12);
             cr.rectangle(w0, top, w1 - w0, ht);
             let _ = cr.fill();
             let _ = cr.save();
             cr.rectangle(w0, top, w1 - w0, ht);
             cr.clip();
-            set(cr, CAUTION, 0.45);
+            set(cr, ink.caution, 0.45);
             let mut sx = w0 - ht;
             while sx < w1 {
                 cr.move_to(sx, top + ht);
@@ -519,25 +520,27 @@ fn draw_chart(p: &Plan, cr: &cairo::Context, w: f64, _h: f64) {
             cr.set_dash(&[], 0.0);
         };
         match r.kind {
-            RowKind::Ok => solid(cr, GO, r0, r1),
-            RowKind::Failed => solid(cr, STOP, r0, r1),
-            RowKind::Stopped => solid(cr, DIM, r0, r1),
+            RowKind::Ok => solid(cr, ink.go, r0, r1),
+            RowKind::Failed => {
+                solid(cr, ink.stop, r0, r1);
+            }
+            RowKind::Stopped => solid(cr, ink.dim, r0, r1),
             RowKind::Running => {
                 let now = x(0.0);
-                solid(cr, CAUTION, r0, now);
-                dashed(cr, CAUTION, now, r1);
+                solid(cr, ink.caution, r0, now);
+                dashed(cr, ink.caution, now, r1);
             }
-            RowKind::Next => dashed(cr, FROST, r0, r1),
+            RowKind::Next => dashed(cr, ink.frost, r0, r1),
         }
         if r.guessed {
-            set(cr, DIM, 1.0);
+            set(cr, ink.dim, 1.0);
             cr.move_to(r1 + 4.0, mid + 3.5);
             let _ = cr.show_text("?");
         }
     }
     // Now.
     let nx = x(0.0).round() + 0.5;
-    set(cr, CAUTION, 0.9);
+    set(cr, ink.caution, 0.9);
     cr.move_to(nx, AXIS_H - 2.0);
     cr.line_to(nx, bottom);
     let _ = cr.stroke();

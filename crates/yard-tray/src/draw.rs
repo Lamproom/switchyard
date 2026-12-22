@@ -31,17 +31,20 @@ pub const HINT: Color32 = color(palette::HINT);
 
 /// Light red text on an error, as on the GTK board.
 pub fn err_text() -> Color32 {
-    color(palette::mix(palette::STOP, palette::BRIGHT, 0.7))
+    let p = palette::active();
+    color(palette::mix(p.stop, p.bright, 0.7))
 }
 
 /// The red well behind an error block in a log.
 pub fn err_well() -> Color32 {
-    color(palette::mix(palette::WELL, palette::STOP, 0.25))
+    let p = palette::active();
+    color(palette::mix(p.well, p.stop, 0.25))
 }
 
 /// The fourth color a run's steps take, between frost and violet.
 pub fn step_blue() -> Color32 {
-    color(palette::mix(palette::FROST, palette::VIOLET, 0.5))
+    let p = palette::active();
+    color(palette::mix(p.frost, p.violet, 0.5))
 }
 
 /// The shape a state has besides its color.

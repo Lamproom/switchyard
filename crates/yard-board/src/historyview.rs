@@ -1,6 +1,7 @@
 //! The History tab (a day-by-day feed of episodes) and a task's strip (one bar
 //! per run) with a card for the selected run.
 
+use bar_anchor::look::Ink;
 use bar_anchor::palette::{self, unit};
 use bar_anchor::widgets;
 use gtk::prelude::*;
@@ -14,18 +15,7 @@ use yard_core::model::{duration, Outcome};
 use yard_core::protocol::HistoryData;
 use yard_core::size::human;
 
-// The drawers' palette, as cairo takes it.
-pub(crate) const GO: (f64, f64, f64) = unit(palette::GO);
-pub(crate) const STOP: (f64, f64, f64) = unit(palette::STOP);
-pub(crate) const CAUTION: (f64, f64, f64) = unit(palette::CAUTION);
-pub(crate) const FROST: (f64, f64, f64) = unit(palette::FROST);
-pub(crate) const IDLE: (f64, f64, f64) = unit(palette::IDLE);
-pub(crate) const DIM: (f64, f64, f64) = unit(palette::DIM);
-pub(crate) const FG: (f64, f64, f64) = unit(palette::FG);
-/// Grid lines and tracks, drawn faint.
-pub(crate) const BRIGHT: (f64, f64, f64) = unit(palette::BRIGHT);
-const VIOLET: (f64, f64, f64) = unit(palette::VIOLET);
-const INK: (f64, f64, f64) = unit(palette::INK);
+// The drawers' palette is resolved live per draw via `bar_anchor::look::Ink`.
 
 pub enum Action {
     OpenStrip(String),
@@ -44,11 +34,11 @@ fn tone(kind: &str) -> &'static str {
     }
 }
 
-fn mark_color(m: &str) -> (f64, f64, f64) {
+fn mark_color(ink: &Ink, m: &str) -> (f64, f64, f64) {
     match m {
-        "stop" => STOP,
-        "retry" => CAUTION,
-        _ => GO,
+        "stop" => ink.stop,
+        "retry" => ink.caution,
+        _ => ink.go,
     }
 }
 
@@ -66,14 +56,16 @@ pub(crate) enum Shape {
 }
 
 /// A lamp whose state shows by shape and by name as well as by color.
-pub(crate) fn state_lamp(c: (f64, f64, f64), shape: Shape, glow: bool, word: &str) -> gtk::DrawingArea {
+pub(crate) fn state_lamp(color: fn(&Ink) -> (f64, f64, f64), shape: Shape, glow: bool, word: &str) -> gtk::DrawingArea {
     let a = gtk::DrawingArea::builder().accessible_role(gtk::AccessibleRole::Img).build();
     a.update_property(&[gtk::accessible::Property::Label(word)]);
     a.set_tooltip_text(Some(word));
     a.set_content_width(14);
     a.set_content_height(14);
     a.set_valign(gtk::Align::Center);
-    a.set_draw_func(move |_, cr, w, h| {
+    a.set_draw_func(move |area, cr, w, h| {
+        let ink = Ink::of(area);
+        let c = color(&ink);
         let (cx, cy, r) = (w as f64 / 2.0, h as f64 / 2.0, 4.6);
         if glow {
             let g = cairo::RadialGradient::new(cx, cy, 0.0, cx, cy, r * 1.9);
@@ -103,12 +95,12 @@ pub(crate) fn state_lamp(c: (f64, f64, f64), shape: Shape, glow: bool, word: &st
             }
         }
         if shape == Shape::Halves {
-            cr.set_source_rgb(STOP.0, STOP.1, STOP.2);
+            cr.set_source_rgb(ink.stop.0, ink.stop.1, ink.stop.2);
             cr.arc(cx, cy, r, PI / 2.0, 1.5 * PI);
             let _ = cr.fill();
         }
         if shape == Shape::Cross {
-            cross(cr, cx, cy, 2.0, INK, 1.6);
+            cross(cr, cx, cy, 2.0, ink.ink, 1.6);
         }
     });
     a
@@ -125,13 +117,13 @@ fn cross(cr: &cairo::Context, x: f64, y: f64, d: f64, c: (f64, f64, f64), width:
 }
 
 fn lamp_widget(lamp: Lamp) -> gtk::DrawingArea {
-    let (c, shape) = match lamp {
-        Lamp::Go => (GO, Shape::Dot),
-        Lamp::Stop => (STOP, Shape::Cross),
-        Lamp::Fix => (GO, Shape::Halves),
-        Lamp::Caution => (CAUTION, Shape::Triangle),
-        Lamp::Missed => (VIOLET, Shape::Triangle),
-        Lamp::Frost => (FROST, Shape::Ring),
+    let (c, shape): (fn(&Ink) -> (f64, f64, f64), Shape) = match lamp {
+        Lamp::Go => (|i| i.go, Shape::Dot),
+        Lamp::Stop => (|i| i.stop, Shape::Cross),
+        Lamp::Fix => (|i| i.go, Shape::Halves),
+        Lamp::Caution => (|i| i.caution, Shape::Triangle),
+        Lamp::Missed => (|i| i.violet, Shape::Triangle),
+        Lamp::Frost => (|i| i.frost, Shape::Ring),
     };
     state_lamp(c, shape, true, lamp.word())
 }
@@ -146,15 +138,16 @@ fn marks_widget(marks: &[String]) -> gtk::DrawingArea {
     a.set_content_width((marks.len() as i32 * 10).max(10));
     a.set_content_height(14);
     a.set_halign(gtk::Align::Start);
-    a.set_draw_func(move |_, cr, _, h| {
+    a.set_draw_func(move |area, cr, _, h| {
+        let ink = Ink::of(area);
         for (i, m) in marks.iter().enumerate() {
-            let c = mark_color(m);
+            let c = mark_color(&ink, m);
             cr.set_source_rgb(c.0, c.1, c.2);
             let tall = h as f64 * mark_height(m);
             crate::tile::rounded(cr, i as f64 * 10.0, h as f64 - tall, 7.0, tall, 2.0);
             let _ = cr.fill();
             if m == "stop" {
-                cross(cr, i as f64 * 10.0 + 3.5, h as f64 / 2.0, 1.8, INK, 1.4);
+                cross(cr, i as f64 * 10.0 + 3.5, h as f64 / 2.0, 1.8, ink.ink, 1.4);
             }
         }
     });
@@ -552,7 +545,8 @@ impl HistoryView {
         self.render_card();
     }
 
-    fn draw_strip(&self, _area: &gtk::DrawingArea, cr: &cairo::Context, w: f64, h: f64) {
+    fn draw_strip(&self, area: &gtk::DrawingArea, cr: &cairo::Context, w: f64, h: f64) {
+        let ink = Ink::of(area);
         let runs = self.strip_runs();
         let (left, right, top, base) = (34.0, 10.0, 8.0, h - 22.0);
         if runs.is_empty() {
@@ -565,11 +559,11 @@ impl HistoryView {
         cr.set_line_width(1.0);
         let mut m = step_min;
         while m * 60.0 < max {
-            cr.set_source_rgba(BRIGHT.0, BRIGHT.1, BRIGHT.2, 0.06);
+            cr.set_source_rgba(ink.bright.0, ink.bright.1, ink.bright.2, 0.06);
             cr.move_to(left, y(m * 60.0).round() + 0.5);
             cr.line_to(w - right, y(m * 60.0).round() + 0.5);
             let _ = cr.stroke();
-            cr.set_source_rgb(DIM.0, DIM.1, DIM.2);
+            cr.set_source_rgb(ink.dim.0, ink.dim.1, ink.dim.2);
             cr.set_font_size(10.0);
             cr.move_to(2.0, y(m * 60.0) + 3.0);
             let _ = cr.show_text(&format!("{m}m"));
@@ -580,7 +574,7 @@ impl HistoryView {
         ok.sort_by(|a, b| a.partial_cmp(b).unwrap());
         if ok.len() >= 4 {
             let (lo, hi) = (ok[ok.len() / 4], ok[ok.len() * 3 / 4]);
-            cr.set_source_rgba(FROST.0, FROST.1, FROST.2, 0.12);
+            cr.set_source_rgba(ink.frost.0, ink.frost.1, ink.frost.2, 0.12);
             cr.rectangle(left, y(hi), w - left - right, (y(lo) - y(hi)).max(2.0));
             let _ = cr.fill();
         }
@@ -590,16 +584,16 @@ impl HistoryView {
             let x = left + i as f64 * step;
             let day = day_name(r.ended);
             if day != last_day {
-                cr.set_source_rgba(BRIGHT.0, BRIGHT.1, BRIGHT.2, 0.07);
+                cr.set_source_rgba(ink.bright.0, ink.bright.1, ink.bright.2, 0.07);
                 cr.move_to(x.round() - 0.5, top);
                 cr.line_to(x.round() - 0.5, base + 4.0);
                 let _ = cr.stroke();
-                cr.set_source_rgb(DIM.0, DIM.1, DIM.2);
+                cr.set_source_rgb(ink.dim.0, ink.dim.1, ink.dim.2);
                 cr.move_to(x + 2.0, base + 16.0);
                 let _ = cr.show_text(&day);
                 last_day = day;
             }
-            let c = mark_color(r.mark());
+            let c = mark_color(&ink, r.mark());
             cr.set_source_rgb(c.0, c.1, c.2);
             let bw = (step * 0.64).max(2.0);
             crate::tile::rounded(cr, x + (step - bw) / 2.0, y(r.work_secs()), bw, base - y(r.work_secs()), 2.0);
@@ -607,7 +601,7 @@ impl HistoryView {
             // Not by color alone: a cross over a failure, a dot over a retry.
             let (mx, my) = (x + step / 2.0, (y(r.work_secs()) - 6.0).max(top));
             match r.mark() {
-                "stop" => cross(cr, mx, my, 2.2, STOP, 1.6),
+                "stop" => cross(cr, mx, my, 2.2, ink.stop, 1.6),
                 "retry" => {
                     cr.arc(mx, my, 2.0, 0.0, 2.0 * PI);
                     let _ = cr.fill();
@@ -615,12 +609,12 @@ impl HistoryView {
                 _ => {}
             }
         }
-        cr.set_source_rgba(BRIGHT.0, BRIGHT.1, BRIGHT.2, 0.18);
+        cr.set_source_rgba(ink.bright.0, ink.bright.1, ink.bright.2, 0.18);
         cr.move_to(left, base + 0.5);
         cr.line_to(w - right, base + 0.5);
         let _ = cr.stroke();
         if let Some(i) = self.strip_pos() {
-            cr.set_source_rgb(FROST.0, FROST.1, FROST.2);
+            cr.set_source_rgb(ink.frost.0, ink.frost.1, ink.frost.2);
             cr.set_line_width(1.5);
             crate::tile::rounded(cr, left + i as f64 * step, top - 2.0, step, base - top + 4.0, 3.0);
             let _ = cr.stroke();
@@ -663,17 +657,23 @@ impl HistoryView {
             bar.set_content_height(22);
             bar.set_hexpand(true);
             let failed = r.outcome == Outcome::Failed;
-            bar.set_draw_func(move |_, cr, w, h| {
+            bar.set_draw_func(move |area, cr, w, h| {
+                let ink = Ink::of(area);
                 let total: f64 = steps.iter().map(|s| s.secs.max(0.5)).sum();
                 let mut x = 0.0;
-                let palette = [FROST, GO, VIOLET, unit(palette::mix(palette::FROST, palette::VIOLET, 0.5))];
+                let mix_fv = palette::mix(
+                    ((ink.frost.0 * 255.0).round() as u8, (ink.frost.1 * 255.0).round() as u8, (ink.frost.2 * 255.0).round() as u8),
+                    ((ink.violet.0 * 255.0).round() as u8, (ink.violet.1 * 255.0).round() as u8, (ink.violet.2 * 255.0).round() as u8),
+                    0.5,
+                );
+                let palette = [ink.frost, ink.go, ink.violet, unit(mix_fv)];
                 let n = steps.len();
                 for (i, s) in steps.iter().enumerate() {
                     let sw = (s.secs.max(0.5) / total) * (w as f64 - 2.0 * (n as f64 - 1.0));
                     let c = if failed && i == n - 1 {
-                        STOP
+                        ink.stop
                     } else if s.attempts > 1 {
-                        CAUTION
+                        ink.caution
                     } else {
                         palette[i % palette.len()]
                     };
@@ -685,7 +685,7 @@ impl HistoryView {
                     } else {
                         format!("{} {}", s.name, duration(s.secs))
                     };
-                    cr.set_source_rgb(INK.0, INK.1, INK.2);
+                    cr.set_source_rgb(ink.ink.0, ink.ink.1, ink.ink.2);
                     cr.set_font_size(11.0);
                     if let Ok(ext) = cr.text_extents(&text) {
                         if ext.width() + 12.0 < sw {

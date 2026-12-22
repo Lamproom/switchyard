@@ -4,9 +4,8 @@
 //! The timeline becomes one track per place. `yard_core::line::plan` works
 //! out both; this draws them.
 
-use crate::historyview::{BRIGHT, CAUTION, DIM, FG, FROST, GO, IDLE, STOP};
 use crate::lineview::OpenFn;
-use bar_anchor::palette::{self, unit};
+use bar_anchor::look::Ink;
 use bar_anchor::widgets::{self, set_status, Status};
 use gtk::cairo;
 use gtk::prelude::*;
@@ -14,10 +13,6 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use yard_core::line::{Bar, Depot, Lamp, Plan, RowKind, Stranded, Track};
 use yard_core::model::clock;
-
-const INK: (f64, f64, f64) = unit(palette::INK);
-const WELL: (f64, f64, f64) = unit(palette::WELL);
-const PANEL: (f64, f64, f64) = unit(palette::PANEL);
 
 /// The timeline's left column (a track's name) and the room right of it.
 pub const LABEL_W: f64 = 96.0;
@@ -402,7 +397,7 @@ fn inside(cr: &cairo::Context, x: &impl Fn(f64) -> f64, b: &Bar) -> Option<Strin
     fits.then_some(label)
 }
 
-pub fn draw(p: &Plan, cr: &cairo::Context, w: f64) {
+pub fn draw(p: &Plan, cr: &cairo::Context, w: f64, ink: &Ink) {
     let x = xf(p, w);
     let (a, _) = p.span();
     let (layout, wait_top) = p.track_layout();
@@ -413,34 +408,34 @@ pub fn draw(p: &Plan, cr: &cairo::Context, w: f64) {
     for (t, l) in p.ticks() {
         let tx = x(t).round() + 0.5;
         if t != 0.0 {
-            set(cr, BRIGHT, 0.06);
+            set(cr, ink.bright, 0.06);
             cr.move_to(tx, TOP - 4.0);
             cr.line_to(tx, bottom);
             let _ = cr.stroke();
         }
-        set(cr, if t == 0.0 { CAUTION } else { DIM }, 1.0);
+        set(cr, if t == 0.0 { ink.caution } else { ink.dim }, 1.0);
         show(cr, tx - text_w(cr, &l) / 2.0, TOP - 7.0, &l);
     }
     let plot_r = w - RIGHT_PAD + 4.0;
     for (tr, (top, h)) in p.tracks.iter().zip(layout) {
-        draw_track(p, cr, &x, a, tr, TOP + top, h, plot_r);
+        draw_track(p, cr, &x, a, tr, TOP + top, h, plot_r, ink);
     }
     for (i, s) in p.stranded.iter().enumerate() {
         let top = TOP + wait_top + i as f64 * line_h();
         let mid = top + line_h() / 2.0;
         if i == 0 {
-            set(cr, DIM, 1.0);
+            set(cr, ink.dim, 1.0);
             cr.set_font_size(11.0);
             show(cr, 16.0, mid + 4.0, "waiting");
             cr.set_font_size(10.5);
         }
-        hatch(cr, STOP, x(-s.waited), x(0.0), mid - 3.5, 7.0, 4.0);
-        set(cr, STOP, 1.0);
+        hatch(cr, ink.stop, x(-s.waited), x(0.0), mid - 3.5, 7.0, 4.0);
+        set(cr, ink.stop, 1.0);
         let what = if s.from.is_empty() { s.what.clone() } else { s.from.clone() };
         show(cr, x(0.0) + 6.0, mid + 3.5, &format!("{what} {}, no place", clock(s.waited)));
     }
     let nx = x(0.0).round() + 0.5;
-    set(cr, CAUTION, 0.9);
+    set(cr, ink.caution, 0.9);
     cr.move_to(nx, TOP - 4.0);
     cr.line_to(nx, bottom);
     let _ = cr.stroke();
@@ -448,8 +443,8 @@ pub fn draw(p: &Plan, cr: &cairo::Context, w: f64) {
 
 /// A failure's mark: a small red ✕ centred on (x, y), drawn so no font
 /// needs the glyph.
-fn cross(cr: &cairo::Context, x: f64, y: f64) {
-    set(cr, STOP, 1.0);
+fn cross(cr: &cairo::Context, x: f64, y: f64, stop: (f64, f64, f64)) {
+    set(cr, stop, 1.0);
     cr.set_line_width(1.6);
     for (dx, dy) in [(1.0, 1.0), (1.0, -1.0)] {
         cr.move_to(x - 3.0 * dx, y - 3.0 * dy);
@@ -464,30 +459,30 @@ fn line_h() -> f64 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_track(p: &Plan, cr: &cairo::Context, x: &impl Fn(f64) -> f64, a: f64, tr: &Track, top: f64, h: f64, right: f64) {
-    set(cr, WELL, 0.55);
+fn draw_track(p: &Plan, cr: &cairo::Context, x: &impl Fn(f64) -> f64, a: f64, tr: &Track, top: f64, h: f64, right: f64, ink: &Ink) {
+    set(cr, ink.well, 0.55);
     crate::tile::rounded(cr, LABEL_W - 2.0, top, right - LABEL_W + 2.0, h, 5.0);
     let _ = cr.fill();
     let lamp = match tr.lamp {
-        Lamp::Busy => CAUTION,
-        Lamp::Down => STOP,
-        Lamp::Idle => IDLE,
+        Lamp::Busy => ink.caution,
+        Lamp::Down => ink.stop,
+        Lamp::Idle => ink.idle,
     };
     set(cr, lamp, 1.0);
     cr.arc(7.0, top + 10.5, 3.6, 0.0, std::f64::consts::TAU);
     let _ = cr.fill();
     cr.select_font_face("monospace", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
     cr.set_font_size(12.0);
-    set(cr, if tr.lamp == Lamp::Down { STOP } else { FG }, 1.0);
+    set(cr, if tr.lamp == Lamp::Down { ink.stop } else { ink.fg }, 1.0);
     show(cr, 16.0, top + 14.5, &tr.name);
     cr.select_font_face("monospace", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
     cr.set_font_size(10.5);
     if let Some((word, bad)) = &tr.word {
-        set(cr, if *bad { STOP } else { CAUTION }, 1.0);
+        set(cr, if *bad { ink.stop } else { ink.caution }, 1.0);
         show(cr, 16.0, top + 27.5, word);
     }
     for d in &tr.downs {
-        hatch(cr, STOP, x(d.0), x(d.1), top + 3.0, h - 6.0, 5.0);
+        hatch(cr, ink.stop, x(d.0), x(d.1), top + 3.0, h - 6.0, 5.0);
     }
     for b in &tr.bars {
         let mid = p.line_mid(top, b.line);
@@ -506,21 +501,21 @@ fn draw_track(p: &Plan, cr: &cairo::Context, x: &impl Fn(f64) -> f64, a: f64, tr
             cr.set_dash(&[], 0.0);
         };
         match b.row.kind {
-            RowKind::Ok => solid(GO, r0, r1),
+            RowKind::Ok => solid(ink.go, r0, r1),
             RowKind::Failed => {
-                solid(STOP, r0, r1);
-                cross(cr, r1 + 7.0, mid);
+                solid(ink.stop, r0, r1);
+                cross(cr, r1 + 7.0, mid, ink.stop);
             }
-            RowKind::Stopped => solid(DIM, r0, r1),
+            RowKind::Stopped => solid(ink.dim, r0, r1),
             RowKind::Running => {
-                solid(CAUTION, r0, x(0.0));
-                dashed(CAUTION, x(0.0), r1);
+                solid(ink.caution, r0, x(0.0));
+                dashed(ink.caution, x(0.0), r1);
             }
-            RowKind::Next => dashed(FROST, r0, r1),
+            RowKind::Next => dashed(ink.frost, r0, r1),
         }
         let clipped = b.row.start < a;
         if clipped {
-            set(cr, if b.row.kind == RowKind::Next { FROST } else { INK }, 1.0);
+            set(cr, if b.row.kind == RowKind::Next { ink.frost } else { ink.ink }, 1.0);
             cr.set_font_size(10.0);
             show(cr, r0 + 2.0, mid + 3.5, "◂");
             cr.set_font_size(10.5);
@@ -528,7 +523,7 @@ fn draw_track(p: &Plan, cr: &cairo::Context, x: &impl Fn(f64) -> f64, a: f64, tr
         if let Some(label) = inside(cr, x, b) {
             cr.select_font_face("monospace", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
             cr.set_font_size(10.0);
-            set(cr, INK, 1.0);
+            set(cr, ink.ink, 1.0);
             show(cr, r0 + if clipped { 13.0 } else { 5.0 }, mid + 3.5, &label);
             cr.select_font_face("monospace", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
             cr.set_font_size(10.5);
@@ -542,11 +537,11 @@ fn draw_track(p: &Plan, cr: &cairo::Context, x: &impl Fn(f64) -> f64, a: f64, tr
         if tx + tw > right - 4.0 {
             // No room after it: over its end, on a backdrop.
             tx = (right - tw - 8.0).max(LABEL_W + 2.0);
-            set(cr, PANEL, 1.0);
+            set(cr, ink.panel, 1.0);
             crate::tile::rounded(cr, tx - 5.0, mid - 7.0, tw + 10.0, 14.0, 6.0);
             let _ = cr.fill();
         }
-        set(cr, DIM, 1.0);
+        set(cr, ink.dim, 1.0);
         show(cr, tx, mid + 3.5, &text);
     }
 }
