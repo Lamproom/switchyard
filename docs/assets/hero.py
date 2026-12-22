@@ -623,8 +623,8 @@ STILL = 6.4  # reduced motion: the board just after ledger-api failed
 
 # The README's alt text says the same.
 ALT = (
-    "A dark desktop under a floating waybar of frosted pills, with Neovide open on ledger-api's invoice.ts. "
-    "The Switchyard signal is amber: storefront is building on the main line. A click springs the board out "
+    "A dark desktop under a floating Gantry bar of frosted pills, with Neovide open on ledger-api's invoice.ts. "
+    "Switchyard's 3-aspect signal is amber with step bars: storefront is building on the main line. A click springs the board out "
     "of it on its Overview tab: the main line with storefront on it and ledger-api and android queued behind, "
     "their train of cars over an hour's timeline, then the pinned tasks with their letters. storefront "
     "finishes and ledger-api takes the line, then fails in tsc: the signal turns red, the editor underlines "

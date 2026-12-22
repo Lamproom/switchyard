@@ -5,12 +5,12 @@
 name = "Switchyard"
 repo = "https://github.com/Lamproom/switchyard"
 language = "Rust"
-# Its module in packages/waybar/.config/waybar/config.jsonc.
+# Its lamp in Gantry's suite layout.
 module = "custom/switchyard"
 # "Switchyard for <purpose>" in the README's list of the suite.
 purpose = "builds and deploys"
 # The "In the bar" cell of the suite table.
-lamp = "The build signal: blue at rest, teal while something runs, amber building, green or red when it ends, with a ! when a scheduled run was missed"
+lamp = "A 3-aspect build signal with step bars: green at rest, amber while building, red when a run fails"
 # Scripts and programs it replaced. dot-files' build fails if a doc still
 # mentions one outside a sentence that says it was replaced.
 retired = []
