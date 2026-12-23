@@ -439,6 +439,9 @@ mod tests {
         lock.lock().unwrap();
         sweep(&d, &docker);
         assert!(collected.exists() && d.join("gone/0-z").exists());
+        // Unlock, not just drop: a child another test forks meanwhile shares
+        // this lock's file description until it execs, and would hold it.
+        lock.unlock().unwrap();
         drop(lock);
 
         sweep(&d, &docker);
