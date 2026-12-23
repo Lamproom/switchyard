@@ -5,7 +5,7 @@
 //! per place (`depotview`). On the Overview it is full: always shown, the
 //! train and the timeline together, with no switch.
 
-use crate::draw::{self, mono, BORDER, CAUTION, DIM, FG, FROST, GO, STOP, TILE, TILE_HOVER};
+use crate::draw::{self, border, caution, dim, fg, frost, go, mono, stop, tile, tile_hover};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Rect, Sense, Shape, Stroke, StrokeKind};
 use yard_core::line::{self, Car, Plan, Row, RowKind};
 use yard_core::model::{clock, Phase, Snapshot};
@@ -29,15 +29,15 @@ pub fn show(ui: &mut egui::Ui, s: &Snapshot, now: f64, detail: &mut bool, pulse:
     }
     let plan = line::plan(m, &s.tasks, &s.places, now);
     let tint = if plan.idle() {
-        DIM
+        dim()
     } else if m.waiting_memory {
-        STOP
+        stop()
     } else {
-        CAUTION
+        caution()
     };
     let mut open = None;
     egui::Frame::new()
-        .fill(if plan.idle() { FG.gamma_multiply(0.03) } else { tint.gamma_multiply(0.08) })
+        .fill(if plan.idle() { fg().gamma_multiply(0.03) } else { tint.gamma_multiply(0.08) })
         .stroke(Stroke::new(1.0, tint.gamma_multiply(0.3)))
         .corner_radius(CornerRadius::same(9))
         .inner_margin(egui::Margin::symmetric(10, 6))
@@ -106,7 +106,7 @@ fn header(ui: &mut egui::Ui, s: &Snapshot, plan: &Plan, detail: &mut bool, pulse
     let mut x = rect.right();
     let mut segs = vec![];
     for (name, on) in [("Timeline", true), ("Train", false)].into_iter().filter(|_| switch) {
-        let w = p.layout_no_wrap(name.into(), font.clone(), FG).size().x + 16.0;
+        let w = p.layout_no_wrap(name.into(), font.clone(), fg()).size().x + 16.0;
         let r = Rect::from_min_max(pos2(x - w, rect.top()), pos2(x, rect.bottom()));
         segs.push((name, on, r));
         x -= w;
@@ -124,13 +124,13 @@ fn header(ui: &mut egui::Ui, s: &Snapshot, plan: &Plan, detail: &mut bool, pulse
             p.rect_filled(r.shrink(1.0), CornerRadius::same(5), tint.gamma_multiply(0.18));
         }
         let color = if active && plan.idle() {
-            FG
+            fg()
         } else if active {
             tint
         } else if resp.hovered() {
-            FG
+            fg()
         } else {
-            DIM
+            dim()
         };
         p.text(r.center(), Align2::CENTER_CENTER, name, font.clone(), color);
         if resp.clicked() {
@@ -140,11 +140,11 @@ fn header(ui: &mut egui::Ui, s: &Snapshot, plan: &Plan, detail: &mut bool, pulse
     // The stats give way first: the title keeps its words.
     let left = rect.left() + 16.0;
     let end = seg_rect.left() - 10.0;
-    let width = |t: &str| p.layout_no_wrap(t.to_string(), mono(12.0), FG).size().x;
+    let width = |t: &str| p.layout_no_wrap(t.to_string(), mono(12.0), fg()).size().x;
     let gauge_w = if frac.is_some() { 100.0 } else { 0.0 };
     let title_w = width(&title).min(width(MAIN_LINE).max((end - left) * 0.5));
     let stats = draw::ellipsize(&p, &right, &mono(11.5), (end - left - title_w - gauge_w - 10.0).max(0.0));
-    let rg = p.text(pos2(end, rect.center().y), Align2::RIGHT_CENTER, stats, mono(11.5), DIM);
+    let rg = p.text(pos2(end, rect.center().y), Align2::RIGHT_CENTER, stats, mono(11.5), dim());
     let mut title_end = rg.left() - 10.0;
     if let Some(f) = frac {
         let g = Rect::from_min_size(pos2(rg.left() - 100.0, rect.center().y - 3.0), vec2(88.0, 6.0));
@@ -152,7 +152,7 @@ fn header(ui: &mut egui::Ui, s: &Snapshot, plan: &Plan, detail: &mut bool, pulse
         title_end = g.left() - 10.0;
     }
     let title = draw::ellipsize(&p, &title, &mono(12.0), (title_end - left).max(title_w));
-    p.text(pos2(left, rect.center().y), Align2::LEFT_CENTER, title, mono(12.0), FG);
+    p.text(pos2(left, rect.center().y), Align2::LEFT_CENTER, title, mono(12.0), fg());
 }
 
 fn train(ui: &mut egui::Ui, plan: &Plan) -> Option<String> {
@@ -163,7 +163,7 @@ fn train(ui: &mut egui::Ui, plan: &Plan) -> Option<String> {
             for (i, c) in plan.cars.iter().enumerate() {
                 if i > 0 {
                     let (r, _) = ui.allocate_exact_size(vec2(12.0, CAR_H), Sense::hover());
-                    ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(2.0, BORDER));
+                    ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(2.0, border()));
                 }
                 let (r, resp) = ui.allocate_exact_size(vec2(CAR_W, CAR_H), Sense::click());
                 car(ui.painter(), r, c, resp.hovered());
@@ -179,27 +179,27 @@ fn train(ui: &mut egui::Ui, plan: &Plan) -> Option<String> {
 
 fn car(p: &egui::Painter, r: Rect, c: &Car, hover: bool) {
     let edge = if hover {
-        draw::ACCENT
+        draw::accent()
     } else if c.place.is_none() {
-        CAUTION.gamma_multiply(0.7)
+        caution().gamma_multiply(0.7)
     } else {
-        BORDER
+        border()
     };
-    p.rect_filled(r, CornerRadius::same(7), if hover { TILE_HOVER } else { TILE });
+    p.rect_filled(r, CornerRadius::same(7), if hover { tile_hover() } else { tile() });
     p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0, edge), StrokeKind::Inside);
     let inner = r.shrink2(vec2(9.0, 6.0));
     let w = inner.width();
     let what = draw::ellipsize(p, &c.what, &mono(12.0), w);
-    p.text(inner.left_top(), Align2::LEFT_TOP, what, mono(12.0), FG);
+    p.text(inner.left_top(), Align2::LEFT_TOP, what, mono(12.0), fg());
     let sub = draw::ellipsize(p, &c.subtitle(), &mono(10.5), w);
-    p.text(inner.left_top() + vec2(0.0, 16.0), Align2::LEFT_TOP, sub, mono(10.5), DIM);
+    p.text(inner.left_top() + vec2(0.0, 16.0), Align2::LEFT_TOP, sub, mono(10.5), dim());
     let (l, rt) = c.meta();
     let y = inner.top() + 31.0;
-    p.text(pos2(inner.left(), y), Align2::LEFT_TOP, l, mono(10.5), if c.long_wait() { STOP } else { FG });
-    p.text(pos2(inner.right(), y), Align2::RIGHT_TOP, rt, mono(10.5), DIM);
+    p.text(pos2(inner.left(), y), Align2::LEFT_TOP, l, mono(10.5), if c.long_wait() { stop() } else { fg() });
+    p.text(pos2(inner.right(), y), Align2::RIGHT_TOP, rt, mono(10.5), dim());
     if let Some(f) = c.progress() {
         let g = Rect::from_min_size(pos2(inner.left(), inner.bottom() - 2.0), vec2(w, 3.0));
-        draw::gauge(p, g, f as f32, CAUTION);
+        draw::gauge(p, g, f as f32, caution());
     }
 }
 
@@ -222,7 +222,7 @@ fn dashed(p: &egui::Painter, r: Rect, c: Color32) {
 }
 
 fn timeline(ui: &mut egui::Ui, plan: &Plan) -> Option<String> {
-    ui.label(egui::RichText::new(plan.stats()).font(mono(11.0)).color(DIM));
+    ui.label(egui::RichText::new(plan.stats()).font(mono(11.0)).color(dim()));
     let h = AXIS_H + plan.rows.len() as f32 * ROW_H + 4.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     let p = ui.painter().with_clip_rect(rect);
@@ -237,7 +237,7 @@ fn timeline(ui: &mut egui::Ui, plan: &Plan) -> Option<String> {
         if t != 0.0 {
             p.line_segment([pos2(tx, top - 2.0), pos2(tx, bottom)], Stroke::new(1.0, Color32::from_white_alpha(15)));
         }
-        p.text(pos2(tx, top - 4.0), Align2::CENTER_BOTTOM, l, font.clone(), if t == 0.0 { CAUTION } else { DIM });
+        p.text(pos2(tx, top - 4.0), Align2::CENTER_BOTTOM, l, font.clone(), if t == 0.0 { caution() } else { dim() });
     }
     for (i, r) in plan.rows.iter().enumerate() {
         let mid = top + i as f32 * ROW_H + ROW_H / 2.0;
@@ -247,16 +247,16 @@ fn timeline(ui: &mut egui::Ui, plan: &Plan) -> Option<String> {
             Align2::RIGHT_CENTER,
             label,
             font.clone(),
-            if r.kind == RowKind::Next { DIM } else { FG },
+            if r.kind == RowKind::Next { dim() } else { fg() },
         );
         let (w0, w1) = (x(r.asked), x(r.start.min(0.0)));
         if r.waited() >= 1.0 && w1 - w0 >= 1.0 {
             let wr = Rect::from_min_max(pos2(w0, mid - 3.5), pos2(w1, mid + 3.5));
-            p.rect_filled(wr, CornerRadius::ZERO, CAUTION.gamma_multiply(0.12));
+            p.rect_filled(wr, CornerRadius::ZERO, caution().gamma_multiply(0.12));
             let hp = p.with_clip_rect(wr);
             let mut sx = w0 - 7.0;
             while sx < w1 {
-                hp.line_segment([pos2(sx, wr.bottom()), pos2(sx + 7.0, wr.top())], Stroke::new(1.0, CAUTION.gamma_multiply(0.45)));
+                hp.line_segment([pos2(sx, wr.bottom()), pos2(sx + 7.0, wr.top())], Stroke::new(1.0, caution().gamma_multiply(0.45)));
                 sx += 4.0;
             }
         }
@@ -264,29 +264,29 @@ fn timeline(ui: &mut egui::Ui, plan: &Plan) -> Option<String> {
         let bar = |x0: f32, x1: f32| Rect::from_min_max(pos2(x0, mid - 5.0), pos2(x1.max(x0 + 2.0), mid + 5.0));
         match r.kind {
             RowKind::Ok => {
-                p.rect_filled(bar(r0, r1), CornerRadius::same(2), GO);
+                p.rect_filled(bar(r0, r1), CornerRadius::same(2), go());
             }
             RowKind::Failed => {
-                p.rect_filled(bar(r0, r1), CornerRadius::same(2), STOP);
+                p.rect_filled(bar(r0, r1), CornerRadius::same(2), stop());
             }
             RowKind::Stopped => {
-                p.rect_filled(bar(r0, r1), CornerRadius::same(2), DIM);
+                p.rect_filled(bar(r0, r1), CornerRadius::same(2), dim());
             }
             RowKind::Running => {
-                p.rect_filled(bar(r0, x(0.0)), CornerRadius::same(2), CAUTION);
-                dashed(&p, bar(x(0.0), r1), CAUTION);
+                p.rect_filled(bar(r0, x(0.0)), CornerRadius::same(2), caution());
+                dashed(&p, bar(x(0.0), r1), caution());
             }
-            RowKind::Next => dashed(&p, bar(r0, r1), FROST),
+            RowKind::Next => dashed(&p, bar(r0, r1), frost()),
         }
         if r.guessed {
-            p.text(pos2(r1 + 4.0, mid), Align2::LEFT_CENTER, "?", font.clone(), DIM);
+            p.text(pos2(r1 + 4.0, mid), Align2::LEFT_CENTER, "?", font.clone(), dim());
         }
     }
     let nx = x(0.0);
-    p.line_segment([pos2(nx, top - 2.0), pos2(nx, bottom)], Stroke::new(1.0, CAUTION.gamma_multiply(0.9)));
+    p.line_segment([pos2(nx, top - 2.0), pos2(nx, bottom)], Stroke::new(1.0, caution().gamma_multiply(0.9)));
     let legend =
         format!("hatched: waiting   solid: ran   dashed: projected   ?: no clean run yet, {} guessed", line::approx(line::GUESS_SECS));
-    ui.label(egui::RichText::new(legend).font(mono(10.5)).color(DIM));
+    ui.label(egui::RichText::new(legend).font(mono(10.5)).color(dim()));
 
     let hovered = resp.hover_pos().and_then(|pos| {
         let i = ((pos.y - top) / ROW_H).floor();

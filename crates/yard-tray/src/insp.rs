@@ -48,10 +48,10 @@ fn lamp_word(l: Lamp) -> &'static str {
 
 fn lamp(p: &egui::Painter, c: egui::Pos2, l: Lamp) {
     let (col, shape) = match l {
-        Lamp::Act => (STOP, Shape::Cross),
-        Lamp::Tidy => (CAUTION, Shape::Triangle),
-        Lamp::Clear => (GO, Shape::Dot),
-        Lamp::Quiet => (IDLE, Shape::Ring),
+        Lamp::Act => (stop(), Shape::Cross),
+        Lamp::Tidy => (caution(), Shape::Triangle),
+        Lamp::Clear => (go(), Shape::Dot),
+        Lamp::Quiet => (idle(), Shape::Ring),
     };
     state_lamp(p, c, col, shape, l != Lamp::Quiet);
 }
@@ -75,23 +75,29 @@ fn sparkline(p: &egui::Painter, r: Rect, values: &[u32], labels: &[String]) {
         for w in pts.windows(2) {
             p.add(egui::Shape::convex_polygon(
                 vec![pos2(w[0].x, base), w[0], w[1], pos2(w[1].x, base)],
-                FROST.gamma_multiply(0.16),
+                frost().gamma_multiply(0.16),
                 Stroke::NONE,
             ));
         }
-        p.add(egui::Shape::line(pts.clone(), Stroke::new(1.6, FROST)));
-        p.circle_filled(*pts.last().unwrap(), 2.6, FROST);
+        p.add(egui::Shape::line(pts.clone(), Stroke::new(1.6, frost())));
+        p.circle_filled(*pts.last().unwrap(), 2.6, frost());
     }
     let names = ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"];
     for (i, l) in labels.iter().enumerate() {
         let m: usize = l.rsplit('-').next().and_then(|m| m.parse().ok()).unwrap_or(1);
-        p.text(pos2(r.left() + 4.0 + i as f32 * step, r.bottom() - 4.0), Align2::CENTER_CENTER, names[m.clamp(1, 12) - 1], mono(8.5), DIM);
+        p.text(
+            pos2(r.left() + 4.0 + i as f32 * step, r.bottom() - 4.0),
+            Align2::CENTER_CENTER,
+            names[m.clamp(1, 12) - 1],
+            mono(8.5),
+            dim(),
+        );
     }
 }
 
 fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(2.0);
-    ui.label(egui::RichText::new(title).font(mono(9.5)).color(DIM));
+    ui.label(egui::RichText::new(title).font(mono(9.5)).color(dim()));
 }
 
 fn chip(ui: &mut egui::Ui, text: &str, col: Color32) {
@@ -197,7 +203,7 @@ impl InspState {
             self.selected = 0;
         }
         let Some(d) = self.data.clone() else {
-            ui.label(egui::RichText::new("Reading your repos…").color(DIM));
+            ui.label(egui::RichText::new("Reading your repos…").color(dim()));
             return None;
         };
         let act_n = d.repos.iter().filter(|r| r.lamp == Lamp::Act).count();
@@ -205,10 +211,10 @@ impl InspState {
         let wt: usize = d.repos.iter().map(|r| r.status.worktrees.iter().filter(|w| w.merged && w.dirty == 0).count()).sum();
         let out: u64 = d.repos.iter().filter_map(|r| r.signals.as_ref()).flat_map(|s| s.output.iter().map(|o| o.bytes)).sum();
         let stats = [
-            (act_n.to_string(), "to act on", if act_n > 0 { STOP } else { FG }),
-            (tidy_n.to_string(), "to tidy", if tidy_n > 0 { CAUTION } else { FG }),
-            (wt.to_string(), "merged worktrees", FG),
-            (human(out), "build output", FG),
+            (act_n.to_string(), "to act on", if act_n > 0 { stop() } else { fg() }),
+            (tidy_n.to_string(), "to tidy", if tidy_n > 0 { caution() } else { fg() }),
+            (wt.to_string(), "merged worktrees", fg()),
+            (human(out), "build output", fg()),
         ];
         ui.horizontal(|ui| {
             let gap = 8.0;
@@ -217,9 +223,9 @@ impl InspState {
             for (v, k, col) in stats {
                 let (r, _) = ui.allocate_exact_size(vec2(bw, 44.0), Sense::hover());
                 let p = ui.painter();
-                p.rect_filled(r, CornerRadius::same(10), TILE);
+                p.rect_filled(r, CornerRadius::same(10), tile());
                 p.text(pos2(r.left() + 10.0, r.top() + 15.0), Align2::LEFT_CENTER, v, mono(14.0), col);
-                p.text(pos2(r.left() + 10.0, r.top() + 32.0), Align2::LEFT_CENTER, k, mono(10.5), DIM);
+                p.text(pos2(r.left() + 10.0, r.top() + 32.0), Align2::LEFT_CENTER, k, mono(10.5), dim());
             }
         });
         // Tag chips.
@@ -229,14 +235,14 @@ impl InspState {
             ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
             for t in tags {
                 let on = if t == "all" { self.tag.is_none() } else { self.tag.as_deref() == Some(t.as_str()) };
-                let g = ui.painter().layout_no_wrap(t.clone(), mono(11.0), if on { FG } else { DIM });
+                let g = ui.painter().layout_no_wrap(t.clone(), mono(11.0), if on { fg() } else { dim() });
                 let (r, resp) = ui.allocate_exact_size(g.size() + vec2(16.0, 4.0), Sense::click());
                 let p = ui.painter();
                 if on {
-                    p.rect_filled(r, CornerRadius::same(7), TILE_HOVER);
+                    p.rect_filled(r, CornerRadius::same(7), tile_hover());
                 }
-                p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0, if on { ACCENT } else { BORDER }), StrokeKind::Inside);
-                p.galley(r.min + vec2(8.0, 2.0), g, if on || resp.hovered() { FG } else { DIM });
+                p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0, if on { accent() } else { border() }), StrokeKind::Inside);
+                p.galley(r.min + vec2(8.0, 2.0), g, if on || resp.hovered() { fg() } else { dim() });
                 resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, &t));
                 if resp.clicked() {
                     self.tag = (t != "all").then_some(t);
@@ -258,7 +264,7 @@ impl InspState {
                 "No repo matches the filter."
             };
             ui.add_space(10.0);
-            ui.label(egui::RichText::new(text).color(DIM));
+            ui.label(egui::RichText::new(text).color(dim()));
             return None;
         }
         if self.selected >= repos.len() {
@@ -275,7 +281,7 @@ impl InspState {
                     group = Some(r.group.clone());
                     if !r.group.is_empty() {
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new(r.group.to_uppercase()).font(mono(10.5)).color(DIM));
+                        ui.label(egui::RichText::new(r.group.to_uppercase()).font(mono(10.5)).color(dim()));
                     }
                 }
                 let open = self.expanded.as_deref() == Some(r.dir.as_str());
@@ -283,7 +289,7 @@ impl InspState {
                 let frame = egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .corner_radius(CornerRadius::same(8))
-                    .fill(if selected || open { TILE } else { Color32::TRANSPARENT });
+                    .fill(if selected || open { tile() } else { Color32::TRANSPARENT });
                 let resp = frame.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let (line, line_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
@@ -297,12 +303,12 @@ impl InspState {
                         Align2::LEFT_CENTER,
                         elide(p, &r.name, mono(12.5), 150.0),
                         mono(12.5),
-                        BRIGHT,
+                        bright(),
                     );
                     let tx = line.left() + 180.0;
                     let when = r.status.last_commit.map(|t| span(now - t)).unwrap_or_default();
-                    let wr = p.text(pos2(line.right(), y), Align2::RIGHT_CENTER, when, mono(11.0), DIM);
-                    let head_col = if r.lamp == Lamp::Quiet { DIM } else { FG };
+                    let wr = p.text(pos2(line.right(), y), Align2::RIGHT_CENTER, when, mono(11.0), dim());
+                    let head_col = if r.lamp == Lamp::Quiet { dim() } else { fg() };
                     p.text(
                         pos2(tx, y),
                         Align2::LEFT_CENTER,
@@ -310,7 +316,7 @@ impl InspState {
                         mono(12.5),
                         head_col,
                     );
-                    p.text(pos2(tx, y + 17.0), Align2::LEFT_CENTER, elide(p, &r.sub, mono(11.0), line.right() - tx), mono(11.0), DIM);
+                    p.text(pos2(tx, y + 17.0), Align2::LEFT_CENTER, elide(p, &r.sub, mono(11.0), line.right() - tx), mono(11.0), dim());
                     if line_resp.clicked() {
                         clicked = Some(i);
                     }
@@ -344,20 +350,20 @@ impl InspState {
                 section(ui, "NOW");
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
-                    chip(ui, &s.branch, FG);
+                    chip(ui, &s.branch, fg());
                     for f in &r.findings {
                         let col = match f.severity {
-                            Severity::Act => STOP,
-                            Severity::Tidy => CAUTION,
-                            _ => FG,
+                            Severity::Act => stop(),
+                            Severity::Tidy => caution(),
+                            _ => fg(),
                         };
                         chip(ui, &f.text, col);
                     }
                     if s.dirty == 0 {
-                        chip(ui, "clean", GO);
+                        chip(ui, "clean", go());
                     }
                     if s.has_remotes && s.unpushed == 0 && s.ahead == 0 {
-                        chip(ui, "pushed", GO);
+                        chip(ui, "pushed", go());
                     }
                 });
                 for w in &s.worktrees {
@@ -373,7 +379,7 @@ impl InspState {
                     if let Some(lc) = w.last_commit {
                         t.push_str(&format!(" · last commit {}", ago(now - lc)));
                     }
-                    ui.label(egui::RichText::new(t).font(mono(11.0)).color(DIM));
+                    ui.label(egui::RichText::new(t).font(mono(11.0)).color(dim()));
                 }
                 if let Some(sig) = &r.signals {
                     if !sig.hotspots.is_empty() {
@@ -381,10 +387,16 @@ impl InspState {
                         for h in sig.hotspots.iter().take(6) {
                             let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 15.0), Sense::hover());
                             let p = ui.painter();
-                            p.text(pos2(row.right(), row.center().y), Align2::RIGHT_CENTER, h.fixes.to_string(), mono(11.0), CAUTION);
-                            p.text(pos2(row.right() - 34.0, row.center().y), Align2::RIGHT_CENTER, h.changes.to_string(), mono(11.0), DIM);
+                            p.text(pos2(row.right(), row.center().y), Align2::RIGHT_CENTER, h.fixes.to_string(), mono(11.0), caution());
+                            p.text(
+                                pos2(row.right() - 34.0, row.center().y),
+                                Align2::RIGHT_CENTER,
+                                h.changes.to_string(),
+                                mono(11.0),
+                                dim(),
+                            );
                             let room = row.width() - 80.0;
-                            p.text(row.left_center(), Align2::LEFT_CENTER, elide_start(p, &h.file, mono(11.0), room), mono(11.0), FG);
+                            p.text(row.left_center(), Align2::LEFT_CENTER, elide_start(p, &h.file, mono(11.0), room), mono(11.0), fg());
                         }
                     }
                     if sig.months.iter().any(|m| m.commits > 0) {
@@ -394,7 +406,7 @@ impl InspState {
                             let vals: Vec<u32> = sig.months.iter().map(|m| m.commits).collect();
                             let labels: Vec<String> = sig.months.iter().map(|m| m.label.clone()).collect();
                             sparkline(ui.painter(), sr, &vals, &labels);
-                            ui.label(egui::RichText::new(format!("{} commits in the window", sig.commits)).font(mono(11.0)).color(DIM));
+                            ui.label(egui::RichText::new(format!("{} commits in the window", sig.commits)).font(mono(11.0)).color(dim()));
                         });
                     }
                     let humans = sig.authors.iter().filter(|a| !a.bot).count();
@@ -418,14 +430,14 @@ impl InspState {
                                 a.recent,
                                 ago(now - a.last)
                             );
-                            let col = if !a.me && r.mine && a.month > 0 { CAUTION } else { FG };
+                            let col = if !a.me && r.mine && a.month > 0 { caution() } else { fg() };
                             ui.label(egui::RichText::new(t).font(mono(11.0)).color(col));
                         }
                         if let Some(top) = sig.authors.first().filter(|a| humans > 1 && a.recent == 0 && !a.bot) {
                             ui.label(
                                 egui::RichText::new(format!("{} wrote the most and has no commits in six months.", top.name))
                                     .font(mono(11.0))
-                                    .color(CAUTION),
+                                    .color(caution()),
                             );
                         }
                     }
@@ -434,31 +446,31 @@ impl InspState {
                         for f in sig.firefights.iter().take(3) {
                             let p = ui.painter();
                             let t = elide(p, f, mono(11.0), ui.available_width());
-                            ui.label(egui::RichText::new(t).font(mono(11.0)).color(DIM));
+                            ui.label(egui::RichText::new(t).font(mono(11.0)).color(dim()));
                         }
                     }
                     if !sig.output.is_empty() {
                         section(ui, "BUILD OUTPUT");
                         let parts: Vec<String> = sig.output.iter().map(|o| format!("{} {}", o.dir, human(o.bytes))).collect();
-                        ui.label(egui::RichText::new(parts.join(" · ")).font(mono(11.0)).color(DIM));
+                        ui.label(egui::RichText::new(parts.join(" · ")).font(mono(11.0)).color(dim()));
                     }
                 }
                 ui.add_space(4.0);
                 for a in &r.actions {
                     let text = format!("{}  {} · hold", a.key, a.label);
-                    let g = ui.painter().layout_no_wrap(text, mono(11.5), CAUTION);
+                    let g = ui.painter().layout_no_wrap(text, mono(11.5), caution());
                     let (br, resp) = ui.allocate_exact_size(g.size() + vec2(18.0, 10.0), Sense::click_and_drag());
                     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{}, hold", a.label)));
                     let p = ui.painter();
                     if resp.hovered() {
-                        p.rect_filled(br, CornerRadius::same(7), CAUTION.gamma_multiply(0.08));
+                        p.rect_filled(br, CornerRadius::same(7), caution().gamma_multiply(0.08));
                     }
-                    p.rect_stroke(br, CornerRadius::same(7), Stroke::new(1.0, CAUTION.gamma_multiply(0.5)), StrokeKind::Inside);
-                    p.galley(br.min + vec2(9.0, 4.0), g, CAUTION);
+                    p.rect_stroke(br, CornerRadius::same(7), Stroke::new(1.0, caution().gamma_multiply(0.5)), StrokeKind::Inside);
+                    p.galley(br.min + vec2(9.0, 4.0), g, caution());
                     let frac = self.progress(&r.dir, a.kind);
                     if frac > 0.0 {
                         let bar = Rect::from_min_size(pos2(br.left() + 4.0, br.bottom() - 3.0), vec2((br.width() - 8.0) * frac, 2.0));
-                        p.rect_filled(bar, CornerRadius::same(1), CAUTION);
+                        p.rect_filled(bar, CornerRadius::same(1), caution());
                     }
                     // Mouse: press and hold on the button.
                     let mine = self.hold.as_ref().is_some_and(|h| h.dir == r.dir && h.kind == a.kind && h.key.is_none());
@@ -473,12 +485,12 @@ impl InspState {
                 }
                 ui.horizontal(|ui| {
                     for (label, which) in [("t  terminal", 0), ("e  editor", 1)] {
-                        let g = ui.painter().layout_no_wrap(label.to_string(), mono(11.5), FG);
+                        let g = ui.painter().layout_no_wrap(label.to_string(), mono(11.5), fg());
                         let (br, resp) = ui.allocate_exact_size(g.size() + vec2(18.0, 10.0), Sense::click());
                         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
                         let p = ui.painter();
-                        p.rect_stroke(br, CornerRadius::same(7), Stroke::new(1.0, BORDER), StrokeKind::Inside);
-                        p.galley(br.min + vec2(9.0, 4.0), g, FG);
+                        p.rect_stroke(br, CornerRadius::same(7), Stroke::new(1.0, border()), StrokeKind::Inside);
+                        p.galley(br.min + vec2(9.0, 4.0), g, fg());
                         if resp.clicked() {
                             action = Some(if which == 0 { Action::Terminal(r.dir.clone()) } else { Action::Editor(r.dir.clone()) });
                         }
@@ -492,13 +504,13 @@ impl InspState {
 
 /// Like `elide`, but keeps the end: the file name matters more than the path.
 fn elide_start(p: &egui::Painter, text: &str, font: egui::FontId, max: f32) -> String {
-    if p.layout_no_wrap(text.to_string(), font.clone(), FG).size().x <= max {
+    if p.layout_no_wrap(text.to_string(), font.clone(), fg()).size().x <= max {
         return text.to_string();
     }
     let chars: Vec<char> = text.chars().collect();
     for skip in 1..chars.len() {
         let t: String = std::iter::once('…').chain(chars[skip..].iter().copied()).collect();
-        if p.layout_no_wrap(t.clone(), font.clone(), FG).size().x <= max {
+        if p.layout_no_wrap(t.clone(), font.clone(), fg()).size().x <= max {
             return t;
         }
     }

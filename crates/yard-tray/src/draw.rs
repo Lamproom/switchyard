@@ -2,48 +2,104 @@
 
 use bar_anchor::palette;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use yard_core::manifest::Confirm;
 use yard_core::model::{Phase, TaskView};
 use yard_core::status;
 
-pub const PANEL: Color32 = Color32::from_rgba_premultiplied(palette::PANEL.0, palette::PANEL.1, palette::PANEL.2, 245);
-const fn color(c: palette::Rgb) -> Color32 {
+const PALETTE_TTL: Duration = Duration::from_secs(1);
+
+/// Active Lamproom palette, cached briefly so 60 fps repaints avoid repeated disk reads.
+pub fn active_palette() -> palette::Palette {
+    static CACHE: OnceLock<Mutex<(Instant, palette::Palette)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((Instant::now(), palette::active())));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.0.elapsed() >= PALETTE_TTL {
+            *guard = (Instant::now(), palette::active());
+        }
+        guard.1
+    } else {
+        palette::active()
+    }
+}
+
+pub fn color(c: palette::Rgb) -> Color32 {
     Color32::from_rgb(c.0, c.1, c.2)
 }
 
-pub const BORDER: Color32 = color(palette::BORDER);
-pub const FG: Color32 = color(palette::FG);
-pub const BRIGHT: Color32 = color(palette::BRIGHT);
-pub const DIM: Color32 = color(palette::DIM);
-pub const TILE: Color32 = color(palette::TILE);
-pub const TILE_HOVER: Color32 = color(palette::TILE_HOVER);
-pub const MENU: Color32 = color(palette::MENU);
-pub const WELL: Color32 = color(palette::WELL);
-pub const INK: Color32 = color(palette::INK);
-pub const ACCENT: Color32 = color(palette::ACCENT);
-pub const GO: Color32 = color(palette::GO);
-pub const CAUTION: Color32 = color(palette::CAUTION);
-pub const STOP: Color32 = color(palette::STOP);
-pub const FROST: Color32 = color(palette::FROST);
-pub const VIOLET: Color32 = color(palette::VIOLET);
-pub const IDLE: Color32 = color(palette::IDLE);
-pub const HINT: Color32 = color(palette::HINT);
+pub fn panel() -> Color32 {
+    let p = active_palette();
+    let alpha = (p.panel_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(p.panel.0, p.panel.1, p.panel.2, alpha)
+}
+pub fn border() -> Color32 {
+    color(active_palette().border)
+}
+pub fn fg() -> Color32 {
+    color(active_palette().fg)
+}
+pub fn bright() -> Color32 {
+    color(active_palette().bright)
+}
+pub fn dim() -> Color32 {
+    color(active_palette().dim)
+}
+pub fn tile() -> Color32 {
+    color(active_palette().tile)
+}
+pub fn tile_hover() -> Color32 {
+    color(active_palette().tile_hover)
+}
+pub fn menu() -> Color32 {
+    color(active_palette().menu)
+}
+pub fn well() -> Color32 {
+    color(active_palette().well)
+}
+pub fn ink() -> Color32 {
+    color(active_palette().ink)
+}
+pub fn accent() -> Color32 {
+    color(active_palette().accent)
+}
+pub fn go() -> Color32 {
+    color(active_palette().go)
+}
+pub fn caution() -> Color32 {
+    color(active_palette().caution)
+}
+pub fn stop() -> Color32 {
+    color(active_palette().stop)
+}
+pub fn frost() -> Color32 {
+    color(active_palette().frost)
+}
+pub fn violet() -> Color32 {
+    color(active_palette().violet)
+}
+pub fn idle() -> Color32 {
+    color(active_palette().idle)
+}
+pub fn hint() -> Color32 {
+    color(active_palette().hint)
+}
 
 /// Light red text on an error, as on the GTK board.
 pub fn err_text() -> Color32 {
-    let p = palette::active();
+    let p = active_palette();
     color(palette::mix(p.stop, p.bright, 0.7))
 }
 
 /// The red well behind an error block in a log.
 pub fn err_well() -> Color32 {
-    let p = palette::active();
+    let p = active_palette();
     color(palette::mix(p.well, p.stop, 0.25))
 }
 
 /// The fourth color a run's steps take, between frost and violet.
 pub fn step_blue() -> Color32 {
-    let p = palette::active();
+    let p = active_palette();
     color(palette::mix(p.frost, p.violet, 0.5))
 }
 
@@ -87,10 +143,10 @@ pub fn state_lamp(p: &egui::Painter, c: Pos2, col: Color32, shape: Shape, glow: 
             let a = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / n as f32);
             pts.push(c + vec2(a.cos(), a.sin()) * r);
         }
-        p.add(egui::Shape::convex_polygon(pts, STOP, Stroke::NONE));
+        p.add(egui::Shape::convex_polygon(pts, stop(), Stroke::NONE));
     }
     if shape == Shape::Cross {
-        cross(p, c, 2.0, Stroke::new(1.6, INK));
+        cross(p, c, 2.0, Stroke::new(1.6, ink()));
     }
 }
 
@@ -101,11 +157,11 @@ pub fn cross(p: &egui::Painter, c: Pos2, d: f32, s: Stroke) {
 
 pub fn phase_color(p: Phase) -> Color32 {
     match p {
-        Phase::Failed => STOP,
-        Phase::Building | Phase::Queued | Phase::Waiting => CAUTION,
-        Phase::Running => FROST,
-        Phase::Ok => GO,
-        Phase::Idle => IDLE,
+        Phase::Failed => stop(),
+        Phase::Building | Phase::Queued | Phase::Waiting => caution(),
+        Phase::Running => frost(),
+        Phase::Ok => go(),
+        Phase::Idle => idle(),
     }
 }
 
@@ -142,7 +198,7 @@ pub fn lamp(p: &egui::Painter, c: Pos2, phase: Phase, pulse: f32, hold: f32, opa
 }
 
 pub fn ellipsize(p: &egui::Painter, text: &str, font: &FontId, max: f32) -> String {
-    let width = |s: &str| p.layout_no_wrap(s.to_string(), font.clone(), FG).size().x;
+    let width = |s: &str| p.layout_no_wrap(s.to_string(), font.clone(), fg()).size().x;
     if width(text) <= max {
         return text.to_string();
     }
@@ -164,27 +220,27 @@ pub struct TileLook {
 }
 
 /// Paints one tile into `rect`.
-pub fn tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
+pub fn draw_tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
     let o = look.opacity;
     let pc = phase_color(v.phase);
     let overdue = status::overdue(v).is_some();
     let bg = if v.phase == Phase::Failed {
-        lerp(TILE, STOP, palette::FAILED_TINT as f32)
+        lerp(tile(), stop(), palette::FAILED_TINT as f32)
     } else if look.hover {
-        TILE_HOVER
+        tile_hover()
     } else {
-        TILE
+        tile()
     };
     p.rect_filled(rect, CornerRadius::same(11), bg.gamma_multiply(o));
     // A target behind or failed takes the edge while the task itself is quiet.
     let edge = status::target_edge(v);
     let border = if look.selected {
-        ACCENT
+        accent()
     } else if !edge.is_empty() {
         place_color(edge).gamma_multiply(0.7)
     } else {
         match v.phase {
-            _ if overdue => VIOLET.gamma_multiply(0.55),
+            _ if overdue => violet().gamma_multiply(0.55),
             Phase::Idle => Color32::TRANSPARENT,
             Phase::Queued | Phase::Waiting => pc.gamma_multiply(0.3),
             _ => pc.gamma_multiply(0.5),
@@ -202,28 +258,28 @@ pub fn tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
     let mut y = inner.top() + 8.0;
     if overdue {
         // A shape of its own: not red, and not the amber of a build.
-        state_lamp(p, pos2(inner.left() + 5.0, y), VIOLET.gamma_multiply(o), Shape::Triangle, false);
+        state_lamp(p, pos2(inner.left() + 5.0, y), violet().gamma_multiply(o), Shape::Triangle, false);
     } else {
         lamp(p, pos2(inner.left() + 5.0, y), v.phase, look.pulse, look.hold, o);
     }
     let name_font = FontId::new(13.5, egui::FontFamily::Monospace);
     let hint_w = if look.hint.is_some() { 20.0 } else { 0.0 };
     let name = ellipsize(p, &v.label, &name_font, inner.width() - 18.0 - hint_w);
-    p.text(pos2(inner.left() + 16.0, y), Align2::LEFT_CENTER, name, name_font, FG.gamma_multiply(o));
+    p.text(pos2(inner.left() + 16.0, y), Align2::LEFT_CENTER, name, name_font, fg().gamma_multiply(o));
     if let Some(h) = look.hint {
         let r = Rect::from_center_size(pos2(inner.right() - 7.0, y), vec2(15.0, 16.0));
         // Neutral: amber is for building.
-        p.rect_filled(r, CornerRadius::same(4), HINT.gamma_multiply(o));
-        p.text(r.center(), Align2::CENTER_CENTER, h.to_string(), mono(10.5), BRIGHT.gamma_multiply(o));
+        p.rect_filled(r, CornerRadius::same(4), hint().gamma_multiply(o));
+        p.text(r.center(), Align2::CENTER_CENTER, h.to_string(), mono(10.5), bright().gamma_multiply(o));
     }
     y += 17.0;
     let sub_font = mono(10.5);
     let sub = status::subtitle(v);
-    p.text(pos2(inner.left(), y), Align2::LEFT_CENTER, ellipsize(p, &sub, &sub_font, inner.width()), sub_font, DIM.gamma_multiply(o));
+    p.text(pos2(inner.left(), y), Align2::LEFT_CENTER, ellipsize(p, &sub, &sub_font, inner.width()), sub_font, dim().gamma_multiply(o));
     y += 16.0;
     let st_color = match v.phase {
-        _ if overdue => FG,
-        Phase::Idle => DIM,
+        _ if overdue => fg(),
+        Phase::Idle => dim(),
         _ => pc,
     };
     let st_font = mono(11.5);
@@ -248,13 +304,13 @@ pub fn tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
                 let x1 = (t * (1.0 + seg)).min(1.0);
                 let r =
                     Rect::from_min_max(pos2(bar.left() + bar.width() * x0, bar.top()), pos2(bar.left() + bar.width() * x1, bar.bottom()));
-                p.rect_filled(r, CornerRadius::same(1), CAUTION.gamma_multiply(o));
+                p.rect_filled(r, CornerRadius::same(1), caution().gamma_multiply(o));
                 -1.0
             }
         };
         if frac >= 0.0 {
             let r = Rect::from_min_size(bar.min, vec2(bar.width() * frac, 3.0));
-            p.rect_filled(r, CornerRadius::same(1), CAUTION.gamma_multiply(o));
+            p.rect_filled(r, CornerRadius::same(1), caution().gamma_multiply(o));
         }
         y += 6.0;
     }
@@ -265,20 +321,20 @@ pub fn tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
     if v.confirm != Confirm::None && v.phase == Phase::Idle {
         let label = if v.confirm == Confirm::Hold { "hold" } else { "type to confirm" };
         let f = mono(10.0);
-        let w = p.layout_no_wrap(label.to_string(), f.clone(), FG).size().x + 10.0;
+        let w = p.layout_no_wrap(label.to_string(), f.clone(), fg()).size().x + 10.0;
         let r = Rect::from_min_size(pos2(inner.left(), inner.bottom() - 15.0), vec2(w, 15.0));
-        p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, CAUTION.gamma_multiply(0.5 * o)), StrokeKind::Inside);
-        p.text(r.center(), Align2::CENTER_CENTER, label, f, CAUTION.gamma_multiply(o));
+        p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, caution().gamma_multiply(0.5 * o)), StrokeKind::Inside);
+        p.text(r.center(), Align2::CENTER_CENTER, label, f, caution().gamma_multiply(o));
     }
     place(p, inner, v, o);
 }
 
 fn place_color(state: &str) -> Color32 {
     match state {
-        "failed" => STOP,
-        "behind" | "head+dirty" => CAUTION,
-        "head" => GO,
-        _ => DIM,
+        "failed" => stop(),
+        "behind" | "head+dirty" => caution(),
+        "head" => go(),
+        _ => dim(),
     }
 }
 
@@ -288,7 +344,7 @@ fn place(p: &egui::Painter, inner: Rect, v: &TaskView, o: f32) {
     let f = mono(10.0);
     // egui's fonts lack the heavier cross.
     let text = ellipsize(p, &t.chip().replace('✕', "×"), &f, inner.width() * 0.65 - 10.0);
-    let w = p.layout_no_wrap(text.clone(), f.clone(), FG).size().x + 10.0;
+    let w = p.layout_no_wrap(text.clone(), f.clone(), fg()).size().x + 10.0;
     let c = place_color(t.state());
     let r = Rect::from_min_size(pos2(inner.right() - w, inner.bottom() - 15.0), vec2(w, 15.0));
     p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, c.gamma_multiply(0.5 * o)), StrokeKind::Inside);

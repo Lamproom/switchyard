@@ -11,11 +11,11 @@ use yard_core::probe::Status;
 /// check or while its machine is out of reach.
 fn color(s: Status, unreachable: bool) -> Color32 {
     match s {
-        _ if unreachable => IDLE,
-        Status::Up => GO,
-        Status::Down => STOP,
-        Status::Held => CAUTION,
-        Status::Unknown => IDLE,
+        _ if unreachable => idle(),
+        Status::Up => go(),
+        Status::Down => stop(),
+        Status::Held => caution(),
+        Status::Unknown => idle(),
     }
 }
 
@@ -24,7 +24,7 @@ pub fn view(ui: &mut egui::Ui, s: &Snapshot, now: f64, max_h: f32) {
     if groups.is_empty() {
         ui.add_space(30.0);
         ui.vertical_centered(|ui| {
-            ui.label(egui::RichText::new("No probes on any machine. Add a [probe.<id>] table to a file in tasks.d.").color(DIM))
+            ui.label(egui::RichText::new("No probes on any machine. Add a [probe.<id>] table to a file in tasks.d.").color(dim()))
         });
         ui.add_space(30.0);
         return;
@@ -36,9 +36,9 @@ pub fn view(ui: &mut egui::Ui, s: &Snapshot, now: f64, max_h: f32) {
             let o = if far { 0.45 } else { 1.0 };
             let name = if g.machine.is_empty() { "this machine".to_string() } else { g.machine.clone() };
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(name.to_uppercase()).font(mono(10.0)).color(DIM.gamma_multiply(o)));
+                ui.label(egui::RichText::new(name.to_uppercase()).font(mono(10.0)).color(dim().gamma_multiply(o)));
                 if let Some(p) = g.link {
-                    ui.label(egui::RichText::new(grid::link_words(p, now)).font(mono(11.0)).color(DIM.gamma_multiply(o)));
+                    ui.label(egui::RichText::new(grid::link_words(p, now)).font(mono(11.0)).color(dim().gamma_multiply(o)));
                 }
             });
             // What is wrong, a row each with room for why; the rest two by two.
@@ -71,11 +71,11 @@ fn row(ui: &mut egui::Ui, machine: &str, p: &ProbeView, far: bool, now: f64, w: 
     let line = yard_core::status::probe_line(p, now);
     let bad = matches!(p.status, Status::Down | Status::Held) && !far;
     let font = mono(12.0);
-    let name_w = painter.layout_no_wrap(name.clone(), font.clone(), FG).size().x.min(w * 0.45);
+    let name_w = painter.layout_no_wrap(name.clone(), font.clone(), fg()).size().x.min(w * 0.45);
     let shown = ellipsize(painter, name, &font, name_w + 1.0);
-    painter.text(pos2(rect.left() + 16.0, y), Align2::LEFT_CENTER, shown, font, FG.gamma_multiply(o));
+    painter.text(pos2(rect.left() + 16.0, y), Align2::LEFT_CENTER, shown, font, fg().gamma_multiply(o));
     let why_font = mono(11.0);
-    let why_color = if bad { color(p.status, false) } else { DIM }.gamma_multiply(o);
+    let why_color = if bad { color(p.status, false) } else { dim() }.gamma_multiply(o);
     if bad {
         let left = rect.left() + 16.0 + name_w + 10.0;
         let text = ellipsize(painter, &line, &why_font, rect.right() - left);

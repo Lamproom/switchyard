@@ -23,11 +23,6 @@ pub struct Tray {
     shown: &'static str,
 }
 
-const RED: [u8; 3] = [0xbf, 0x61, 0x6a];
-const AMBER: [u8; 3] = [0xeb, 0xcb, 0x8b];
-const GREEN: [u8; 3] = [0xa3, 0xbe, 0x8c];
-const FROST: [u8; 3] = [0x88, 0xc0, 0xd0];
-const VIOLET: [u8; 3] = [0xb4, 0x8e, 0xad];
 /// The housing's rim: light, so the dark head reads on a dark taskbar too.
 const RIM: [u8; 3] = [0xd8, 0xde, 0xe9];
 
@@ -82,14 +77,16 @@ fn signal(lit: [Option<[u8; 3]>; 3]) -> Icon {
 }
 
 fn icon_for(a: &Aggregate) -> Icon {
+    let p = crate::draw::active_palette();
+    let rgb = |c: (u8, u8, u8)| [c.0, c.1, c.2];
     if a.class() == "overdue" {
-        return signal([None, Some(VIOLET), None]);
+        return signal([None, Some(rgb(p.violet)), None]);
     }
     match a.phase {
-        Phase::Failed => signal([Some(RED), None, None]),
-        Phase::Building | Phase::Queued | Phase::Waiting => signal([None, Some(AMBER), None]),
-        Phase::Ok => signal([None, None, Some(GREEN)]),
-        Phase::Running => signal([None, None, Some(FROST)]),
+        Phase::Failed => signal([Some(rgb(p.stop)), None, None]),
+        Phase::Building | Phase::Queued | Phase::Waiting => signal([None, Some(rgb(p.caution)), None]),
+        Phase::Ok => signal([None, None, Some(rgb(p.go))]),
+        Phase::Running => signal([None, None, Some(rgb(p.frost))]),
         Phase::Idle => signal([None, None, None]),
     }
 }

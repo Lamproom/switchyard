@@ -30,20 +30,20 @@ pub struct HistState {
 
 fn mark_color(m: &str) -> Color32 {
     match m {
-        "stop" => STOP,
-        "retry" => CAUTION,
-        _ => GO,
+        "stop" => stop(),
+        "retry" => caution(),
+        _ => go(),
     }
 }
 
 pub fn lamp(p: &egui::Painter, c: egui::Pos2, l: &Lamp) {
     let (col, shape) = match l {
-        Lamp::Go => (GO, Shape::Dot),
-        Lamp::Stop => (STOP, Shape::Cross),
-        Lamp::Fix => (GO, Shape::Halves),
-        Lamp::Caution => (CAUTION, Shape::Triangle),
-        Lamp::Missed => (VIOLET, Shape::Triangle),
-        Lamp::Frost => (FROST, Shape::Ring),
+        Lamp::Go => (go(), Shape::Dot),
+        Lamp::Stop => (stop(), Shape::Cross),
+        Lamp::Fix => (go(), Shape::Halves),
+        Lamp::Caution => (caution(), Shape::Triangle),
+        Lamp::Missed => (violet(), Shape::Triangle),
+        Lamp::Frost => (frost(), Shape::Ring),
     };
     state_lamp(p, c, col, shape, true);
 }
@@ -126,7 +126,7 @@ impl HistState {
     /// The feed: the week's numbers, then episodes by day.
     pub fn feed(&mut self, ui: &mut egui::Ui, max_h: f32) -> Option<Action> {
         let Some(d) = self.data.clone() else {
-            ui.label(egui::RichText::new("Loading history…").color(DIM));
+            ui.label(egui::RichText::new("Loading history…").color(dim()));
             return None;
         };
         let w = &d.week;
@@ -149,16 +149,16 @@ impl HistState {
             for (v, k, warn) in stats {
                 let (r, _) = ui.allocate_exact_size(vec2(bw, 44.0), Sense::hover());
                 let p = ui.painter();
-                p.rect_filled(r, CornerRadius::same(10), TILE);
+                p.rect_filled(r, CornerRadius::same(10), tile());
                 let v = elide(p, &v, mono(14.0), bw - 20.0);
-                p.text(pos2(r.left() + 10.0, r.top() + 15.0), Align2::LEFT_CENTER, v, mono(14.0), if warn { CAUTION } else { FG });
+                p.text(pos2(r.left() + 10.0, r.top() + 15.0), Align2::LEFT_CENTER, v, mono(14.0), if warn { caution() } else { fg() });
                 let k = elide(p, &k, mono(10.5), bw - 20.0);
-                p.text(pos2(r.left() + 10.0, r.top() + 32.0), Align2::LEFT_CENTER, k, mono(10.5), DIM);
+                p.text(pos2(r.left() + 10.0, r.top() + 32.0), Align2::LEFT_CENTER, k, mono(10.5), dim());
             }
         });
         if d.records.is_empty() {
             ui.add_space(20.0);
-            ui.label(egui::RichText::new("Nothing has run yet. Finished runs show up here, folded into episodes by day.").color(DIM));
+            ui.label(egui::RichText::new("Nothing has run yet. Finished runs show up here, folded into episodes by day.").color(dim()));
             return None;
         }
         let mut act = None;
@@ -173,7 +173,7 @@ impl HistState {
             let mut idx = 0usize;
             for (day, list) in eps {
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new(day).font(mono(10.5)).color(DIM));
+                ui.label(egui::RichText::new(day).font(mono(10.5)).color(dim()));
                 for e in list {
                     let open = self.expanded.contains(&e.key());
                     let h = if open { 104.0 } else { 42.0 };
@@ -186,21 +186,21 @@ impl HistState {
                     }
                     let p = ui.painter();
                     if resp.hovered() || idx == pos || open {
-                        p.rect_filled(r, CornerRadius::same(8), TILE);
+                        p.rect_filled(r, CornerRadius::same(8), tile());
                     }
                     let y = r.top() + 13.0;
                     lamp(p, pos2(r.left() + 12.0, y + 3.0), &e.lamp);
                     let who = elide(p, &e.who, mono(12.5), 110.0);
-                    p.text(pos2(r.left() + 26.0, y + 3.0), Align2::LEFT_CENTER, who, mono(12.5), BRIGHT);
+                    p.text(pos2(r.left() + 26.0, y + 3.0), Align2::LEFT_CENTER, who, mono(12.5), bright());
                     let tx = r.left() + 146.0;
-                    let when_r = p.text(pos2(r.right() - 8.0, y), Align2::RIGHT_CENTER, &e.when, mono(11.0), DIM);
+                    let when_r = p.text(pos2(r.right() - 8.0, y), Align2::RIGHT_CENTER, &e.when, mono(11.0), dim());
                     let room = when_r.left() - tx - 10.0;
-                    let what_r = p.text(pos2(tx, y), Align2::LEFT_CENTER, elide(p, &e.what, mono(12.5), room), mono(12.5), FG);
+                    let what_r = p.text(pos2(tx, y), Align2::LEFT_CENTER, elide(p, &e.what, mono(12.5), room), mono(12.5), fg());
                     if let Some((t, k)) = &e.chip {
                         let col = match k.as_str() {
-                            "bad" => STOP,
-                            "ok" => GO,
-                            _ => CAUTION,
+                            "bad" => stop(),
+                            "ok" => go(),
+                            _ => caution(),
                         };
                         let g = p.layout_no_wrap(t.clone(), mono(10.5), col);
                         let cr = Rect::from_min_size(pos2(what_r.right() + 8.0, y - 8.0), g.size() + vec2(10.0, 2.0));
@@ -209,7 +209,7 @@ impl HistState {
                             p.galley(cr.min + vec2(5.0, 1.0), g, col);
                         }
                     }
-                    p.text(pos2(tx, y + 17.0), Align2::LEFT_CENTER, elide(p, &e.sub, mono(11.0), r.right() - tx - 10.0), mono(11.0), DIM);
+                    p.text(pos2(tx, y + 17.0), Align2::LEFT_CENTER, elide(p, &e.sub, mono(11.0), r.right() - tx - 10.0), mono(11.0), dim());
                     if open {
                         let my = r.top() + 50.0;
                         for (i, m) in e.marks.iter().enumerate() {
@@ -222,7 +222,7 @@ impl HistState {
                             let mr = Rect::from_min_size(pos2(tx + i as f32 * 10.0, my + 14.0 - tall), vec2(7.0, tall));
                             p.rect_filled(mr, CornerRadius::same(2), mark_color(m));
                             if m == "stop" {
-                                cross(p, mr.center(), 1.8, Stroke::new(1.4, INK));
+                                cross(p, mr.center(), 1.8, Stroke::new(1.4, ink()));
                             }
                         }
                         p.text(
@@ -230,13 +230,13 @@ impl HistState {
                             Align2::LEFT_CENTER,
                             elide(p, &e.detail, mono(11.0), r.right() - tx - 10.0),
                             mono(11.0),
-                            DIM,
+                            dim(),
                         );
                         let label = format!("o  open {}'s runs", e.who);
-                        let g = p.layout_no_wrap(label.clone(), mono(11.0), FG);
+                        let g = p.layout_no_wrap(label.clone(), mono(11.0), fg());
                         let br = Rect::from_min_size(pos2(tx, my + 36.0), g.size() + vec2(14.0, 6.0));
-                        p.rect_stroke(br, CornerRadius::same(6), Stroke::new(1.0, BORDER), StrokeKind::Inside);
-                        p.galley(br.min + vec2(7.0, 3.0), g, FG);
+                        p.rect_stroke(br, CornerRadius::same(6), Stroke::new(1.0, border()), StrokeKind::Inside);
+                        p.galley(br.min + vec2(7.0, 3.0), g, fg());
                         if resp.clicked() && resp.interact_pointer_pos().is_some_and(|pt| br.contains(pt)) {
                             act = Some(Action::OpenStrip(e.task.clone()));
                         } else if resp.clicked() {
@@ -273,11 +273,11 @@ impl HistState {
                 _ => Lamp::Go,
             };
             lamp(ui.painter(), r.center(), &l);
-            ui.label(egui::RichText::new(&label).font(mono(14.0)).color(FG).strong());
-            ui.label(egui::RichText::new(format!("{} runs", runs.len())).font(mono(11.5)).color(DIM));
+            ui.label(egui::RichText::new(&label).font(mono(14.0)).color(fg()).strong());
+            ui.label(egui::RichText::new(format!("{} runs", runs.len())).font(mono(11.5)).color(dim()));
             if let Some(c) = callout {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(c).font(mono(11.5)).color(CAUTION));
+                    ui.label(egui::RichText::new(c).font(mono(11.5)).color(caution()));
                 });
             }
         });
@@ -293,7 +293,7 @@ impl HistState {
         let mut m = step_min;
         while m * 60.0 < max {
             p.line_segment([pos2(left, y(m * 60.0)), pos2(right, y(m * 60.0))], Stroke::new(1.0, Color32::from_white_alpha(14)));
-            p.text(pos2(rect.left() + 2.0, y(m * 60.0)), Align2::LEFT_CENTER, format!("{m}m"), mono(10.0), DIM);
+            p.text(pos2(rect.left() + 2.0, y(m * 60.0)), Align2::LEFT_CENTER, format!("{m}m"), mono(10.0), dim());
             m += step_min;
         }
         let mut ok: Vec<f64> = runs.iter().filter(|r| r.outcome == Outcome::Ok).map(|r| r.work_secs()).collect();
@@ -303,7 +303,7 @@ impl HistState {
             p.rect_filled(
                 Rect::from_min_max(pos2(left, y(hi)), pos2(right, y(lo).max(y(hi) + 2.0))),
                 CornerRadius::ZERO,
-                FROST.gamma_multiply(0.12),
+                frost().gamma_multiply(0.12),
             );
         }
         let step = (right - left) / runs.len() as f32;
@@ -313,7 +313,7 @@ impl HistState {
             let day = yard_core::history::short_day(r.ended, now);
             if day != last_day {
                 p.line_segment([pos2(x - 0.5, top), pos2(x - 0.5, base + 4.0)], Stroke::new(1.0, Color32::from_white_alpha(18)));
-                p.text(pos2(x + 2.0, base + 12.0), Align2::LEFT_CENTER, &day, mono(10.0), DIM);
+                p.text(pos2(x + 2.0, base + 12.0), Align2::LEFT_CENTER, &day, mono(10.0), dim());
                 last_day = day;
             }
             let bw = (step * 0.64).max(2.0);
@@ -322,9 +322,9 @@ impl HistState {
             // Not by color alone: a cross over a failure, a dot over a retry.
             let at = pos2(x + step / 2.0, (y(r.work_secs()) - 6.0).max(top));
             match r.mark() {
-                "stop" => cross(p, at, 2.2, Stroke::new(1.6, STOP)),
+                "stop" => cross(p, at, 2.2, Stroke::new(1.6, stop())),
                 "retry" => {
-                    p.circle_filled(at, 2.0, CAUTION);
+                    p.circle_filled(at, 2.0, caution());
                 }
                 _ => {}
             }
@@ -332,7 +332,7 @@ impl HistState {
         p.line_segment([pos2(left, base), pos2(right, base)], Stroke::new(1.0, Color32::from_white_alpha(46)));
         if let Some(i) = self.strip_sel.and_then(|s| runs.iter().position(|r| r.run == s)) {
             let sr = Rect::from_min_size(pos2(left + i as f32 * step, top - 2.0), vec2(step, base - top + 4.0));
-            p.rect_stroke(sr, CornerRadius::same(3), Stroke::new(1.5, FROST), StrokeKind::Outside);
+            p.rect_stroke(sr, CornerRadius::same(3), Stroke::new(1.5, frost()), StrokeKind::Outside);
         }
         let marks: Vec<String> = runs.iter().map(|r| r.mark().to_string()).collect();
         resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, format!("{label}: {}", marks_spoken(&marks))));
@@ -348,7 +348,7 @@ impl HistState {
     fn card(&self, ui: &mut egui::Ui, runs: &[RunRecord], now: f64) -> Option<Action> {
         let r = self.selected_run()?;
         let mut act = None;
-        egui::Frame::new().fill(TILE).corner_radius(CornerRadius::same(11)).inner_margin(egui::Margin::same(11)).show(ui, |ui| {
+        egui::Frame::new().fill(tile()).corner_radius(CornerRadius::same(11)).inner_margin(egui::Margin::same(11)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.horizontal(|ui| {
                 let (lr, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
@@ -359,7 +359,7 @@ impl HistState {
                     _ => Lamp::Go,
                 };
                 lamp(ui.painter(), lr.center(), &l);
-                ui.label(egui::RichText::new(format!("{} · run {}", r.label, r.run % 100_000)).font(mono(12.5)).color(FG).strong());
+                ui.label(egui::RichText::new(format!("{} · run {}", r.label, r.run % 100_000)).font(mono(12.5)).color(fg()).strong());
                 ui.label(
                     egui::RichText::new(format!(
                         "{} {}",
@@ -367,13 +367,13 @@ impl HistState {
                         yard_core::history::clock_time(r.started)
                     ))
                     .font(mono(11.5))
-                    .color(DIM),
+                    .color(dim()),
                 );
                 let (txt, col) = match r.outcome {
-                    Outcome::Ok => (format!("ok in {}", duration(r.work_secs())), GO),
-                    Outcome::Failed => (format!("failed after {}", duration(r.work_secs())), STOP),
+                    Outcome::Ok => (format!("ok in {}", duration(r.work_secs())), go()),
+                    Outcome::Failed => (format!("failed after {}", duration(r.work_secs())), stop()),
                     Outcome::Stopped | Outcome::Missed => {
-                        (format!("ran {}, stopped", duration(r.run_secs.max(r.ended - r.started))), CAUTION)
+                        (format!("ran {}, stopped", duration(r.run_secs.max(r.ended - r.started))), caution())
                     }
                 };
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -386,13 +386,13 @@ impl HistState {
                 let total: f64 = r.steps.iter().map(|s| s.secs.max(0.5)).sum();
                 let n = r.steps.len();
                 let mut x = br.left();
-                let palette = [FROST, GO, VIOLET, step_blue()];
+                let palette = [frost(), go(), violet(), step_blue()];
                 for (i, s) in r.steps.iter().enumerate() {
                     let w = ((s.secs.max(0.5) / total) as f32) * (br.width() - 2.0 * (n as f32 - 1.0));
                     let c = if r.outcome == Outcome::Failed && i == n - 1 {
-                        STOP
+                        stop()
                     } else if s.attempts > 1 {
-                        CAUTION
+                        caution()
                     } else {
                         palette[i % palette.len()]
                     };
@@ -403,16 +403,16 @@ impl HistState {
                     } else {
                         format!("{} {}", s.name, duration(s.secs))
                     };
-                    let g = p.layout_no_wrap(text, mono(11.0), INK);
+                    let g = p.layout_no_wrap(text, mono(11.0), ink());
                     if g.size().x + 12.0 < w {
-                        p.galley(pos2(sr.left() + 7.0, sr.center().y - g.size().y / 2.0), g, INK);
+                        p.galley(pos2(sr.left() + 7.0, sr.center().y - g.size().y / 2.0), g, ink());
                     }
                     x += w + 2.0;
                 }
             }
             if let Some(e) = &r.error {
                 egui::Frame::new()
-                    .fill(STOP.gamma_multiply(0.18))
+                    .fill(stop().gamma_multiply(0.18))
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(egui::Margin::symmetric(8, 5))
                     .show(ui, |ui| {
@@ -469,17 +469,17 @@ impl HistState {
                 for (b, k) in facts {
                     ui.vertical(|ui| {
                         ui.set_width(w);
-                        ui.label(egui::RichText::new(b).font(mono(12.5)).color(FG));
-                        ui.label(egui::RichText::new(k).font(mono(10.5)).color(DIM));
+                        ui.label(egui::RichText::new(b).font(mono(12.5)).color(fg()));
+                        ui.label(egui::RichText::new(k).font(mono(10.5)).color(dim()));
                     });
                 }
             });
             ui.horizontal(|ui| {
                 let btn = |ui: &mut egui::Ui, text: &str, primary: bool| {
                     ui.add(
-                        egui::Button::new(egui::RichText::new(text).font(mono(11.5)).color(if primary { INK } else { FG }))
-                            .fill(if primary { FROST } else { Color32::TRANSPARENT })
-                            .stroke(Stroke::new(1.0, if primary { FROST } else { BORDER }))
+                        egui::Button::new(egui::RichText::new(text).font(mono(11.5)).color(if primary { ink() } else { fg() }))
+                            .fill(if primary { frost() } else { Color32::TRANSPARENT })
+                            .stroke(Stroke::new(1.0, if primary { frost() } else { border() }))
                             .corner_radius(CornerRadius::same(7)),
                     )
                     .clicked()
@@ -500,7 +500,7 @@ impl HistState {
 }
 
 pub fn elide(p: &egui::Painter, text: &str, font: egui::FontId, max: f32) -> String {
-    let width = |s: &str| p.layout_no_wrap(s.to_string(), font.clone(), FG).size().x;
+    let width = |s: &str| p.layout_no_wrap(s.to_string(), font.clone(), fg()).size().x;
     if width(text) <= max {
         return text.to_string();
     }

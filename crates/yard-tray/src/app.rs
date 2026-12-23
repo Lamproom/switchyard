@@ -184,6 +184,7 @@ pub struct App {
     tab_shown: Option<usize>,
     started: bool,
     show_now: bool,
+    last_theme: Option<bar_anchor::palette::ThemeId>,
     #[cfg(any(windows, target_os = "macos"))]
     tray: Option<crate::tray::Tray>,
     #[cfg(any(windows, target_os = "macos"))]
@@ -262,20 +263,26 @@ fn translate(k: Key, shift: bool) -> keys::Key {
     }
 }
 
+fn apply_visuals(ctx: &egui::Context) -> bar_anchor::palette::ThemeId {
+    let pal = draw::active_palette();
+    ctx.global_style_mut(|s| {
+        s.override_font_id = Some(mono(13.0));
+        s.visuals = if pal.id.is_light() { egui::Visuals::light() } else { egui::Visuals::dark() };
+        s.visuals.weak_text_color = Some(dim());
+        s.visuals.panel_fill = Color32::TRANSPARENT;
+        s.visuals.window_fill = panel();
+        s.visuals.extreme_bg_color = well();
+        s.visuals.selection.bg_fill = accent().gamma_multiply(0.35);
+        s.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, border());
+        s.interaction.selectable_labels = false;
+    });
+    pal.id
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, show_now: bool) -> App {
         let ctx = cc.egui_ctx.clone();
-        ctx.global_style_mut(|s| {
-            s.override_font_id = Some(mono(13.0));
-            s.visuals = egui::Visuals::dark();
-            s.visuals.weak_text_color = Some(DIM);
-            s.visuals.panel_fill = Color32::TRANSPARENT;
-            s.visuals.window_fill = PANEL;
-            s.visuals.extreme_bg_color = WELL;
-            s.visuals.selection.bg_fill = ACCENT.gamma_multiply(0.35);
-            s.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-            s.interaction.selectable_labels = false;
-        });
+        let last_theme = Some(apply_visuals(&ctx));
         let (tx, rx) = channel();
         {
             let tx = tx.clone();
@@ -331,6 +338,7 @@ impl App {
             tab_shown: None,
             started: false,
             show_now,
+            last_theme,
             #[cfg(any(windows, target_os = "macos"))]
             tray: None,
             #[cfg(any(windows, target_os = "macos"))]
@@ -951,7 +959,7 @@ impl App {
             Confirm::Type => " (type to confirm)",
             Confirm::None => "",
         };
-        let color = |c: Confirm| if c == Confirm::None { FG } else { STOP };
+        let color = |c: Confirm| if c == Confirm::None { fg() } else { stop() };
         let mut items = vec![];
         let run_label = match v.phase {
             Phase::Running => "Restart",
@@ -993,7 +1001,7 @@ impl App {
                         confirm: v.confirm,
                     },
                     star: Some((p.name.clone(), h.value.clone(), h.starred)),
-                    color: CAUTION,
+                    color: caution(),
                 });
             }
             let mut name = p.name.clone();
@@ -1006,7 +1014,7 @@ impl App {
                 key: Some(':'),
                 action: Action::Custom(p.name.clone()),
                 star: None,
-                color: FG,
+                color: fg(),
             });
         }
         let plain = |label: &str, key: char, action: Action, color: Color32| MenuItem {
@@ -1027,18 +1035,18 @@ impl App {
         }
         if v.phase.active() {
             let run = RunArgs { stop: true, ..Default::default() };
-            items.push(plain(&format!("Stop{}", guard(v.stop_confirm)), 'x', Action::Run { run, confirm: v.stop_confirm }, STOP));
+            items.push(plain(&format!("Stop{}", guard(v.stop_confirm)), 'x', Action::Run { run, confirm: v.stop_confirm }, stop()));
         }
-        items.push(plain("Open log", 'l', Action::Log, FG));
+        items.push(plain("Open log", 'l', Action::Log, fg()));
         if v.machine.is_some() {
             // Its repo, command and Shelf are on its machine.
             self.show_menu(id, yard_core::status::name(&v), items);
             return;
         }
-        items.push(plain("Open in editor", 'e', Action::Editor, FG));
-        items.push(plain("Terminal here", 't', Action::Terminal, FG));
-        items.push(plain("Copy command", 'y', Action::CopyCommand, FG));
-        items.push(plain(if v.shelf { "Back to the board" } else { "Move to the Shelf" }, 'm', Action::Shelve(!v.shelf), FG));
+        items.push(plain("Open in editor", 'e', Action::Editor, fg()));
+        items.push(plain("Terminal here", 't', Action::Terminal, fg()));
+        items.push(plain("Copy command", 'y', Action::CopyCommand, fg()));
+        items.push(plain(if v.shelf { "Back to the board" } else { "Move to the Shelf" }, 'm', Action::Shelve(!v.shelf), fg()));
         self.show_menu(id, v.label.clone(), items);
     }
 
@@ -1080,7 +1088,7 @@ impl App {
             key: Some('\n'),
             action: Action::Run { run, confirm: Confirm::Hold },
             star: None,
-            color: STOP,
+            color: stop(),
         };
         self.show_menu(id, v.label.clone(), vec![item]);
     }
@@ -1485,23 +1493,23 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         for (i, t) in entries.iter().enumerate() {
                             let text = if t.count > 0 { format!("{} {}", t.name, t.count) } else { t.name.clone() };
-                            let galley = ui.painter().layout_no_wrap(text, mono(12.5), FG);
-                            let red = (t.failed > 0).then(|| ui.painter().layout_no_wrap(format!("×{}", t.failed), mono(12.5), STOP));
+                            let galley = ui.painter().layout_no_wrap(text, mono(12.5), fg());
+                            let red = (t.failed > 0).then(|| ui.painter().layout_no_wrap(format!("×{}", t.failed), mono(12.5), stop()));
                             let red_w = red.as_ref().map(|g| g.size().x + 6.0).unwrap_or(0.0);
                             let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(20.0 + red_w, 10.0), Sense::click());
                             resp.widget_info(|| WidgetInfo::selected(Role::Tab, true, i == active, t.spoken()));
                             if i == active {
-                                ui.painter().rect_filled(rect, CornerRadius::same(7), TILE_HOVER);
+                                ui.painter().rect_filled(rect, CornerRadius::same(7), tile_hover());
                                 if reveal {
                                     resp.scroll_to_me(None);
                                 }
                             }
-                            let col = if i == active || resp.hovered() { FG } else { DIM };
+                            let col = if i == active || resp.hovered() { fg() } else { dim() };
                             let at = rect.min + vec2(10.0, 5.0);
                             let w = galley.size().x;
                             ui.painter().galley_with_override_text_color(at, galley, col);
                             if let Some(g) = red {
-                                ui.painter().galley(at + vec2(w + 6.0, 0.0), g, STOP);
+                                ui.painter().galley(at + vec2(w + 6.0, 0.0), g, stop());
                             }
                             if resp.clicked() {
                                 picked = Some(i);
@@ -1617,18 +1625,18 @@ impl App {
                 };
                 let font =
                     if c.kind == grid::ChipKind::Tags { mono(12.0) } else { egui::FontId::new(12.0, egui::FontFamily::Proportional) };
-                let text = ui.painter().layout_no_wrap(c.name.clone(), font, if on { BRIGHT } else { DIM }.gamma_multiply(o));
-                let count = ui.painter().layout_no_wrap(if c.count > 0 { c.count.to_string() } else { String::new() }, mono(12.0), IDLE);
-                let bang = ui.painter().layout_no_wrap(if c.failed > 0 { "!".into() } else { String::new() }, mono(12.0), STOP);
+                let text = ui.painter().layout_no_wrap(c.name.clone(), font, if on { bright() } else { dim() }.gamma_multiply(o));
+                let count = ui.painter().layout_no_wrap(if c.count > 0 { c.count.to_string() } else { String::new() }, mono(12.0), idle());
+                let bang = ui.painter().layout_no_wrap(if c.failed > 0 { "!".into() } else { String::new() }, mono(12.0), stop());
                 let gap = |g: &std::sync::Arc<egui::Galley>| if g.size().x > 0.0 { g.size().x + 5.0 } else { 0.0 };
                 let size = vec2(20.0 + text.size().x + gap(&count) + gap(&bang), 22.0);
                 let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
                 resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, c.spoken()));
                 let resp = resp.on_hover_text(tip);
                 let p = ui.painter();
-                let stroke = if on || resp.hovered() { ACCENT } else { BORDER }.gamma_multiply(o);
+                let stroke = if on || resp.hovered() { accent() } else { border() }.gamma_multiply(o);
                 if on {
-                    p.rect_filled(rect, CornerRadius::same(11), ACCENT.gamma_multiply(0.16));
+                    p.rect_filled(rect, CornerRadius::same(11), accent().gamma_multiply(0.16));
                 }
                 if c.configured {
                     p.rect_stroke(rect, CornerRadius::same(11), Stroke::new(1.0, stroke), StrokeKind::Inside);
@@ -1646,12 +1654,12 @@ impl App {
                 let mut x = rect.left() + 10.0;
                 let y = rect.center().y;
                 let w = text.size().x;
-                p.galley(pos2(x, y - text.size().y / 2.0), text, if on { BRIGHT } else { DIM }.gamma_multiply(o));
+                p.galley(pos2(x, y - text.size().y / 2.0), text, if on { bright() } else { dim() }.gamma_multiply(o));
                 x += w + 5.0;
                 let cw = count.size().x;
-                p.galley(pos2(x, y - count.size().y / 2.0), count, IDLE);
+                p.galley(pos2(x, y - count.size().y / 2.0), count, idle());
                 x += if cw > 0.0 { cw + 5.0 } else { 0.0 };
-                p.galley(pos2(x, y - bang.size().y / 2.0), bang, STOP);
+                p.galley(pos2(x, y - bang.size().y / 2.0), bang, stop());
                 if resp.clicked() {
                     clicked = Some((name.clone(), ui.input(|i| i.modifiers.shift)));
                 }
@@ -1695,7 +1703,7 @@ impl App {
                 "No task has this tag.".to_string()
             };
             ui.add_space(30.0);
-            ui.vertical_centered(|ui| ui.label(egui::RichText::new(msg).color(DIM)));
+            ui.vertical_centered(|ui| ui.label(egui::RichText::new(msg).color(dim())));
             ui.add_space(30.0);
             return;
         }
@@ -1751,7 +1759,7 @@ impl App {
                         };
                         let spoken = yard_core::status::spoken(v, now);
                         resp.widget_info(|| WidgetInfo::selected(Role::Button, true, look.selected, &spoken));
-                        draw::tile(ui.painter(), r, v, &look);
+                        draw::draw_tile(ui.painter(), r, v, &look);
                         if reveal && look.selected {
                             resp.scroll_to_me(None);
                         }
@@ -1799,10 +1807,10 @@ impl App {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
             draw::lamp(ui.painter(), r.center(), v.phase, 1.0, 0.0, 1.0);
-            ui.label(egui::RichText::new(&v.label).font(mono(14.0)).color(FG).strong());
+            ui.label(egui::RichText::new(&v.label).font(mono(14.0)).color(fg()).strong());
             let (msg, col) = match yard_core::status::failure(&v) {
-                Some(m) => (m, STOP),
-                None => (yard_core::status::status_line(&v, now), DIM),
+                Some(m) => (m, stop()),
+                None => (yard_core::status::status_line(&v, now), dim()),
             };
             ui.label(egui::RichText::new(msg).color(col));
         });
@@ -1810,7 +1818,7 @@ impl App {
         let Some(l) = self.log.as_mut() else { return };
         let scroll_to = l.scroll_to.take();
         let scroll_by = std::mem::take(&mut l.scroll_by);
-        egui::Frame::new().fill(WELL).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+        egui::Frame::new().fill(well()).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
             let want = (l.tail.lines().len() as f32 * 17.0 + 8.0).clamp(160.0, max_h - 70.0);
             egui::ScrollArea::both().min_scrolled_height(want).max_height(want).auto_shrink([false, false]).show(ui, |ui| {
                 if scroll_by != 0.0 {
@@ -1822,13 +1830,13 @@ impl App {
                     let color = if err {
                         err_text()
                     } else if line.starts_with("===== build ok") || line.starts_with("===== run ended · exit 0") {
-                        GO
+                        go()
                     } else if line.starts_with("===== exit") || line.starts_with("===== run ended") {
-                        STOP
+                        stop()
                     } else if line.starts_with("=====") {
-                        FROST
+                        frost()
                     } else {
-                        DIM
+                        dim()
                     };
                     let text = egui::RichText::new(line).font(mono(11.5)).color(color);
                     let resp = if err {
@@ -1850,21 +1858,21 @@ impl App {
         ui.horizontal(|ui| {
             let btn = |ui: &mut egui::Ui, label: &str, primary: bool, active: bool| {
                 let b = egui::Button::new(egui::RichText::new(label).font(mono(11.5)).color(if primary {
-                    INK
+                    ink()
                 } else if active {
-                    FROST
+                    frost()
                 } else {
-                    FG
+                    fg()
                 }))
-                .fill(if primary { STOP } else { Color32::TRANSPARENT })
+                .fill(if primary { stop() } else { Color32::TRANSPARENT })
                 .stroke(Stroke::new(
                     1.0,
                     if primary {
-                        STOP
+                        stop()
                     } else if active {
-                        FROST
+                        frost()
                     } else {
-                        BORDER
+                        border()
                     },
                 ))
                 .corner_radius(CornerRadius::same(7));
@@ -1939,7 +1947,7 @@ impl App {
                 match r {
                     ShelfRow::Section(t) => {
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new(t).font(mono(11.0)).color(DIM));
+                        ui.label(egui::RichText::new(t).font(mono(11.0)).color(dim()));
                     }
                     ShelfRow::Task(_, name, desc) | ShelfRow::Tool(name, desc) | ShelfRow::Bind(name, desc) => {
                         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
@@ -1949,20 +1957,20 @@ impl App {
                             resp.scroll_to_me(None);
                         }
                         if selected || resp.hovered() {
-                            ui.painter().rect_filled(rect, CornerRadius::same(6), TILE_HOVER);
+                            ui.painter().rect_filled(rect, CornerRadius::same(6), tile_hover());
                         }
                         let y = rect.center().y;
-                        ui.painter().text(pos2(rect.left() + 8.0, y), Align2::LEFT_CENTER, name, mono(12.5), FG);
+                        ui.painter().text(pos2(rect.left() + 8.0, y), Align2::LEFT_CENTER, name, mono(12.5), fg());
                         // Key bind names run long ("Super + Shift + Space").
                         // A bind's search tags (after " · ") sit at the row's
                         // right end, fainter, when they fit beside the rest.
                         let (desc, tags) = if matches!(r, ShelfRow::Bind(..)) { split_tags(desc) } else { (desc.as_str(), "") };
-                        let d = ui.painter().text(pos2(rect.left() + 200.0, y), Align2::LEFT_CENTER, desc, mono(12.0), DIM);
+                        let d = ui.painter().text(pos2(rect.left() + 200.0, y), Align2::LEFT_CENTER, desc, mono(12.0), dim());
                         if !tags.is_empty() {
-                            let g = ui.painter().layout_no_wrap(tags.to_string(), mono(10.5), DIM);
+                            let g = ui.painter().layout_no_wrap(tags.to_string(), mono(10.5), dim());
                             let left = rect.right() - 8.0 - g.size().x;
                             if left > d.right() + 16.0 {
-                                ui.painter().galley(pos2(left, y - g.size().y / 2.0), g, DIM);
+                                ui.painter().galley(pos2(left, y - g.size().y / 2.0), g, dim());
                             }
                         }
                         if resp.clicked() {
@@ -1991,11 +1999,11 @@ impl App {
         let items: Vec<(String, String)> = recent.into_iter().map(|t| (t.id.clone(), t.label.clone())).collect();
         let mut run = None;
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Recent").color(DIM).font(mono(11.5)));
+            ui.label(egui::RichText::new("Recent").color(dim()).font(mono(11.5)));
             for (id, label) in items {
-                let b = egui::Button::new(egui::RichText::new(label).font(mono(11.5)).color(FG))
+                let b = egui::Button::new(egui::RichText::new(label).font(mono(11.5)).color(fg()))
                     .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::new(1.0, BORDER))
+                    .stroke(Stroke::new(1.0, border()))
                     .corner_radius(CornerRadius::same(10));
                 if ui.add(b).clicked() {
                     run = Some(id);
@@ -2010,10 +2018,16 @@ impl App {
     fn footer(&mut self, ui: &mut egui::Ui) {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
         let p = ui.painter();
-        p.line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, BORDER));
+        p.line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, border()));
         if let Some((t, err, until)) = &self.toast {
             if Instant::now() < *until {
-                p.text(pos2(rect.left() + 4.0, rect.center().y + 2.0), Align2::LEFT_CENTER, t, mono(11.0), if *err { STOP } else { FG });
+                p.text(
+                    pos2(rect.left() + 4.0, rect.center().y + 2.0),
+                    Align2::LEFT_CENTER,
+                    t,
+                    mono(11.0),
+                    if *err { stop() } else { fg() },
+                );
                 return;
             }
         }
@@ -2029,7 +2043,7 @@ impl App {
             (None, Some(l), Page::Log) => format!("{}   t tail in a terminal", l.tail.path().display()),
             (None, _, page) => keys::footer(page, self.line_switch()),
         };
-        p.text(pos2(rect.left() + 4.0, rect.center().y + 2.0), Align2::LEFT_CENTER, text, mono(11.0), DIM);
+        p.text(pos2(rect.left() + 4.0, rect.center().y + 2.0), Align2::LEFT_CENTER, text, mono(11.0), dim());
     }
 
     fn menu_overlay(&mut self, ctx: &egui::Context, panel: Rect) {
@@ -2047,14 +2061,14 @@ impl App {
             ctx,
             |ui| {
                 egui::Frame::new()
-                    .fill(MENU)
-                    .stroke(Stroke::new(1.0, BORDER))
+                    .fill(menu())
+                    .stroke(Stroke::new(1.0, border()))
                     .corner_radius(CornerRadius::same(11))
                     .inner_margin(egui::Margin::same(8))
                     .shadow(egui::Shadow { offset: [0, 12], blur: 30, spread: 0, color: Color32::from_black_alpha(150) })
                     .show(ui, |ui| {
                         ui.set_width(360.0);
-                        ui.label(egui::RichText::new(&m.title).font(mono(13.0)).color(FG).strong());
+                        ui.label(egui::RichText::new(&m.title).font(mono(13.0)).color(fg()).strong());
                         ui.add_space(4.0);
                         // A long menu scrolls inside the panel.
                         let room = (panel.height() - 70.0).max(60.0);
@@ -2067,7 +2081,7 @@ impl App {
                                     m.selected = i;
                                 }
                                 if i == m.selected {
-                                    ui.painter().rect_filled(rect, CornerRadius::same(7), TILE_HOVER);
+                                    ui.painter().rect_filled(rect, CornerRadius::same(7), tile_hover());
                                     if reveal {
                                         resp.scroll_to_me(None);
                                     }
@@ -2082,17 +2096,17 @@ impl App {
                                 let mut x = rect.right() - 8.0;
                                 if let Some(k) = it.key {
                                     let s = if k == '\n' { "↵".to_string() } else { k.to_string() };
-                                    let r = ui.painter().text(pos2(x, rect.center().y), Align2::RIGHT_CENTER, s, mono(10.5), DIM);
+                                    let r = ui.painter().text(pos2(x, rect.center().y), Align2::RIGHT_CENTER, s, mono(10.5), dim());
                                     ui.painter().rect_stroke(
                                         r.expand2(vec2(4.0, 1.0)),
                                         CornerRadius::same(4),
-                                        Stroke::new(1.0, BORDER),
+                                        Stroke::new(1.0, border()),
                                         StrokeKind::Outside,
                                     );
                                     x = r.left() - 12.0;
                                 }
                                 if !it.detail.is_empty() {
-                                    ui.painter().text(pos2(x, rect.center().y), Align2::RIGHT_CENTER, &it.detail, mono(11.5), DIM);
+                                    ui.painter().text(pos2(x, rect.center().y), Align2::RIGHT_CENTER, &it.detail, mono(11.5), dim());
                                 }
                                 if !it.guarded() {
                                     if resp.clicked() {
@@ -2106,7 +2120,7 @@ impl App {
                                         pos2(rect.left() + 8.0, rect.bottom() - 3.0),
                                         vec2((rect.width() - 16.0) * p, 2.0),
                                     );
-                                    ui.painter().rect_filled(bar, CornerRadius::same(1), CAUTION);
+                                    ui.painter().rect_filled(bar, CornerRadius::same(1), caution());
                                     on_row = pointer.is_some_and(|p| rect.contains(p));
                                 }
                                 if pressed && resp.is_pointer_button_down_on() {
@@ -2171,6 +2185,11 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let cur_theme = draw::active_palette().id;
+        if self.last_theme != Some(cur_theme) {
+            self.last_theme = Some(apply_visuals(ctx));
+            ctx.request_repaint();
+        }
         if !self.started {
             self.started = true;
             #[cfg(any(windows, target_os = "macos"))]
@@ -2278,8 +2297,8 @@ impl eframe::App for App {
         let resp = egui::Area::new(Id::unique("panel")).fixed_pos(pos2(0.0, 0.0)).constrain(false).show(&ctx, |ui| {
             ui.set_opacity(fade.max(0.05));
             egui::Frame::new()
-                .fill(PANEL)
-                .stroke(Stroke::new(1.0, BORDER))
+                .fill(panel())
+                .stroke(Stroke::new(1.0, border()))
                 .corner_radius(CornerRadius::same(radius))
                 .inner_margin(egui::Margin { left: 12, right: 12, top: 12, bottom: 4 })
                 .show(ui, |ui| {
@@ -2293,16 +2312,16 @@ impl eframe::App for App {
                     };
                     if let Some(notice) = notice {
                         egui::Frame::new()
-                            .fill(CAUTION)
+                            .fill(caution())
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(10, 5))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.label(egui::RichText::new(notice).font(mono(12.0)).color(INK));
+                                ui.label(egui::RichText::new(notice).font(mono(12.0)).color(ink()));
                             });
                     }
                     if let Some(p) = self.snap.as_ref().and_then(|s| s.problems.first().cloned()) {
-                        ui.label(egui::RichText::new(format!("⚠ {}: {}", p.file, p.message)).color(CAUTION).font(mono(11.5)));
+                        ui.label(egui::RichText::new(format!("⚠ {}: {}", p.file, p.message)).color(caution()).font(mono(11.5)));
                     }
                     // What the board last heard, while it hears nothing.
                     let dim = if self.connected { 1.0 } else { 0.45 };
