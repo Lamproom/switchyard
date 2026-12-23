@@ -128,6 +128,12 @@ run = "{beat}"
 
     fn cmd(&self) -> Command {
         let mut c = Command::new(YARD);
+        // A run of the suite inside a Switchyard task (the scheduled platform
+        // sweep) must not hand that run's YARD_TRIGGER or YARD_TASK to the
+        // sandbox: an exec would count as scheduled work and refuse places.
+        for (k, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("YARD_")) {
+            c.env_remove(k);
+        }
         c.env("SWITCHYARD_CONFIG_DIR", self.root.join("config"))
             .env("SWITCHYARD_STATE_DIR", self.root.join("state"))
             .env("SWITCHYARD_RUNTIME_DIR", self.root.join("run"));
