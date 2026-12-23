@@ -237,3 +237,60 @@ button.insp-tag:hover { color: @ba_fg; }
 button.insp-tag.active { background: @ba_tile_hover; color: @ba_fg; border-color: @ba_accent; }
 .insp-act { border: 1px solid alpha(@ba_caution, 0.5); border-radius: 7px; padding: 2px 9px 3px 9px; color: @ba_caution; }
 .insp-act:hover { background: alpha(@ba_caution, 0.08); }
+
+/* ---- bar-anchor v0.7.0 scale presets ---- */
+window.drawer.scale-comfort .car-sub,
+window.drawer.scale-comfort .car-meta,
+window.drawer.scale-comfort .line-stats,
+window.drawer.scale-comfort .line-legend,
+window.drawer.scale-comfort .job-right,
+window.drawer.scale-comfort .need-why,
+window.drawer.scale-comfort .need-act,
+window.drawer.scale-comfort .recent button,
+window.drawer.scale-comfort textview.log,
+window.drawer.scale-comfort textview.log text,
+window.drawer.scale-comfort .hist-callout,
+window.drawer.scale-comfort .hist-err,
+window.drawer.scale-comfort button.insp-tag { font-size: 13px; }
+window.drawer.scale-comfort .depot-name,
+window.drawer.scale-comfort .job-what,
+window.drawer.scale-comfort .hist-fact .b { font-size: 14.5px; }
+window.drawer.scale-comfort .depot-word,
+window.drawer.scale-comfort .job-from,
+window.drawer.scale-comfort .depot-more,
+window.drawer.scale-comfort .depot-why2,
+window.drawer.scale-comfort .hist-fact .dim { font-size: 12.5px; }
+window.drawer.scale-comfort .depot-why,
+window.drawer.scale-comfort .platform,
+window.drawer.scale-comfort .chips button.chip { font-size: 14px; }
+window.drawer.scale-comfort .depot-ticks,
+window.drawer.scale-comfort .hist-stat .k,
+window.drawer.scale-comfort .hist-day { font-size: 12px; }
+
+window.drawer.scale-large .car-sub,
+window.drawer.scale-large .car-meta,
+window.drawer.scale-large .line-stats,
+window.drawer.scale-large .line-legend,
+window.drawer.scale-large .job-right,
+window.drawer.scale-large .need-why,
+window.drawer.scale-large .need-act,
+window.drawer.scale-large .recent button,
+window.drawer.scale-large textview.log,
+window.drawer.scale-large textview.log text,
+window.drawer.scale-large .hist-callout,
+window.drawer.scale-large .hist-err,
+window.drawer.scale-large button.insp-tag { font-size: 14.5px; }
+window.drawer.scale-large .depot-name,
+window.drawer.scale-large .job-what,
+window.drawer.scale-large .hist-fact .b { font-size: 15.5px; }
+window.drawer.scale-large .depot-word,
+window.drawer.scale-large .job-from,
+window.drawer.scale-large .depot-more,
+window.drawer.scale-large .depot-why2,
+window.drawer.scale-large .hist-fact .dim { font-size: 13.5px; }
+window.drawer.scale-large .depot-why,
+window.drawer.scale-large .platform,
+window.drawer.scale-large .chips button.chip { font-size: 15px; }
+window.drawer.scale-large .depot-ticks,
+window.drawer.scale-large .hist-stat .k,
+window.drawer.scale-large .hist-day { font-size: 13px; }
