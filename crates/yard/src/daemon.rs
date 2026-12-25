@@ -1828,7 +1828,7 @@ impl Daemon {
                     self.rt(&id).note = note;
                     self.start(&def, p);
                 }
-                Pick::Wait(memory, seen) => {
+                Pick::Wait(memory, seen, hold) => {
                     self.waits.insert(id.clone(), seen);
                     if let (Some(m), None) = (memory, &waiting) {
                         waiting = Some(id.clone());
@@ -1839,7 +1839,7 @@ impl Daemon {
                         r.message = Some(m);
                         self.dirty = true;
                     }
-                    held.extend(lanes);
+                    held.extend(hold);
                     i += 1;
                 }
                 Pick::Nowhere(why) => {

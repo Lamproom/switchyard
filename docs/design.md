@@ -1080,7 +1080,12 @@ stats`, which the place polls every 5 seconds while it has jobs) and
 memory, its volumes and gpu. Jobs of this machine's that the place has not
 shown yet count as well. Nothing is polled over SSH. A place whose peer is
 connecting waits; one whose peer is down, or whose own Docker is down, or
-that lacks a volume or gpu the job needs, is skipped with the reason. A run
+that lacks a volume or gpu the job needs, is skipped with the reason. A
+place with no jobs still turns down one whose busiest recent run used more
+cores than the place offers ("rime too small (4 cores)"): the job waits for a
+lane that fits, and takes the small one only when none of its other lanes
+could (the rest are down or too small as well). A job with no record goes to
+any empty place. A run
 whose attended link fails before the place took it (SSH fails, the command
 exits non-zero, a broker grant is missing) marks the place down with the
 first line of stderr ("no_grant: NAS_KEY"; broker's one-line JSON error is

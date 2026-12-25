@@ -110,6 +110,7 @@ enum Check {
 }
 
 /// Whether a lane can take a job now.
+#[derive(Debug)]
 pub enum Room {
     Go,
     Full,
@@ -118,15 +119,95 @@ pub enum Room {
     Down(String),
     /// Being reached: the job waits rather than pass it over.
     Checking,
+    /// Empty, but offering fewer cores than the job has used at its busiest.
+    /// It takes the job only when none of the job's other lanes could.
+    Small(f32),
+}
+
+/// Whether a lane offering `cores` is too small for a job that used `busiest`
+/// cores at its busiest. A job with no record fits anywhere.
+pub fn too_small(busiest: Option<f32>, cores: Option<f32>) -> bool {
+    matches!((busiest, cores), (Some(b), Some(c)) if b > c)
+}
+
+/// What [`Daemon::pick_lane`] makes of its lanes' rooms, taken in order:
+/// the pick, what each lane said, and the lanes found full.
+fn settle(mut said: Vec<String>, rooms: impl Iterator<Item = (String, bool, Room)>) -> (Pick, Vec<String>) {
+    let (mut usable, mut memory, mut small) = (false, None, None);
+    let mut seen: Vec<String> = vec![];
+    let mut hold: Vec<String> = vec![];
+    let mut full: Vec<String> = vec![];
+    for (lane, held, room) in rooms {
+        seen.push(match &room {
+            Room::Go => format!("{lane} free"),
+            Room::Full if held => format!("{lane} held for a job ahead"),
+            Room::Full => {
+                full.push(lane.clone());
+                format!("{lane} full")
+            }
+            Room::Memory(m) => format!("{lane} {m}"),
+            Room::Down(why) => format!("{lane} down ({why})"),
+            Room::Checking => format!("{lane} being reached"),
+            Room::Small(c) => format!("{lane} too small ({c} cores)"),
+        });
+        match room {
+            Room::Go => {
+                let note = going(&lane, &said);
+                return (Pick::Go(lane, Some(note)), full);
+            }
+            Room::Full => {
+                usable = true;
+                hold.push(lane.clone());
+                if lane != HERE {
+                    said.push(format!("{lane} full"));
+                }
+            }
+            Room::Memory(m) => {
+                usable = true;
+                memory = Some(m);
+                hold.push(lane);
+            }
+            Room::Down(why) => said.push(format!("{lane} down ({why})")),
+            Room::Checking => {
+                hold.push(lane);
+                return (Pick::Wait(None, seen, hold), full);
+            }
+            Room::Small(c) => {
+                said.push(format!("{lane} too small ({c} cores)"));
+                small.get_or_insert(lane);
+            }
+        }
+    }
+    if usable {
+        return (Pick::Wait(memory, seen, hold), full);
+    }
+    // Nothing bigger can take it, now or later: the first small lane does.
+    if let Some(lane) = small {
+        let note = going(&lane, &said);
+        return (Pick::Go(lane, Some(note)), full);
+    }
+    (Pick::Nowhere(said.join(", ")), full)
+}
+
+/// "hoarfrost full, running on rime".
+fn going(lane: &str, said: &[String]) -> String {
+    let to = if lane == HERE { "running here".to_string() } else { format!("running on {lane}") };
+    if said.is_empty() {
+        to
+    } else {
+        format!("{}, {to}", said.join(", "))
+    }
 }
 
 /// What the main line does with a job.
+#[derive(Debug)]
 pub enum Pick {
     /// Start it on this lane, saying where and why.
     Go(String, Option<String>),
-    /// Wait; with why, when it is memory, and what each lane said for the
-    /// boards ("hoarfrost full", "rime down (no_grant: KEY)").
-    Wait(Option<String>, Vec<String>),
+    /// Wait; with why, when it is memory, what each lane said for the
+    /// boards ("hoarfrost full", "rime down (no_grant: KEY)"), and the lanes
+    /// held for this job (not lanes it skipped as too small or down).
+    Wait(Option<String>, Vec<String>, Vec<String>),
     /// None of its lanes can be used.
     Nowhere(String),
 }
@@ -232,53 +313,30 @@ impl Daemon {
     /// held; a place being reached makes it wait rather than pass it over.
     /// A lane found full (not held) is noted in `full`, for the boards.
     pub(super) fn pick_lane(&mut self, def: &TaskDef, lanes: &[String], held: &std::collections::HashSet<String>) -> Pick {
-        let mut said: Vec<String> = def.place.as_ref().map(|p| p.skipped.clone()).unwrap_or_default();
-        let (mut usable, mut memory) = (false, None);
-        let mut seen: Vec<String> = vec![];
-        for lane in lanes {
-            let held = held.contains(lane);
-            let room = if held {
-                Room::Full
-            } else if lane == HERE {
-                self.here_room(def)
-            } else {
-                self.place_room(lane, def)
-            };
-            seen.push(match &room {
-                Room::Go => format!("{lane} free"),
-                Room::Full if held => format!("{lane} held for a job ahead"),
-                Room::Full => {
-                    self.full.insert(lane.clone());
-                    format!("{lane} full")
-                }
-                Room::Memory(m) => format!("{lane} {m}"),
-                Room::Down(why) => format!("{lane} down ({why})"),
-                Room::Checking => format!("{lane} being reached"),
+        let said: Vec<String> = def.place.as_ref().map(|p| p.skipped.clone()).unwrap_or_default();
+        let placed = def.place.is_some();
+        // Taken in order and only as far as needed: asking a lane may start
+        // reaching it.
+        let (pick, full) = {
+            let this = &mut *self;
+            let it = lanes.iter().map(|lane| {
+                let held = held.contains(lane);
+                let room = if held {
+                    Room::Full
+                } else if lane == HERE {
+                    this.here_room(def)
+                } else {
+                    this.place_room(lane, def)
+                };
+                (lane.clone(), held, room)
             });
-            match room {
-                Room::Go => {
-                    let to = if lane == HERE { "running here".to_string() } else { format!("running on {lane}") };
-                    let note = def.place.is_some().then(|| if said.is_empty() { to.clone() } else { format!("{}, {to}", said.join(", ")) });
-                    return Pick::Go(lane.clone(), note);
-                }
-                Room::Full => {
-                    usable = true;
-                    if lane != HERE {
-                        said.push(format!("{lane} full"));
-                    }
-                }
-                Room::Memory(m) => {
-                    usable = true;
-                    memory = Some(m);
-                }
-                Room::Down(why) => said.push(format!("{lane} down ({why})")),
-                Room::Checking => return Pick::Wait(None, seen),
-            }
-        }
-        if usable {
-            Pick::Wait(memory, seen)
-        } else {
-            Pick::Nowhere(said.join(", "))
+            settle(said, it)
+        };
+        self.full.extend(full);
+        match pick {
+            // A job without a place says nothing of where it runs.
+            Pick::Go(lane, _) if !placed => Pick::Go(lane, None),
+            p => p,
         }
     }
 
@@ -345,7 +403,11 @@ impl Daemon {
             return Room::Full;
         }
         if jobs == 0 {
-            return Room::Go;
+            let head_busiest = self.history.busiest(&self.stats_of(&head.id));
+            return match v.cores {
+                Some(c) if too_small(head_busiest, Some(c)) => Room::Small(c),
+                _ => Room::Go,
+            };
         }
         let busiest = |id: &str| self.history.busiest(&self.stats_of(id)).unwrap_or(0.0);
         if let Some(cores) = v.cores {
@@ -820,6 +882,43 @@ mod tests {
         // Reached while it was not down changes nothing.
         note_up(&mut downs, 6000.0);
         assert_eq!(downs[1], (5000.0, 5060.0));
+    }
+
+    fn lanes(rooms: Vec<(&str, Room)>) -> std::vec::IntoIter<(String, bool, Room)> {
+        rooms.into_iter().map(|(l, r)| (l.to_string(), false, r)).collect::<Vec<_>>().into_iter()
+    }
+
+    #[test]
+    fn an_empty_lane_too_small_waits_for_one_that_fits() {
+        assert!(too_small(Some(8.0), Some(4.0)));
+        assert!(!too_small(Some(4.0), Some(4.0)));
+        assert!(!too_small(None, Some(4.0)), "a job with no record goes anywhere");
+        assert!(!too_small(Some(8.0), None));
+
+        // hoarfrost (12 cores) busy, rime (4) empty: the 8-core job waits without holding rime.
+        let (p, _) = settle(vec![], lanes(vec![("hoarfrost", Room::Full), ("rime", Room::Small(4.0))]));
+        assert!(
+            matches!(p, Pick::Wait(None, ref seen, ref hold) if seen.contains(&"rime too small (4 cores)".to_string()) && hold == &vec!["hoarfrost".to_string()]),
+            "{p:?}"
+        );
+        // Held for a job ahead counts the same.
+        let held = vec![("hoarfrost".to_string(), true, Room::Full), ("rime".to_string(), false, Room::Small(4.0))];
+        assert!(matches!(settle(vec![], held.into_iter()).0, Pick::Wait(None, _, ref hold) if hold == &vec!["hoarfrost".to_string()]));
+        // A lane after it that fits takes it.
+        let (p, _) = settle(vec![], lanes(vec![("rime", Room::Small(4.0)), ("here", Room::Go)]));
+        assert!(matches!(p, Pick::Go(ref l, Some(ref n)) if l == "here" && n == "rime too small (4 cores), running here"), "{p:?}");
+        // Nothing bigger can ever take it: the small lane does rather than nothing.
+        let (p, _) = settle(vec![], lanes(vec![("hoarfrost", Room::Down("EOF".into())), ("rime", Room::Small(4.0))]));
+        assert!(
+            matches!(p, Pick::Go(ref l, Some(ref n)) if l == "rime" && n == "hoarfrost down (EOF), rime too small (4 cores), running on rime"),
+            "{p:?}"
+        );
+        // A small lane before a down lane still reports the down lane too.
+        let (p, _) = settle(vec![], lanes(vec![("rime", Room::Small(4.0)), ("hoarfrost", Room::Down("EOF".into()))]));
+        assert!(
+            matches!(p, Pick::Go(ref l, Some(ref n)) if l == "rime" && n == "rime too small (4 cores), hoarfrost down (EOF), running on rime"),
+            "{p:?}"
+        );
     }
 
     #[test]
