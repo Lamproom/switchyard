@@ -110,6 +110,8 @@ pub struct MachineSummary {
     pub probes_down: Vec<Item>,
     /// Files with something wrong in them.
     pub problems: usize,
+    /// What is wrong with them, each with its file.
+    pub problem_list: Vec<crate::Problem>,
     /// A peer whose link is down: since when, this summary being the last it
     /// sent. Its lamp is then "grey".
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -431,6 +433,7 @@ impl MachineSummary {
             m.probes_down.push(Item { status: status.into(), ..item(&p.id, &p.label, p.since, p.reason.clone()) });
         }
         m.problems = snap.problems.len();
+        m.problem_list = snap.problems.clone();
         m.lamp = if !m.failing.is_empty() || m.probes.down > 0 {
             "red"
         } else if !m.overdue.is_empty() || m.probes.held > 0 || m.problems > 0 {
@@ -630,6 +633,7 @@ mod tests {
                 },
                 ProbeView { id: "proxy".into(), kind: "tcp".into(), status: Status::Up, ms: Some(4.0), ..Default::default() },
             ],
+            problems: vec![crate::Problem { file: "~/game/.yard.toml".into(), message: "task \"x\" has neither steps nor run".into() }],
             ..Default::default()
         };
         let brief = |started: f64, outcome: Outcome, error: Option<&str>| RunBrief {
@@ -658,6 +662,11 @@ mod tests {
         ];
         let mut m = MachineSummary::of(&snap, "rime");
         m.add_lists(&snap, &d);
+
+        // Each problem with its file, not only how many.
+        assert_eq!(m.problems, 1);
+        assert_eq!(m.problem_list[0].file, "~/game/.yard.toml");
+        assert_eq!(m.lamp, "red");
 
         let ids: Vec<&str> = m.jobs.iter().map(|j| j.id.as_str()).collect();
         assert_eq!(ids, ["backup", "manual", "exec.render", "exec.waits"], "an exec on another machine is not here");

@@ -1343,6 +1343,8 @@ name = "rime"                               # default: the host name up to its f
     checks that passed).
   - `probe_changes`: the last 7 days of probes going down and up again,
     newest first, at most 50: `at`, `id`, `label`, `from`, `to`, `message`.
+  - `problem_list`: what each of the `problems` is: `file` (the config or
+    manifest, `~` for home) and `message`, as the board shows them.
 
   Times are unix seconds, and a field with nothing to say is null, not left
   out. Each machine works its lists out itself: the runs from its History,
