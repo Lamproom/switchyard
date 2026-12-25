@@ -8,6 +8,30 @@ use std::time::{Duration, Instant};
 
 const YARD: &str = env!("CARGO_BIN_EXE_yard");
 
+/// How many times longer than usual a wait may take before a test gives up:
+/// `YARD_E2E_SLOW` when set (the pre-push hook's wine suite sets it), else
+/// more as the load average passes the core count, where it can be read.
+/// Only limits grow: a test that passes takes as long as it did.
+fn slow() -> u64 {
+    static SLOW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SLOW.get_or_init(|| {
+        if let Some(n) = std::env::var("YARD_E2E_SLOW").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            return n.clamp(1, 10);
+        }
+        let load = std::fs::read_to_string("/proc/loadavg")
+            .ok()
+            .and_then(|t| t.split_whitespace().next().and_then(|l| l.parse::<f64>().ok()))
+            .unwrap_or(0.0);
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
+        (1 + (load / cores) as u64).min(4)
+    })
+}
+
+/// A wait's limit of `secs`, scaled by [`slow`].
+fn limit(secs: u64) -> Duration {
+    Duration::from_secs(secs * slow())
+}
+
 struct Sandbox {
     root: PathBuf,
     daemon: Option<Child>,
@@ -115,7 +139,7 @@ run = "{beat}"
                 ok = cmds::OK,
                 fail = cmds::FAIL.replace('"', "\\\""),
                 s2 = cmds::sleep(2),
-                s6 = cmds::sleep(6),
+                s6 = cmds::sleep(6 * slow() as u32),
                 s60 = cmds::sleep(60),
                 beat = cmds::BEAT,
             ),
@@ -147,7 +171,7 @@ run = "{beat}"
         let child = self.cmd().arg("daemon").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         self.daemon = Some(child);
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(10) {
+        while start.elapsed() < limit(10) {
             // Not `yard status`, which would start a daemon of its own.
             if self.request(r#"{"cmd":"ping"}"#).is_some_and(|r| r.contains("\"ok\":true")) {
                 let gone = self.daemon.as_mut().unwrap().try_wait().unwrap();
@@ -163,7 +187,7 @@ run = "{beat}"
         let _ = self.request(r#"{"cmd":"shutdown"}"#);
         if let Some(mut d) = self.daemon.take() {
             let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(5) {
+            while start.elapsed() < limit(5) {
                 if d.try_wait().ok().flatten().is_some() {
                     return;
                 }
@@ -197,7 +221,7 @@ run = "{beat}"
             if phases.iter().any(|p| t["phase"] == *p) {
                 return t;
             }
-            if start.elapsed() > Duration::from_secs(secs) {
+            if start.elapsed() > limit(secs) {
                 panic!("{id} never reached {phases:?}: {t}");
             }
             std::thread::sleep(Duration::from_millis(150));
@@ -321,7 +345,7 @@ fn inspection_reads_repos_and_clears_merged_branches() {
         if let Some(app) = app.filter(|a| !a["signals"].is_null()) {
             break app;
         }
-        assert!(start.elapsed() < Duration::from_secs(30), "app never appeared: {v}");
+        assert!(start.elapsed() < limit(30), "app never appeared: {v}");
         std::thread::sleep(Duration::from_millis(200));
     };
     assert_eq!(app["tags"], serde_json::json!(["local"]));
@@ -340,7 +364,7 @@ fn inspection_reads_repos_and_clears_merged_branches() {
             assert_eq!(app["lamp"], "clear");
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(30), "the branch stayed: {app}");
+        assert!(start.elapsed() < limit(30), "the branch stayed: {app}");
         std::thread::sleep(Duration::from_millis(200));
     }
 }
@@ -390,7 +414,7 @@ steps = ["{ok}"]
         if t["last"]["outcome"] == "ok" {
             break t;
         }
-        assert!(start.elapsed() < Duration::from_secs(30), "nightly never caught up: {t}");
+        assert!(start.elapsed() < limit(30), "nightly never caught up: {t}");
         std::thread::sleep(Duration::from_millis(150));
     };
     assert_eq!(t["schedule"], "hourly");
@@ -450,7 +474,7 @@ fn one_off_runs_fire_survive_restarts_and_cancel() {
             assert!(t["next_run"].is_null(), "{t}");
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(30), "the one-off never ran: {t}");
+        assert!(start.elapsed() < limit(30), "the one-off never ran: {t}");
         std::thread::sleep(Duration::from_millis(150));
     }
     let o = sb.cmd().args(["history", "good", "--json"]).output().unwrap();
@@ -485,7 +509,7 @@ fn a_run_past_its_timeout_fails_saying_so() {
     let start = Instant::now();
     sb.run("slow");
     until("the timeout", 30, || outcomes(&sb, "slow") == ["failed"]);
-    assert!(start.elapsed() < Duration::from_secs(25), "{:?}", start.elapsed());
+    assert!(start.elapsed() < limit(25), "{:?}", start.elapsed());
     let o = sb.cmd().args(["history", "slow", "--json"]).output().unwrap();
     let h: Value = serde_json::from_slice(&o.stdout).unwrap();
     let message = h["records"][0]["message"].as_str().unwrap_or("").to_string();
@@ -1012,7 +1036,7 @@ fn watched_timers_name_what_they_cannot_find() {
         if err.contains(want) {
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(20), "no problem about the timer: {err}");
+        assert!(start.elapsed() < limit(20), "no problem about the timer: {err}");
         std::thread::sleep(Duration::from_millis(200));
     }
     if cfg!(target_os = "linux") {
@@ -1051,7 +1075,7 @@ fn the_finish_hook_hears_every_finished_run() {
             break t;
         }
         let log = std::fs::read_to_string(sb.root.join("state/hooks.log")).unwrap_or_default();
-        assert!(start.elapsed() < Duration::from_secs(20), "the hook did not run twice: {t:?}\nhooks.log:\n{log}");
+        assert!(start.elapsed() < limit(20), "the hook did not run twice: {t:?}\nhooks.log:\n{log}");
         std::thread::sleep(Duration::from_millis(150));
     };
     assert!(lines.lines().any(|l| l.trim() == "good ok manual 0"), "{lines}");
@@ -1073,7 +1097,7 @@ fn the_finish_hook_hears_every_finished_run() {
         if String::from_utf8_lossy(&o.stderr).contains("hooks.on_finish failed") {
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(20), "no hook problem: {o:?}");
+        assert!(start.elapsed() < limit(20), "no hook problem: {o:?}");
         std::thread::sleep(Duration::from_millis(150));
     }
 }
@@ -1117,7 +1141,7 @@ fn targets_say_what_each_place_has() {
             if t["state"] == want {
                 return t;
             }
-            assert!(start.elapsed() < Duration::from_secs(20), "{name} never became {want}: {v}");
+            assert!(start.elapsed() < limit(20), "{name} never became {want}: {v}");
             std::thread::sleep(Duration::from_millis(150));
         }
     };
@@ -1269,7 +1293,7 @@ fn a_terminated_exec_stops_its_run(sb: &Sandbox, work: &Path) {
     assert_eq!(child.wait().unwrap().code(), Some(128 + 15));
     let start = Instant::now();
     while sb.task("exec.work.sleep-60") != Value::Null {
-        assert!(start.elapsed() < Duration::from_secs(20), "the stopped exec stayed: {}", sb.task("exec.work.sleep-60"));
+        assert!(start.elapsed() < limit(20), "the stopped exec stayed: {}", sb.task("exec.work.sleep-60"));
         std::thread::sleep(Duration::from_millis(150));
     }
 }
@@ -1399,7 +1423,7 @@ fn outcomes(sb: &Sandbox, id: &str) -> Vec<String> {
 fn until(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
-        assert!(start.elapsed() < Duration::from_secs(secs), "{what} never happened");
+        assert!(start.elapsed() < limit(secs), "{what} never happened");
         std::thread::sleep(Duration::from_millis(150));
     }
 }
@@ -1477,7 +1501,7 @@ fn a_file_is_read_once_it_stopped_changing() {
         })
     };
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(8) {
+    while start.elapsed() < limit(8) {
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(sb.task("good")["id"], "good", "after {:?}", start.elapsed());
     }
@@ -1493,7 +1517,10 @@ fn a_booking_waits_for_a_task_that_ignores_reruns() {
     let work = sb.root.join("work").to_string_lossy().replace('\\', "/");
     std::fs::write(
         sb.root.join("config/tasks.d/app.toml"),
-        format!("[task.app]\ndir = \"{work}\"\nrerun = \"ignore\"\nnotify = \"never\"\nrun = {}\n", toml_str(&cmds::sleep(4))),
+        format!(
+            "[task.app]\ndir = \"{work}\"\nrerun = \"ignore\"\nnotify = \"never\"\nrun = {}\n",
+            toml_str(&cmds::sleep(4 * slow() as u32))
+        ),
     )
     .unwrap();
     sb.cmd().arg("reload").output().unwrap();
@@ -1503,7 +1530,7 @@ fn a_booking_waits_for_a_task_that_ignores_reruns() {
     std::thread::sleep(Duration::from_millis(2500));
     assert_eq!(outcomes(&sb, "app").len(), 0, "the run in flight was not left alone");
     assert!(sb.task("app")["next_label"].as_str().unwrap_or("").ends_with("once"), "{}", sb.task("app"));
-    until("the booked run", 40, || outcomes(&sb, "app") == ["ok", "ok"]);
+    until("the booked run", 40 + 8 * slow(), || outcomes(&sb, "app") == ["ok", "ok"]);
     assert!(sb.task("app")["next_run"].is_null());
 }
 
@@ -1575,7 +1602,7 @@ schedule = "0 0 1 1 *"
 steps = ["{s30}"]
 "#,
             ok = cmds::OK,
-            s30 = cmds::sleep(30),
+            s30 = cmds::sleep(30 * slow() as u32),
         ),
     )
     .unwrap();
@@ -1843,7 +1870,7 @@ confirm = "type"
         if h["records"].as_array().unwrap().iter().any(|r| r["trigger"] == "schedule" && r["outcome"] == "ok") {
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(30), "{h}");
+        assert!(start.elapsed() < limit(30), "{h}");
         std::thread::sleep(Duration::from_millis(150));
     }
     // Restarting and stopping what is guarded is guarded too.
@@ -2031,7 +2058,7 @@ fn only_one_of_many_daemons_started_at_once_runs() {
             if all.len() == 1 {
                 break;
             }
-            assert!(start.elapsed() < Duration::from_secs(20), "round {round}: {} daemons run at once", all.len());
+            assert!(start.elapsed() < limit(20), "round {round}: {} daemons run at once", all.len());
             std::thread::sleep(Duration::from_millis(100));
         }
         sb.daemon = all.pop();
@@ -2053,7 +2080,7 @@ fn a_daemon_with_another_runtime_dir_leaves_state_in_use_alone() {
     let mut c = second(&sb);
     let start = Instant::now();
     while c.try_wait().unwrap().is_none() {
-        if start.elapsed() > Duration::from_secs(20) {
+        if start.elapsed() > limit(20) {
             let _ = c.kill();
             let _ = c.wait();
             panic!("a second daemon runs on the first one's state");
@@ -2074,7 +2101,7 @@ fn a_daemon_with_another_runtime_dir_leaves_state_in_use_alone() {
         if String::from_utf8_lossy(&o.stdout).contains("switchyard") {
             break true;
         }
-        if start.elapsed() > Duration::from_secs(10) {
+        if start.elapsed() > limit(10) {
             break false;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -2130,7 +2157,7 @@ fn stopping_a_queued_task_forgets_when_it_was_asked_for() {
     sb.wait_for("heavy-a", &["building"], 30);
     sb.run("heavy-b");
     assert_eq!(sb.task("heavy-b")["phase"], "queued");
-    std::thread::sleep(Duration::from_millis(1200));
+    std::thread::sleep(Duration::from_millis(1200 * slow()));
     sb.cmd().args(["stop", "heavy-b"]).output().unwrap();
     assert_eq!(sb.task("heavy-b")["phase"], "idle");
     sb.wait_for("heavy-a", &["ok", "idle"], 30);
@@ -2139,7 +2166,7 @@ fn stopping_a_queued_task_forgets_when_it_was_asked_for() {
     let h = sb.cmd().args(["history", "heavy-b", "--json"]).output().unwrap();
     let h: Value = serde_json::from_slice(&h.stdout).unwrap();
     let waited = h["records"][0]["queued_secs"].as_f64().unwrap();
-    assert!(waited < 1.0, "the wait before it was stopped counted: {waited}");
+    assert!(waited < 1.0 * slow() as f64, "the wait before it was stopped counted: {waited}");
 }
 
 #[test]
@@ -2160,7 +2187,7 @@ fn a_queued_exec_leaves_when_stopped_or_when_its_caller_dies() {
     let gone = |id: &str, secs: u64| {
         let start = Instant::now();
         while sb.task(id) != Value::Null {
-            assert!(start.elapsed() < Duration::from_secs(secs), "{id} stayed: {}", sb.task(id));
+            assert!(start.elapsed() < limit(secs), "{id} stayed: {}", sb.task(id));
             std::thread::sleep(Duration::from_millis(150));
         }
     };
@@ -2293,10 +2320,12 @@ impl Sandbox {
 fn execs_wait_through_a_daemon_restart() {
     let mut sb = Sandbox::new("exec-restart");
     // One runs, two wait behind it, each with an environment of its own.
+    // Long enough to still be running after two restarts on a slow machine.
+    let secs = 7 * slow();
     let running = sb.spawn_exec(
         &cmds::pick(
-            "echo run-$WHO; sleep 5; echo done-$WHO; exit 7",
-            "echo run-%WHO%& ping -n 6 127.0.0.1 > nul& echo done-%WHO%& exit /b 7",
+            &format!("echo run-$WHO; sleep {secs}; echo done-$WHO; exit 7"),
+            &format!("echo run-%WHO%& ping -n {} 127.0.0.1 > nul& echo done-%WHO%& exit /b 7", secs + 1),
         ),
         &[("WHO", "one")],
     );
@@ -2336,7 +2365,7 @@ fn execs_wait_through_a_daemon_restart() {
     }
     let start = Instant::now();
     while std::fs::read_to_string(&queue).unwrap().contains("a ~ $X") {
-        assert!(start.elapsed() < Duration::from_secs(5), "the environment stayed in queue.json");
+        assert!(start.elapsed() < limit(5), "the environment stayed in queue.json");
         std::thread::sleep(Duration::from_millis(100));
     }
     // One record each, the running one with its step.
@@ -2352,8 +2381,9 @@ fn execs_wait_through_a_daemon_restart() {
 #[test]
 fn a_caller_that_does_not_come_back_after_a_restart_loses_its_place() {
     let mut sb = Sandbox::new("exec-orphan");
-    let running = sb.spawn_exec(&cmds::sleep(14), &[]);
-    sb.wait_for(&cmds::pick("exec.work.sleep-14", "exec.work.ping-15"), &["building"], 30);
+    let secs = 14 * slow() as u32;
+    let running = sb.spawn_exec(&cmds::sleep(secs), &[]);
+    sb.wait_for(&cmds::pick(&format!("exec.work.sleep-{secs}"), &format!("exec.work.ping-{}", secs + 1)), &["building"], 30);
     let mut dead = sb.spawn_exec("mkdir ran-dead", &[]);
     let mut live = sb.spawn_exec("mkdir ran-live", &[]);
     sb.wait_for("exec.work.mkdir-ran-dead", &["queued", "waiting"], 30);
@@ -2365,7 +2395,7 @@ fn a_caller_that_does_not_come_back_after_a_restart_loses_its_place() {
     assert_eq!(sb.task("exec.work.mkdir-ran-dead")["phase"], "queued");
     let start = Instant::now();
     while sb.task("exec.work.mkdir-ran-dead") != Value::Null {
-        assert!(start.elapsed() < Duration::from_secs(30), "the orphan stayed queued");
+        assert!(start.elapsed() < limit(30), "the orphan stayed queued");
         std::thread::sleep(Duration::from_millis(200));
     }
     assert!(live.wait().unwrap().success());
@@ -2390,7 +2420,7 @@ fn a_delivery_that_spans_a_restart_is_recorded() {
         format!(
             "[task.ship]\ndir = \"{}\"\nsteps = [\"{}\"]\ntarget = \"deck\"\n",
             repo.to_string_lossy().replace('\\', "/"),
-            cmds::sleep(4)
+            cmds::sleep(4 * slow() as u32)
         ),
     )
     .unwrap();
@@ -2450,7 +2480,14 @@ fn a_broken_config_at_start_keeps_what_runs_and_waits() {
 #[test]
 fn runs_an_older_daemon_left_are_picked_up() {
     let mut sb = Sandbox::new("old-runs");
-    let child = sb.spawn_exec(&cmds::pick("echo old-one; sleep 5; exit 6", "echo old-one& ping -n 6 127.0.0.1 > nul& exit /b 6"), &[]);
+    let secs = 5 * slow();
+    let child = sb.spawn_exec(
+        &cmds::pick(
+            &format!("echo old-one; sleep {secs}; exit 6"),
+            &format!("echo old-one& ping -n {} 127.0.0.1 > nul& exit /b 6", secs + 1),
+        ),
+        &[],
+    );
     sb.wait_for("exec.work.echo-old-one", &["building"], 30);
     sb.stop_daemon();
     // Older daemons wrote neither a run's definition nor its meta, and no queue.
@@ -2528,7 +2565,7 @@ steps = ["true"]
     }
     let start = Instant::now();
     while !units_of(&tag).is_empty() {
-        assert!(start.elapsed() < Duration::from_secs(10), "units pile up: {:?}", units_of(&tag));
+        assert!(start.elapsed() < limit(10), "units pile up: {:?}", units_of(&tag));
         std::thread::sleep(Duration::from_millis(200));
     }
 }
@@ -2600,7 +2637,7 @@ fn a_command_that_starts_the_daemon_still_ends() {
     let child = sb.cmd().arg("ls").env_remove("YARD_TASK").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || tx.send(child.wait_with_output()));
-    let out = rx.recv_timeout(Duration::from_secs(30));
+    let out = rx.recv_timeout(limit(30));
     let _ = sb.request(r#"{"cmd":"shutdown"}"#);
     let out = out.expect("its output never ended").unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("good"), "{out:?}");

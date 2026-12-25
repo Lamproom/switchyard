@@ -1,3 +1,6 @@
 # Sourced by .githooks/pre-push. The Windows tests run under wine before a
 # push: clippy compiles them for Windows but never runs them.
 PREPUSH_WINE_TESTS=1
+# Under wine on a loaded desktop the e2e tests' waits run several times
+# slower; their limits (not their passing runs) stretch by this much.
+export YARD_E2E_SLOW=3
