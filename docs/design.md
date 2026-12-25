@@ -739,7 +739,8 @@ params or opens that run's own log.
 
 ## Exec
 
-`yard exec [--mem 4G] [--on <place> | --here] -- <command>` puts any command on the main line, so
+`yard exec [--mem 4G] [--on <place> | --here] -- <command>` puts any command on the main line
+(`yard exec --help`, `-h` or no command prints the usage and runs nothing), so
 heavy work started from a terminal or by a coding agent (a test suite, an
 engine export, a release build, a batch sim) takes turns with the board's
 builds instead of running beside them. It behaves like running the command
@@ -1050,7 +1051,10 @@ run here; its stage waits there for a week.
 
 Stopping writes `<runtime>/runs/<run>.stop`; the runner asks the place to
 stop its run (`stop_run`, which runs `docker stop -t 10`), still brings the
-outputs back, and the run ends stopped. A runner that has not ended 90
+outputs back, and the run ends stopped. A stop while the place is still
+building the image cancels the build: the runner sends SIGTERM to the build's
+whole process group (the Docker CLI then cancels it in BuildKit) and SIGKILL
+ten seconds later. A runner that has not ended 90
 seconds later is stopped as a unit. A container of the place's own that no
 run there knows, because its runner died with the machine, is removed when
 the place next probes its Docker. A stage goes at a later stage's start once

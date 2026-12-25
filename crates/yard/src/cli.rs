@@ -366,6 +366,22 @@ fn listen(req: &Request) -> Result<std::sync::mpsc::Receiver<Heard>> {
 /// it comes, and its exit code. Queue and memory waits are said on stderr.
 /// An interrupt stops the run. A daemon that restarts meanwhile is waited for.
 /// Exits 125 when Switchyard could not run it.
+/// `yard exec`'s usage.
+const EXEC_USAGE: &str = "\
+usage: yard exec [--mem 4G] [--on <place> | --here] [--] <command> [args...]
+
+Runs <command> on the main line: queued behind other heavy work, capped in
+memory, logged in History. Its output and exit code come back here.
+
+  -m, --mem <size>   memory cap (default: learned from earlier runs)
+      --on <place>   run at that place (a [[place]] name, or `here`)
+      --here         run on this machine
+  -h, --help         this help
+
+Options go before the command; after `--` (or the first word that is not one
+of these), everything is the command.
+";
+
 pub fn exec(rest: &[String]) -> Result<i32> {
     let mut mem = None;
     let mut on = None;
@@ -379,6 +395,12 @@ pub fn exec(rest: &[String]) -> Result<i32> {
             "--mem" | "-m" => mem = Some(it.next().ok_or_else(|| anyhow!("--mem needs a size, like 16G"))?.clone()),
             "--on" => on = Some(it.next().ok_or_else(|| anyhow!("--on needs a place's name"))?.clone()),
             "--here" => on = Some(yard_core::config::HERE.to_string()),
+            // Asking for help never runs anything: before this, `--help` was
+            // sent to a place as the command and built its image.
+            "--help" | "-h" => {
+                print!("{EXEC_USAGE}");
+                return Ok(0);
+            }
             _ => {
                 argv.push(a.clone());
                 argv.extend(it.by_ref().cloned());
@@ -386,8 +408,8 @@ pub fn exec(rest: &[String]) -> Result<i32> {
         }
     }
     if argv.is_empty() {
-        eprintln!("usage: yard exec [--mem 4G] [--on <place> | --here] -- <command> [args...]");
-        return Ok(2);
+        print!("{EXEC_USAGE}");
+        return Ok(0);
     }
     catch_interrupts();
     let dir = std::env::current_dir()?.to_string_lossy().to_string();

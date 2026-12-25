@@ -344,7 +344,7 @@ yard history [id]          what ran, folded into episodes by day
 yard inspect [repo]        what each repo needs from you (with [inspection])
 yard ack [id]              acknowledge failures: clear the red lamps
 yard approve [id]          let a repo's schedule run; list those that wait
-yard exec -- <command>     run a heavy command on the main line, output here
+yard exec -- <command>     run a heavy command on the main line, output here (--help: flags)
 yard places [--json]       each place: up or down and why, its jobs, load and memory asked
 yard where                 what each target has: at head, behind or failed
 yard probes [--json]       each probe: up, down or held, since when and why; then each peer's

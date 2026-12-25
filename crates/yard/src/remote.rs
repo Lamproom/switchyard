@@ -136,6 +136,10 @@ fn call(mut c: Command, input: Option<Vec<u8>>, log: Option<&File>, keep: bool, 
         (false, None) => Stdio::null(),
     });
     c.stderr(Stdio::piped());
+    // Its own process group, so a stop reaches what the shell started (a
+    // `docker build` under `sh -c`), not the shell alone.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
     let mut child = match c.spawn() {
         Ok(ch) => ch,
         Err(e) => {
@@ -173,6 +177,7 @@ fn call(mut c: Command, input: Option<Vec<u8>>, log: Option<&File>, keep: bool, 
     });
     let start = Instant::now();
     let (mut stopped, mut timed_out) = (false, false);
+    let mut asked: Option<Instant> = None;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
@@ -181,14 +186,31 @@ fn call(mut c: Command, input: Option<Vec<u8>>, log: Option<&File>, keep: bool, 
         }
         if !stopped && stop.is_some_and(|p| p.exists()) {
             stopped = true;
-            let _ = child.kill();
         }
         if !timed_out && limit.is_some_and(|l| start.elapsed() > l) {
             timed_out = true;
-            let _ = child.kill();
+        }
+        if stopped || timed_out {
+            match asked {
+                None => {
+                    asked = Some(Instant::now());
+                    end_group(&mut child, false);
+                }
+                Some(t) if t.elapsed() > GRACE => end_group(&mut child, true),
+                Some(_) => {}
+            }
         }
         std::thread::sleep(Duration::from_millis(100));
     };
+    // What of its group outlived it gets the rest of its grace, then SIGKILL.
+    if let Some(t) = asked {
+        while group_alive(&child) && t.elapsed() < GRACE {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if group_alive(&child) {
+            end_group(&mut child, true);
+        }
+    }
     let code = status.map(crate::runner::code_of).unwrap_or(1);
     Ran {
         code,
@@ -196,6 +218,43 @@ fn call(mut c: Command, input: Option<Vec<u8>>, log: Option<&File>, keep: bool, 
         said: err.and_then(|t| t.join().ok()).flatten(),
         stopped,
         timed_out,
+    }
+}
+
+/// How long a stopped command's group has to end after SIGTERM before SIGKILL.
+const GRACE: Duration = Duration::from_secs(10);
+
+/// Ends a command and everything in its process group. The first ask is
+/// SIGTERM, which the Docker CLI takes as "cancel the build" (BuildKit then
+/// stops the build too); `hard` is SIGKILL. Elsewhere the command alone is
+/// killed.
+fn end_group(child: &mut std::process::Child, hard: bool) {
+    #[cfg(unix)]
+    {
+        let sig = if hard { libc::SIGKILL } else { libc::SIGTERM };
+        // SAFETY: signals the group the child leads (process_group(0)).
+        unsafe {
+            libc::kill(-(child.id() as i32), sig);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = hard;
+        let _ = child.kill();
+    }
+}
+
+/// Whether anything is left in the command's process group.
+fn group_alive(child: &std::process::Child) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: signal 0 only checks the group exists.
+        unsafe { libc::kill(-(child.id() as i32), 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child;
+        false
     }
 }
 
@@ -794,5 +853,41 @@ mod tests {
             ]
         );
         assert_eq!(p.also(&r), [("db__database".to_string(), "/db/database".to_string())]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_call_cancels_the_whole_process_group() {
+        let dir = std::env::temp_dir().join(format!("yard-call-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("child.pid");
+        let stop = dir.join("run.stop");
+        let pidfile_t = pidfile.clone();
+        let stop_t = stop.clone();
+        let trigger = std::thread::spawn(move || {
+            let start = Instant::now();
+            let pid = loop {
+                if let Ok(text) = std::fs::read_to_string(&pidfile_t) {
+                    if let Ok(p) = text.trim().parse::<i32>() {
+                        break p;
+                    }
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "child pid never appeared");
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            std::fs::write(&stop_t, "").unwrap();
+            pid
+        });
+        let start = Instant::now();
+        let script = format!("sleep 30 & echo $! > {}; wait", shell_quote(&pidfile.to_string_lossy()));
+        let ran = call(sh(&script), None, None, false, Some(&stop), None);
+        let elapsed = start.elapsed();
+        let pid = trigger.join().unwrap();
+        let alive = unsafe { libc::kill(pid, 0) == 0 };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ran.stopped, "{ran:?}");
+        assert!(elapsed < Duration::from_secs(10), "stop took {elapsed:?}");
+        assert!(!alive, "child process {pid} survived stop");
     }
 }

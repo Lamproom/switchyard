@@ -1182,6 +1182,20 @@ fn targets_say_what_each_place_has() {
 }
 
 #[test]
+fn exec_help_prints_usage_and_runs_nothing() {
+    let mut sb = Sandbox::new("exechelp");
+    sb.stop_daemon();
+    let work = sb.root.join("work");
+    for args in [&["--help"][..], &["-h"], &["--mem", "1G", "--help"], &[]] {
+        let o = sb.cmd().current_dir(&work).arg("exec").args(args).output().unwrap();
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {o:?}");
+        assert!(String::from_utf8_lossy(&o.stdout).contains("usage: yard exec"), "{args:?}: {o:?}");
+    }
+    let ping = sb.cmd().args(["__request", r#"{"cmd":"ping"}"#]).output().unwrap();
+    assert!(!ping.status.success(), "help contacted or started the daemon: {ping:?}");
+}
+
+#[test]
 fn exec_runs_a_command_on_the_main_line_like_running_it_here() {
     let sb = Sandbox::new("exec");
     let work = sb.root.join("work");
@@ -2610,6 +2624,11 @@ images|rmi|volume) exit 0 ;;
 build)
   while [ $# -gt 0 ]; do case "$1" in -t) tag="$2"; shift 2;; -f) f="$2"; shift 2;; *) shift;; esac; done
   [ -f "$f" ] || { echo "no Dockerfile at $f" >&2; exit 1; }
+  if grep -q '^# SLOW_BUILD$' "$f"; then
+    sleep 30 & pid=$!; echo $pid > "$S/build.pid.tmp" && mv "$S/build.pid.tmp" "$S/build.pid"
+    trap 'kill -TERM $pid 2>/dev/null; exit 143' TERM
+    wait $pid
+  fi
   echo "built $tag"; echo "$tag" >> "$S/builds"; touch "$S/images/$(img "$tag")" ;;
 run)
   name=""; src=""; wd=/src; envf=""; mem=0; labels=""
@@ -2948,4 +2967,24 @@ fn an_exec_from_a_repo_with_remote_runs_on_a_peer() {
     let collected =
         std::fs::read_dir(b.root.join("served/runs")).unwrap().flatten().filter(|e| e.path().join("collected").exists()).count();
     assert!(collected >= 6, "{collected}");
+
+    // Stopping a run while the place is still building its image cancels the build.
+    let builds_before = std::fs::read_to_string(docker_state.join("builds")).unwrap_or_default().lines().count();
+    std::fs::write(repo.join("Dockerfile"), "FROM alpine\n# SLOW_BUILD\n").unwrap();
+    let child = a.cmd().current_dir(&repo).args(["exec", "--", "true"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let t = a.wait_for("exec.game.true", &["building"], 30);
+    let build_id = t["id"].as_str().unwrap().to_string();
+    let build_pid_file = docker_state.join("build.pid");
+    until("the image build to start", 20, || std::fs::read_to_string(&build_pid_file).is_ok_and(|s| s.trim().parse::<i32>().is_ok()));
+    let build_pid: i32 = std::fs::read_to_string(&build_pid_file).unwrap().trim().parse().unwrap();
+    let stop_started = Instant::now();
+    let _ = a.cmd().args(["stop", &build_id]).output();
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(130), "{o:?}");
+    assert!(stop_started.elapsed() < Duration::from_secs(15), "stop took {:?}", stop_started.elapsed());
+    let builds_after = std::fs::read_to_string(docker_state.join("builds")).unwrap_or_default().lines().count();
+    assert_eq!(builds_after, builds_before, "cancelled build finished");
+    unsafe {
+        assert_ne!(libc::kill(build_pid, 0), 0, "image build process {build_pid} survived stop");
+    }
 }
