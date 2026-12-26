@@ -404,17 +404,21 @@ impl History {
     }
 
     /// Drops exec entries unused for a month, and all but the newest few
-    /// hundred. True when any went.
+    /// hundred. Commands run more than once go last: agents run hundreds of
+    /// one-off scripts a day, and ranking by age alone let those push a
+    /// repo's test suite out within a day, so it lost its learned memory cap
+    /// and asked for `[mainline] mem` again (in 2026-12 most of the time test
+    /// runs spent waiting for the line). True when any went.
     pub fn expire_execs(&mut self, now: f64) -> bool {
         let before = self.tasks.len();
-        let mut execs: Vec<(f64, String)> = self
+        let mut execs: Vec<(bool, f64, String)> = self
             .tasks
             .iter()
             .filter(|(id, _)| id.starts_with("exec."))
-            .map(|(id, t)| (t.runs.last().copied().or(t.last.as_ref().map(|l| l.at)).unwrap_or(0.0), id.clone()))
+            .map(|(id, t)| (t.runs.len() > 1, t.runs.last().copied().or(t.last.as_ref().map(|l| l.at)).unwrap_or(0.0), id.clone()))
             .collect();
-        execs.sort_by(|a, b| b.0.total_cmp(&a.0));
-        for (i, (used, id)) in execs.iter().enumerate() {
+        execs.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
+        for (i, (_, used, id)) in execs.iter().enumerate() {
             if i >= KEEP_EXECS || now - used > KEEP_EXEC_SECS {
                 self.tasks.remove(id);
             }
@@ -632,6 +636,20 @@ mod tests {
         assert!(!h.tasks.contains_key("exec.r.c4") && h.tasks.contains_key("exec.r.c5"));
         assert_eq!(h.tasks.len(), KEEP_EXECS + 1);
         assert!(!h.expire_execs(now));
+    }
+
+    #[test]
+    fn a_command_run_again_outlasts_newer_one_offs() {
+        let mut h = History::default();
+        let now = 100.0 * 86400.0;
+        h.record_start("exec.r.make-test", now - 86400.0);
+        h.record_start("exec.r.make-test", now - 86000.0);
+        for i in 0..(KEEP_EXECS + 5) {
+            h.record_start(&format!("exec.r.once{i}"), now - 1000.0 + i as f64);
+        }
+        assert!(h.expire_execs(now));
+        assert!(h.tasks.contains_key("exec.r.make-test"));
+        assert_eq!(h.tasks.len(), KEEP_EXECS);
     }
 
     #[test]
