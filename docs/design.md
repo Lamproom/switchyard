@@ -756,7 +756,7 @@ params or opens that run's own log.
 
 ## Exec
 
-`yard exec [--mem 4G] [--on <place> | --here] -- <command>` puts any command on the main line
+`yard exec [--mem 4G] [--on <place> | --here] [--once] -- <command>` puts any command on the main line
 (`yard exec --help`, `-h` or no command prints the usage and runs nothing), so
 heavy work started from a terminal or by a coding agent (a test suite, an
 engine export, a release build, a batch sim) takes turns with the board's
@@ -822,6 +822,22 @@ pipe or a heredoc should run directly. A script that wraps heavy commands
 (`lowprio`, say) should call `yard exec` only outside Switchyard runs
 (`YARD_TASK` unset): a task's step that queued again would wait behind its
 own task.
+
+### Once
+
+`yard exec --once` skips a command that already passed here on the same
+files: it says so on stderr ("make check passed on these same files 4m ago;
+not run again (--once)") and exits 0 without queueing. The files are git's
+view of the working tree: what `git add -A` would stage, uncommitted and
+untracked files included and ignored ones not, written as a tree from a
+throwaway copy of the index so the real one is untouched. A pass is kept by
+folder, arguments and tree in `passed.json` in the state directory (the newest
+500); a failure or a stopped run is never kept. The environment is not part of
+the key, so a check that varies by a variable takes it as an argument
+(`make check PY=python3.11`). Outside a git repository `--once` changes
+nothing. Checks take it (pre-push hooks, through `LOWPRIO_ONCE=1 lowprio`):
+before it, the same `make check` ran once by hand and once more at push on the
+same tree, 2.9 hours of it for liner-notes alone in six weeks.
 
 ### What an exec asks for
 

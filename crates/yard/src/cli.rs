@@ -368,7 +368,7 @@ fn listen(req: &Request) -> Result<std::sync::mpsc::Receiver<Heard>> {
 /// Exits 125 when Switchyard could not run it.
 /// `yard exec`'s usage.
 const EXEC_USAGE: &str = "\
-usage: yard exec [--mem 4G] [--on <place> | --here] [--] <command> [args...]
+usage: yard exec [--mem 4G] [--on <place> | --here] [--once] [--] <command> [args...]
 
 Runs <command> on the main line: queued behind other heavy work, capped in
 memory, logged in History. Its output and exit code come back here.
@@ -376,6 +376,8 @@ memory, logged in History. Its output and exit code come back here.
   -m, --mem <size>   memory cap (default: learned from earlier runs)
       --on <place>   run at that place (a [[place]] name, or `here`)
       --here         run on this machine
+      --once         skip it when it already passed here on these same files
+                     (the git working tree, uncommitted changes included)
   -h, --help         this help
 
 Options go before the command; after `--` (or the first word that is not one
@@ -385,6 +387,7 @@ of these), everything is the command.
 pub fn exec(rest: &[String]) -> Result<i32> {
     let mut mem = None;
     let mut on = None;
+    let mut once = false;
     let mut argv: Vec<String> = vec![];
     let mut it = rest.iter();
     while let Some(a) = it.next() {
@@ -395,6 +398,7 @@ pub fn exec(rest: &[String]) -> Result<i32> {
             "--mem" | "-m" => mem = Some(it.next().ok_or_else(|| anyhow!("--mem needs a size, like 16G"))?.clone()),
             "--on" => on = Some(it.next().ok_or_else(|| anyhow!("--on needs a place's name"))?.clone()),
             "--here" => on = Some(yard_core::config::HERE.to_string()),
+            "--once" => once = true,
             // Asking for help never runs anything: before this, `--help` was
             // sent to a place as the command and built its image.
             "--help" | "-h" => {
@@ -412,14 +416,34 @@ pub fn exec(rest: &[String]) -> Result<i32> {
         return Ok(0);
     }
     catch_interrupts();
-    let dir = std::env::current_dir()?.to_string_lossy().to_string();
+    let cwd = std::env::current_dir()?;
+    let dir = cwd.to_string_lossy().to_string();
+    let tree = if once { crate::once::tree(&cwd) } else { None };
+    if let Some(t) = &tree {
+        if let Some(at) = crate::once::passed_at(&dir, &argv, t) {
+            eprintln!(
+                "yard: {} passed on these same files {} ago; not run again (--once)",
+                argv.join(" "),
+                yard_core::line::approx(now_secs() - at)
+            );
+            return Ok(0);
+        }
+    }
     let env = caller_env(std::env::vars_os());
-    let ask = Request::Exec { dir, argv, env, mem, follow: true, on };
+    let ask = Request::Exec { dir: dir.clone(), argv: argv.clone(), env, mem, follow: true, on };
     if let Err(e) = ensure_daemon() {
         eprintln!("yard: {e:#}");
         return Ok(125);
     }
-    Ok(exec_follow(&ask))
+    let code = exec_follow(&ask);
+    if let (0, Some(t)) = (code, &tree) {
+        crate::once::record(&dir, &argv, t, now_secs());
+    }
+    Ok(code)
+}
+
+fn now_secs() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
 /// How long an interrupted exec waits for the daemon to say which run it is.

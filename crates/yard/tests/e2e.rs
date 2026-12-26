@@ -1425,6 +1425,37 @@ fn a_quick_job_passes_one_that_waits_and_an_unknown_one_does_not() {
 }
 
 #[test]
+fn an_exec_with_once_skips_what_passed_on_the_same_files() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let sb = Sandbox::new("once");
+    let repo = sb.root.join("work/oncerepo");
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(git(&repo, &["init", "-q"]));
+    std::fs::write(repo.join("a.txt"), "one").unwrap();
+    let once = |script: &str| {
+        let o = sb.cmd().current_dir(&repo).args(["exec", "--once", "--"]).args(cmds::SH).arg(script).output().unwrap();
+        (o.status.code(), String::from_utf8_lossy(&o.stdout).to_string(), String::from_utf8_lossy(&o.stderr).to_string())
+    };
+    let (code, out, _) = once("echo ran");
+    assert_eq!((code, out.contains("ran")), (Some(0), true), "{out}");
+    // The same files, uncommitted as they are: not run again.
+    let (code, out, err) = once("echo ran");
+    assert_eq!((code, out.contains("ran")), (Some(0), false), "{out}");
+    assert!(err.contains("not run again"), "{err}");
+    // Another command, or a changed file, runs.
+    assert!(once("echo other").1.contains("other"));
+    std::fs::write(repo.join("a.txt"), "two").unwrap();
+    assert!(once("echo ran").1.contains("ran"));
+    // A failure is never kept as a pass.
+    let fail = cmds::pick("echo failing; exit 3", "echo failing& exit /b 3");
+    assert_eq!(once(&fail).0, Some(3));
+    let (code, out, _) = once(&fail);
+    assert_eq!((code, out.contains("failing")), (Some(3), true), "{out}");
+}
+
+#[test]
 fn an_isolated_yard_never_sets_up_or_takes_down_the_installed_one() {
     let sb = Sandbox::new("isolated");
     // A manager it may not reach either, should the check be gone.

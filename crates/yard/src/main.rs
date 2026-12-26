@@ -8,6 +8,7 @@ mod dispatch;
 mod history;
 mod inspect;
 mod link;
+mod once;
 mod remote;
 mod runlog;
 mod runner;

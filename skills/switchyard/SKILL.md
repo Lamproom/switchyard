@@ -157,6 +157,14 @@ it was stopped. Stdin is not passed through, so commands fed by a pipe or
 heredoc run directly. Inside a Switchyard task's steps (`YARD_TASK` set) run
 commands directly: queuing again would wait behind your own task.
 
+A check (a test suite, `make check`, a pre-push hook's checks) takes
+`--once`: it is skipped, exit 0, when the same command already passed in the
+same folder on the same files (git's working tree, uncommitted and untracked
+files included), so a check run while working is not run again at push.
+Leave it off anything whose output is the point (an export, a sim). A job
+whose usual run is under five minutes and whose memory is learned passes
+jobs waiting ahead of it, so short checks rarely wait.
+
 ## Heavy commands on places
 
 A repo whose `.yard.toml` has a `[remote]` table sends its execs to places
