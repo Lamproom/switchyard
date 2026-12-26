@@ -398,6 +398,10 @@ pub struct MainlineConfig {
     pub share_cores: f32,
     /// Most jobs on the line at once.
     pub max_jobs: usize,
+    /// Seconds: a job whose usual run is at most this long, and whose memory
+    /// is known (learned or asked for), may start past jobs ahead of it that
+    /// wait, when a lane has room for it. 0 keeps the queue strictly in order.
+    pub quick: f64,
     /// Give every place a card and a track on the main line, idle ones
     /// too. Off: a place shows only while it has jobs, is down, or ran
     /// anything in the last hour.
@@ -413,6 +417,7 @@ impl Default for MainlineConfig {
             nice: 19,
             share_cores: 4.0,
             max_jobs: 3,
+            quick: 300.0,
             show_idle_places: false,
         }
     }

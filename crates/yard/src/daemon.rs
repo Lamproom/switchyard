@@ -1792,7 +1792,7 @@ impl Daemon {
     /// a job takes the first of its lanes with room (places in order, then
     /// here), and one that waits holds its lanes for itself, so nothing behind
     /// it takes them first. A job that only runs here passes one that waits
-    /// for a place.
+    /// for a place, and a quick one (see `is_quick`) passes any.
     fn schedule(&mut self) {
         self.full.clear();
         self.waits.clear();
@@ -1813,7 +1813,11 @@ impl Daemon {
                 i += 1;
                 continue;
             }
-            match self.pick_lane(&def, &lanes, &held) {
+            // A quick job passes the lanes held for jobs ahead: it is done
+            // long before they would have been.
+            let pass = Default::default();
+            let ahead = if self.is_quick(&def) { &pass } else { &held };
+            match self.pick_lane(&def, &lanes, ahead) {
                 Pick::Go(lane, note) => {
                     self.queue.remove(i);
                     self.queue_dirty = true;
@@ -1858,6 +1862,18 @@ impl Daemon {
                 r.message = None;
             }
         }
+    }
+
+    /// Whether `def` may start past jobs that wait ahead of it: its usual
+    /// run is at most `[mainline] quick` and its memory is known, so it asks
+    /// for what it needs, not the default. A test suite or a lint then never
+    /// waits hours behind a batch job that waits for memory.
+    fn is_quick(&self, def: &TaskDef) -> bool {
+        let quick = self.cfg.mainline.quick;
+        if quick <= 0.0 || !self.history.typical(&self.stats_of(&def.id)).is_some_and(|t| t <= quick) {
+            return false;
+        }
+        !matches!(self.mem_ask(def).1, MemFrom::Default)
     }
 
     /// Whether here has room for `head` now: the line's sharing rules and the

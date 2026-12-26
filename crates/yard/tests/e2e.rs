@@ -130,6 +130,16 @@ heavy = true
 mem = "200M"
 steps = ["{s2}"]
 
+[task.light-c]
+heavy = true
+mem = "200M"
+steps = ["{s2}"]
+
+[task.huge]
+heavy = true
+mem = "100000G"
+steps = ["{s2}"]
+
 [task.server]
 run = "{s60}"
 
@@ -1384,6 +1394,34 @@ fn a_light_build_shares_the_main_line() {
     assert_eq!(sb.task("light-a")["phase"], "building");
     sb.wait_for("light-b", &["ok", "idle"], 30);
     sb.wait_for("light-a", &["ok", "idle"], 30);
+}
+
+#[test]
+fn a_quick_job_passes_one_that_waits_and_an_unknown_one_does_not() {
+    let mut sb = Sandbox::new("quick");
+    // light-b usually takes 2 s; light-c has never run. Both ask 200M.
+    sb.stop_daemon();
+    std::fs::write(
+        sb.root.join("state/state.json"),
+        r#"{"tasks":{"light-a":{"cpus":[0.1]},"light-b":{"cpus":[0.1],"durations":[2.0]},"light-c":{"cpus":[0.1]}}}"#,
+    )
+    .unwrap();
+    sb.start();
+    sb.run("light-a");
+    sb.wait_for("light-a", &["building"], 10);
+    // huge could share by cores but no machine has its memory: it waits and
+    // holds the line against what comes after it.
+    sb.run("huge");
+    sb.wait_for("huge", &["queued", "waiting"], 10);
+    sb.run("light-c");
+    sb.run("light-b");
+    sb.wait_for("light-b", &["building", "ok"], 10);
+    assert!(["queued", "waiting"].contains(&sb.task("light-c")["phase"].as_str().unwrap_or("")), "{}", sb.task("light-c"));
+    assert!(["queued", "waiting"].contains(&sb.task("huge")["phase"].as_str().unwrap_or("")), "{}", sb.task("huge"));
+    assert_eq!(sb.task("light-a")["phase"], "building");
+    // Once the line is empty huge runs alone, then light-c.
+    sb.wait_for("light-c", &["ok", "idle"], 60);
+    sb.wait_for("huge", &["ok", "idle"], 60);
 }
 
 #[test]

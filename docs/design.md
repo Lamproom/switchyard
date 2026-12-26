@@ -258,6 +258,16 @@ running when all of these hold:
   this run or a recent good one, and never past its cap (the whole cap while
   it has no good build on record and has run under two minutes).
 
+Heavy builds are FIFO with one exception, the quick lane: a job whose
+usual run (the median of its last clean ones) is at most `mainline.quick`
+seconds (default 300) and whose memory is known (learned from its runs, or
+asked for with `--mem` or `mem`) may start past jobs that wait ahead of it,
+whenever a lane has room for it by the rules above. A waiting job holds its
+lanes against everything else behind it. Before this, a 20-second test suite
+could wait five hours behind a batch job that waited for memory; quick jobs
+end long before the one they pass would have started, so it loses minutes at
+most. `quick = 0` keeps the queue strictly in order.
+
 A newcomer is too new to judge, so jobs join one at a time. A single-threaded
 test suite no longer holds a four-second test and a release script behind
 it, and a build that fills the cores still runs alone. `share_cores = 0`
@@ -1618,6 +1628,7 @@ mem = "16G"           # default MemoryMax for heavy builds, and for an exec noth
 idle_cpu = true       # CPUWeight=idle for heavy builds
 nice = 19
 share_cores = 4       # builds share the line while together under this many cores; 0: one at a time
+quick = 300           # seconds: a job usually done this fast, with known memory, passes jobs that wait; 0: strict order
 max_jobs = 3          # most builds on the line at once
 show_idle_places = false  # true: every place keeps its card and track while idle
 
