@@ -5113,7 +5113,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "yard"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "anyhow",
  "bar-anchor",
@@ -5131,7 +5131,7 @@ dependencies = [
 
 [[package]]
 name = "yard-board"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5144,7 +5144,7 @@ dependencies = [
 
 [[package]]
 name = "yard-core"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5158,7 +5158,7 @@ dependencies = [
 
 [[package]]
 name = "yard-tray"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "anyhow",
  "bar-anchor",
