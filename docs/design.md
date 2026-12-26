@@ -1046,7 +1046,8 @@ to stderr, leaving stdout the command's own.
 3. **Image.** On the place, as part of its run: tagged `yard/<repo>:<hash>`
    from the Dockerfile and the files its `COPY` and `ADD` lines take; built
    from the staged tree only when that tag is missing, its log in the run's
-   log. The newest three tags of a repo are kept.
+   log. The newest three tags of a repo are kept, always keeping the tag just
+   built and any tag another live run is starting with.
 4. **Container.** `docker run -d --init` named `yard-<run>`, with labels
    `yard.run`, `yard.task` and `yard.owner` (the place's own daemon), the
    tree at `/src` (working directory the exec's own, relative to its root),

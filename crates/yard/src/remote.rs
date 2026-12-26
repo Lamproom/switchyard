@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use yard_core::config::ServeConfig;
@@ -28,6 +28,10 @@ use yard_core::protocol::{request, Request};
 
 /// How long a short command may take.
 const SHORT: Duration = Duration::from_secs(60);
+/// How many image tags of a repository are kept when pruning after a build
+/// (the tag just built and any tag another live run is starting with are
+/// always kept as well).
+const KEEP_IMAGES: usize = 3;
 /// How long a runner keeps asking after a container Docker cannot tell it
 /// about.
 const LOST_AFTER: Duration = Duration::from_secs(600);
@@ -395,6 +399,7 @@ enum Stop {
 
 /// The paths of one run.
 struct Paths {
+    work: String,
     run: String,
     src: String,
     container: String,
@@ -406,6 +411,7 @@ impl Paths {
     fn new(r: &RemoteSpec, s: &Served, run: u64) -> Paths {
         let w = s.work.trim_end_matches('/');
         Paths {
+            work: w.to_string(),
             run: format!("{w}/runs/{}", s.stage),
             src: format!("{w}/runs/{}/src", s.stage),
             container: format!("yard-{run}"),
@@ -479,7 +485,15 @@ pub fn run(spec: &RunSpec, r: &RemoteSpec, path: &str) -> Result<i32> {
     };
 
     if !state.container {
+        let Some((repo, _)) = split_tag(&sv.tag) else {
+            writeln!(log, "switchyard: bad image tag {}", sv.tag)?;
+            log.flush()?;
+            return end(&mut log, 1, false, 2);
+        };
         let _ = std::fs::write(Path::new(&p.run).join("run"), spec.run.to_string());
+        // Held until the container is created so a concurrent build's prune
+        // cannot remove this run's tag between inspect/build and `docker run`.
+        let pin = ImagePin::acquire(Path::new(&p.work), Path::new(&p.run), repo, &sv.tag);
         writeln!(log, "===== image =====")?;
         log.flush()?;
         progress(2, "image");
@@ -499,6 +513,7 @@ pub fn run(spec: &RunSpec, r: &RemoteSpec, path: &str) -> Result<i32> {
         }
         match start(spec, r, &sv, &p, &tag, &argv, &log) {
             Ok(()) => {
+                drop(pin);
                 state.container = true;
                 save(&state);
             }
@@ -536,27 +551,173 @@ pub fn run(spec: &RunSpec, r: &RemoteSpec, path: &str) -> Result<i32> {
     end(&mut log, code, oom, 3)
 }
 
+/// Validates a `yard/<repo>:<tag>` reference and returns `(repo, tag)`.
+fn split_tag(tag: &str) -> Option<(&str, &str)> {
+    if !tag.starts_with("yard/") || !tag.chars().all(|c| c.is_ascii_alphanumeric() || "/:._-".contains(c)) {
+        return None;
+    }
+    let (repo, suffix) = tag.split_once(':')?;
+    if repo.len() <= "yard/".len() || suffix.is_empty() || suffix.contains(':') || suffix == "<none>" {
+        return None;
+    }
+    Some((repo, suffix))
+}
+
+/// Serializes image pinning and pruning for one repository across runners.
+struct RepoLock(File);
+
+impl RepoLock {
+    fn acquire(work: &Path, repo: &str) -> Option<RepoLock> {
+        let dir = work.join("images");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("{}.lock", slug(repo)));
+        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).ok()?;
+        f.lock().ok()?;
+        Some(RepoLock(f))
+    }
+}
+
+impl Drop for RepoLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Marks a stage's image tag as in use by a live runner until its container is
+/// created (or the runner exits).
+struct ImagePin {
+    lock: Option<File>,
+    tag_path: PathBuf,
+    lock_path: PathBuf,
+}
+
+impl ImagePin {
+    fn acquire(work: &Path, run_dir: &Path, repo: &str, tag: &str) -> ImagePin {
+        let _repo_lock = RepoLock::acquire(work, repo);
+        let tag_path = run_dir.join("image");
+        let lock_path = run_dir.join("image.lock");
+        let _ = std::fs::create_dir_all(run_dir);
+        let _ = std::fs::write(&tag_path, tag);
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .ok()
+            .and_then(|f| f.lock().ok().map(|()| f));
+        ImagePin { lock, tag_path, lock_path }
+    }
+}
+
+impl Drop for ImagePin {
+    fn drop(&mut self) {
+        if let Some(f) = self.lock.take() {
+            let _ = f.unlock();
+        }
+        let _ = std::fs::remove_file(&self.lock_path);
+        let _ = std::fs::remove_file(&self.tag_path);
+    }
+}
+
+/// Tag suffixes of `repo` currently pinned by other live runners.
+fn active_pinned_tags(work: &Path, repo: &str) -> std::collections::HashSet<String> {
+    let mut pinned = std::collections::HashSet::new();
+    let Ok(entries) = std::fs::read_dir(work.join("runs")) else { return pinned };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let tag_path = dir.join("image");
+        let lock_path = dir.join("image.lock");
+        if !tag_path.is_file() || !lock_path.is_file() {
+            continue;
+        }
+        let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(&lock_path) else { continue };
+        match f.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if let Ok(text) = std::fs::read_to_string(&tag_path) {
+                    if let Some((r, suffix)) = split_tag(text.trim()) {
+                        if r == repo {
+                            pinned.insert(suffix.to_string());
+                        }
+                    }
+                }
+            }
+            Ok(()) => {
+                // Stale pin from a runner that exited without dropping it.
+                let _ = f.unlock();
+            }
+            Err(_) => {}
+        }
+    }
+    pinned
+}
+
+/// Chooses excess tags to remove from `listed` (Docker's newest-first order).
+/// The newest `keep` distinct tags are kept, and `current` and `pinned` are
+/// never pruned even when they sort past `keep` (e.g. a build served from cache).
+fn tags_to_prune(listed: &[String], current: &str, pinned: &std::collections::HashSet<String>, keep: usize) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut unique = vec![];
+    for raw in listed {
+        let t = raw.trim();
+        if !t.is_empty() && t != "<none>" && seen.insert(t.to_string()) {
+            unique.push(t.to_string());
+        }
+    }
+    unique.into_iter().skip(keep).filter(|t| t != current && !pinned.contains(t)).collect()
+}
+
+/// Removes excess tags of `repo`, preserving `current` and any tag pinned by
+/// another live runner.
+fn prune_images(work: &Path, docker: &[String], repo: &str, current: &str) {
+    let Some(_lock) = RepoLock::acquire(work, repo) else { return };
+    let pinned = active_pinned_tags(work, repo);
+    let d = quoted(docker);
+    let Ok(out) = ask(sh(&format!("{d} images {} --format '{{{{.Tag}}}}'", shell_quote(repo)))) else { return };
+    let listed: Vec<String> = out.lines().map(String::from).collect();
+    let remove = tags_to_prune(&listed, current, &pinned, KEEP_IMAGES);
+    if remove.is_empty() {
+        return;
+    }
+    let refs: Vec<String> = remove.iter().map(|t| format!("{repo}:{t}")).collect();
+    let script = format!("for t in {}; do {d} rmi \"$t\" >/dev/null 2>&1; done; true", quoted(&refs));
+    let _ = call(sh(&script), None, None, false, None, Some(SHORT));
+}
+
 fn image(r: &RemoteSpec, s: &Served, p: &Paths, log: &File, stop: &Path) -> Result<String, Stop> {
     let tag = &s.tag;
-    if !tag.starts_with("yard/") || !tag.chars().all(|c| c.is_ascii_alphanumeric() || "/:._-".contains(c)) {
+    let Some((repo, suffix)) = split_tag(tag) else {
         let _ = writeln!(&mut &*log, "switchyard: bad image tag {tag}");
         return Err(Stop::Code(1));
-    }
+    };
     let d = quoted(&s.docker);
-    let repo = tag.split(':').next().unwrap_or_default();
-    let script = format!(
-        "if {d} image inspect {tag} >/dev/null 2>&1; then echo '{tag} is there'; \
-         else echo 'building {tag}'; {d} build -t {tag} -f {file} {src} || exit $?; \
-         {d} images {repo} --format '{{{{.Tag}}}}' | tail -n +4 | while read -r t; do {d} rmi \"{repo}:$t\" >/dev/null 2>&1; done; fi; true",
+    let inspect = call(sh(&format!("{d} image inspect {tag} >/dev/null 2>&1")), None, None, false, Some(stop), Some(SHORT));
+    if inspect.stopped {
+        return Err(Stop::Stopped);
+    }
+    if inspect.code == 0 {
+        let _ = writeln!(&mut &*log, "{tag} is there");
+        return Ok(tag.clone());
+    }
+    let _ = writeln!(&mut &*log, "building {tag}");
+    let _ = (&mut &*log).flush();
+    let build_script = format!(
+        "{d} build -t {tag} -f {file} {src}",
         file = shell_quote(&format!("{}/{}", p.src, r.image.replace('\\', "/"))),
         src = shell_quote(&p.src),
     );
-    let ran = call(sh(&script), None, Some(log), false, Some(stop), None);
-    match ran.code {
-        _ if ran.stopped => Err(Stop::Stopped),
-        0 => Ok(tag.clone()),
-        c => Err(Stop::Code(c)),
+    let ran = call(sh(&build_script), None, Some(log), false, Some(stop), None);
+    if ran.stopped {
+        return Err(Stop::Stopped);
     }
+    if ran.code != 0 {
+        return Err(Stop::Code(ran.code));
+    }
+    if stop.exists() {
+        return Err(Stop::Stopped);
+    }
+    prune_images(Path::new(&p.work), &s.docker, repo, suffix);
+    Ok(tag.clone())
 }
 
 /// `nfs://host/path?opts` as Docker's local driver mounts it.
@@ -938,5 +1099,94 @@ mod tests {
         assert!(ran.stopped, "{ran:?}");
         assert!(elapsed < Duration::from_secs(10), "stop took {elapsed:?}");
         assert!(!alive, "child process {pid} survived stop");
+    }
+
+    #[test]
+    fn prune_keeps_current_and_pinned_tags() {
+        let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        let pin = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<std::collections::HashSet<_>>();
+
+        // Current sorts 4th, sibling-pinned sorts 5th, excess is 6th: only 6th is pruned.
+        let listed = s(&["new1", "new2", "new3", "cached-cur", "sibling", "old"]);
+        assert_eq!(tags_to_prune(&listed, "cached-cur", &pin(&["sibling"]), 3), s(&["old"]));
+
+        // Current sorts last, no pins: keeps newest three plus current.
+        let listed = s(&["new1", "new2", "new3", "new4", "cached-cur"]);
+        assert_eq!(tags_to_prune(&listed, "cached-cur", &pin(&[]), 3), s(&["new4"]));
+
+        // More than keep pinned tags: all pinned and current stay, unpinned removed.
+        let listed = s(&["p1", "p2", "p3", "unpinned", "cur"]);
+        assert_eq!(tags_to_prune(&listed, "cur", &pin(&["p1", "p2", "p3"]), 3), s(&["unpinned"]));
+
+        // `<none>` and duplicates are ignored.
+        let listed = s(&["<none>", "a", "a", "b", "c", "old", "d"]);
+        assert_eq!(tags_to_prune(&listed, "d", &pin(&[]), 3), s(&["old"]));
+
+        // At or under keep: nothing pruned.
+        let listed = s(&["a", "b", "c"]);
+        assert!(tags_to_prune(&listed, "c", &pin(&[]), 3).is_empty());
+
+        // split_tag validation.
+        assert_eq!(split_tag("yard/app:abc123"), Some(("yard/app", "abc123")));
+        assert!(split_tag("other/app:abc").is_none());
+        assert!(split_tag("yard/app").is_none());
+        assert!(split_tag("yard/:abc").is_none());
+        assert!(split_tag("yard/app:<none>").is_none());
+        assert!(split_tag("yard/app:a:b").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_never_prunes_just_built_or_pinned_tag() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("yard-image-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let run_dir = dir.join("runs/stage-a");
+        let sibling_dir = dir.join("runs/stage-b");
+        std::fs::create_dir_all(run_dir.join("src")).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        let fake = dir.join("docker");
+        let removed = dir.join("removed.log");
+        let present = dir.join("present");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n  image)\n    grep -qx \"$3\" '{p}' 2>/dev/null ;;\n  build)\n    echo \"$3\" >> '{p}'\n    echo built ;;\n  images)\n    printf 'new1\\nnew2\\nnew3\\ncached-cur\\nsibling\\nold\\n' ;;\n  rmi)\n    echo \"$2\" >> '{r}' ;;\n  *)\n    exit 1 ;;\nesac\n",
+                p = present.display(),
+                r = removed.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let r = RemoteSpec { image: "Dockerfile".into(), ..Default::default() };
+        let s = Served {
+            work: dir.to_string_lossy().into(),
+            stage: "stage-a".into(),
+            tag: "yard/pd:cached-cur".into(),
+            docker: vec![fake.to_string_lossy().into()],
+            ..Default::default()
+        };
+        let p = Paths::new(&r, &s, 1);
+        let log = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(dir.join("run.log")).unwrap();
+        let stop = dir.join("run.stop");
+
+        let cur_pin = ImagePin::acquire(&dir, &run_dir, "yard/pd", "yard/pd:cached-cur");
+        let sib_pin = ImagePin::acquire(&dir, &sibling_dir, "yard/pd", "yard/pd:sibling");
+
+        let tag = image(&r, &s, &p, &log, &stop).ok().unwrap();
+        assert_eq!(tag, "yard/pd:cached-cur");
+        let rmi = std::fs::read_to_string(&removed).unwrap_or_default();
+        assert_eq!(rmi.lines().collect::<Vec<_>>(), vec!["yard/pd:old"]);
+
+        // Once the sibling drops its pin, a subsequent prune removes its tag.
+        drop(sib_pin);
+        let _ = std::fs::remove_file(&removed);
+        prune_images(&dir, &s.docker, "yard/pd", "cached-cur");
+        let rmi = std::fs::read_to_string(&removed).unwrap_or_default();
+        assert_eq!(rmi.lines().collect::<Vec<_>>(), vec!["yard/pd:sibling", "yard/pd:old"]);
+
+        drop(cur_pin);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
