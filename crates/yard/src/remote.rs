@@ -318,12 +318,19 @@ pub fn probe(p: &ServeConfig, owner: &str) -> Result<Probe, String> {
     Ok(Probe { cpus, mem, containers: parse_containers(rest) })
 }
 
-/// How busy this daemon's served jobs are.
+/// How busy this daemon's served jobs are. Only `docker ps` failing fails the
+/// poll: `docker stats --no-stream` says just "EOF" and exits 1 when one of
+/// the containers it was given stops during the call (Docker 27.5, a sync or
+/// image container of a second or two), so it is asked again with the
+/// containers then running, and a second miss leaves this poll without load
+/// numbers instead of marking the place down.
 pub fn poll(p: &ServeConfig, owner: &str) -> Result<Load, String> {
     let d = quoted(&p.docker);
     let o = shell_quote(owner);
+    let ps = format!("{d} ps -q --filter label=yard.owner={o}");
+    let stats = format!("{d} stats --no-stream --format '{{{{.Name}}}} {{{{.CPUPerc}}}} {{{{.MemUsage}}}}'");
     let script = format!(
-        "ids=$({d} ps -q --filter label=yard.owner={o}) || exit 1; if [ -n \"$ids\" ]; then {d} stats --no-stream --format '{{{{.Name}}}} {{{{.CPUPerc}}}} {{{{.MemUsage}}}}' $ids || exit 1; fi; echo ---; {}",
+        "ids=$({ps}) || exit 1; if [ -n \"$ids\" ]; then {stats} $ids 2>/dev/null || {{ ids=$({ps}) || exit 1; [ -z \"$ids\" ] || {stats} $ids 2>/dev/null || true; }}; fi; echo ---; {}",
         list_containers(&d, owner)
     );
     let out = ask(sh(&script))?;
@@ -785,6 +792,48 @@ fn follow(s: &Served, p: &Paths, log: &mut File, stop: &Path, state: &mut State,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A container that stops while `docker stats` reads it made the poll
+    /// fail with "EOF", and two in a row marked hoarfrost down (2026-12-26).
+    #[cfg(unix)]
+    #[test]
+    fn poll_survives_stats_failing_on_a_stopping_container() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("yard-poll-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("docker");
+        let calls = dir.join("stats-calls");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncase \"$1 $2\" in\n  'ps -q') echo abc ;;\n  'ps -a') echo 'yard-17 running' ;;\n  stats*) echo x >> '{c}'; [ \"$(wc -l < '{c}')\" -gt \"$FAILS\" ] && echo 'yard-17 150.00% 1GiB / 4GiB' && exit 0; echo EOF >&2; exit 1 ;;\nesac\n",
+                c = calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = |fails: u32| ServeConfig {
+            work: "/w".into(),
+            docker: vec!["env".into(), format!("FAILS={fails}"), fake.display().to_string()],
+            uid: None,
+            cores: None,
+            mem: None,
+            max_jobs: 3,
+            gpu: None,
+            volumes: Default::default(),
+        };
+        // Fails once: asked again, load read.
+        let _ = std::fs::remove_file(&calls);
+        let load = poll(&cfg(1), "me").expect("one failed stats is not a failed poll");
+        assert_eq!(load.runs.get(&17).map(|r| r.0), Some(1.5));
+        assert_eq!(load.containers, vec![("yard-17".to_string(), "running".to_string())]);
+        // Fails twice: no load numbers this poll, still up.
+        let _ = std::fs::remove_file(&calls);
+        let load = poll(&cfg(2), "me").expect("stats failing twice is still not a failed poll");
+        assert!(load.runs.is_empty());
+        assert_eq!(load.containers.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn broker_errors_read_plainly() {
