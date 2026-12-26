@@ -242,10 +242,17 @@ running when all of these hold:
 - fewer than `mainline.max_jobs` builds are on the line;
 - every build there is judged: it has a good build on record, or has run
   for two minutes, long enough to get past a compiler's single-threaded
-  start. A build's load is the most cores its recent good builds used, or
-  the most this run has used, whichever is higher;
-- those loads, plus the most cores the head used on its recent good builds
-  (none on record counts as nothing), come to at most `mainline.share_cores`;
+  start. A build's load is what its recent good builds usually used at their
+  busiest (the median), or what it uses now (about 20 seconds' average),
+  whichever is higher;
+- those loads, plus what the head usually used on its recent good builds
+  (none on record counts as nothing), come to at most `mainline.share_cores`.
+  Cores are counted at the usual, not the most, because too many cores only
+  makes builds slower at idle CPU weight, while too much memory kills one:
+  memory below is counted at its most. Before this, a test suite that once
+  filled the cores while compiling counted as a whole-machine job forever,
+  and with the default of 4 the line ran one build at a time nearly always
+  (2026-12: 222 hours waited for 61 hours built in a week);
 - `MemAvailable` covers `min_free`, plus the head's memory cap, plus what each
   build on the line may still grow by: up to twice the most it has used, in
   this run or a recent good one, and never past its cap (the whole cap while

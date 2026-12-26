@@ -409,9 +409,9 @@ impl Daemon {
                 _ => Room::Go,
             };
         }
-        let busiest = |id: &str| self.history.busiest(&self.stats_of(id)).unwrap_or(0.0);
+        let typical = |id: &str| self.history.typical_cores(&self.stats_of(id)).unwrap_or(0.0);
         if let Some(cores) = v.cores {
-            let load = v.cores_used + unseen.iter().map(|j| busiest(j)).sum::<f32>() + busiest(&head.id);
+            let load = v.cores_used + unseen.iter().map(|j| typical(j)).sum::<f32>() + typical(&head.id);
             if load > cores {
                 return Room::Full;
             }
@@ -456,7 +456,7 @@ impl Daemon {
                 None => return Room::Full,
             }
         }
-        if load + self.history.busiest(&self.stats_of(&head.id)).unwrap_or(0.0) > cores {
+        if load + self.history.typical_cores(&self.stats_of(&head.id)).unwrap_or(0.0) > cores {
             return Room::Full;
         }
         // Each job counts at what it may come to use, which is never past

@@ -387,6 +387,22 @@ impl History {
         self.tasks.get(id)?.cpus.iter().copied().reduce(f32::max)
     }
 
+    /// The cores the task's recent good builds usually used at their busiest
+    /// (the median), if any were seen. What sharing counts a build at: one
+    /// compile that once filled every core no longer makes it a whole-machine
+    /// job forever, and a build that does fill the cores again only runs
+    /// slower beside the others, at idle CPU weight. Memory is what kills, and
+    /// it is still counted at its most.
+    pub fn typical_cores(&self, id: &str) -> Option<f32> {
+        let mut c = self.tasks.get(id)?.cpus.clone();
+        if c.is_empty() {
+            return None;
+        }
+        c.sort_by(f32::total_cmp);
+        let n = c.len();
+        Some(if n % 2 == 1 { c[n / 2] } else { (c[n / 2 - 1] + c[n / 2]) / 2.0 })
+    }
+
     /// Drops exec entries unused for a month, and all but the newest few
     /// hundred. True when any went.
     pub fn expire_execs(&mut self, now: f64) -> bool {
@@ -513,6 +529,20 @@ mod tests {
             h.record_cpu("t", 1.0);
         }
         assert_eq!(h.busiest("t"), Some(1.0));
+    }
+
+    #[test]
+    fn typical_cores_is_the_median_of_recent_builds() {
+        // picture-disc's export: usually 2 cores, once 15. Counted at its
+        // busiest it held the main line alone for hours (2026-12).
+        let mut h = History::default();
+        assert_eq!(h.typical_cores("t"), None);
+        h.record_cpu("t", 2.0);
+        h.record_cpu("t", 15.0);
+        h.record_cpu("t", 1.5);
+        assert_eq!(h.typical_cores("t"), Some(2.0));
+        h.record_cpu("t", 3.0);
+        assert_eq!(h.typical_cores("t"), Some(2.5));
     }
 
     #[test]

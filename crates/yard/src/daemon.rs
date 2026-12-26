@@ -1905,7 +1905,7 @@ impl Daemon {
                 None => return false,
             }
         }
-        load + self.history.busiest(&self.stats_of(head)).unwrap_or(0.0) <= cfg.share_cores
+        load + self.history.typical_cores(&self.stats_of(head)).unwrap_or(0.0) <= cfg.share_cores
     }
 
     /// What a main line build may come to use, as far as anyone can tell, and
@@ -1922,16 +1922,20 @@ impl Daemon {
         (expected_mem(cap, seen, self.history.largest(&self.stats_of(id)), settled), r.and_then(|r| r.mem).unwrap_or(0))
     }
 
-    /// Cores a build on the main line uses, as far as anyone can tell: the
-    /// most its recent good builds used, or the most this run has used once
-    /// it has had `SETTLE_SECS` to show it. None while it is too new to say.
+    /// Cores a build on the main line uses, as far as anyone can tell: what
+    /// its recent good builds usually used, or what it uses now (averaged over
+    /// `CPU_WINDOW`) when that is more. A newcomer counts at what it uses now
+    /// once it has had `SETTLE_SECS` to show it, and is None before then. Not
+    /// its peak so far: a test suite that filled the cores while compiling
+    /// and then ran on one held the line alone for the rest of its run.
     fn line_load(&self, id: &str) -> Option<f32> {
         let r = self.rt.get(id)?;
         let m = r.meta.as_ref()?;
-        let seen = m.busiest.unwrap_or(0.0);
-        match self.history.busiest(&self.stats_of(id)) {
-            Some(known) => Some(known.max(seen)),
-            None if now() - m.started >= SETTLE_SECS => Some(seen),
+        let now_load =
+            if r.cpu_hist.is_empty() { m.busiest.unwrap_or(0.0) } else { r.cpu_hist.iter().sum::<f32>() / r.cpu_hist.len() as f32 };
+        match self.history.typical_cores(&self.stats_of(id)) {
+            Some(known) => Some(known.max(now_load)),
+            None if now() - m.started >= SETTLE_SECS => Some(now_load),
             None => None,
         }
     }
