@@ -1135,8 +1135,9 @@ if it has not started), counts that place full for three minutes, and puts
 the job at the head of the queue for its next lane. Its log says
 "switchyard: hoarfrost kept it queued for 2 min, full by its own count,
 taken back for the next lane", and `yard exec` says `yard: hoarfrost full,
-running here`. A job whose only lane is that place
-waits there as before. A place whose peer is
+running here`. A place before 0.13.1 has no `unqueue`; it is asked to
+stop the run instead, which takes a queued run off its queue the same way.
+A job whose only lane is that place waits there as before. A place whose peer is
 connecting waits; one whose peer is down, or whose own Docker is down, or
 that lacks a volume or gpu the job needs, is skipped with the reason. A
 place with no jobs still turns down one whose busiest recent run used more

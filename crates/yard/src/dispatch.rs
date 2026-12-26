@@ -534,10 +534,22 @@ fn follow(
             let since = *queued.get_or_insert_with(Instant::now);
             if r.recall && !asked_back && !asked_stop && since.elapsed() >= HELD_AFTER {
                 asked_back = true;
+                let mins = (since.elapsed().as_secs_f64() / 60.0).round().max(1.0);
+                let held = format!("{HELD} for {mins} min, full by its own count");
                 match reach.ask(&Request::Unqueue { run }, Duration::from_secs(30)) {
-                    Ok(a) if a.ok => {
-                        let mins = (since.elapsed().as_secs_f64() / 60.0).round().max(1.0);
-                        return Err(Stop::Held(format!("{HELD} for {mins} min, full by its own count")));
+                    Ok(a) if a.ok => return Err(Stop::Held(held)),
+                    // A place before 0.13.1 takes the run off its queue when
+                    // asked to stop it; one that started it a moment ago
+                    // stops it, and it runs on the next lane all the same.
+                    Ok(a) if a.error.as_deref().is_some_and(too_old) => {
+                        match reach.ask(&Request::StopRun { run }, Duration::from_secs(30)) {
+                            Ok(a) if a.ok => return Err(Stop::Held(held)),
+                            Ok(_) => {}
+                            Err(why) => {
+                                reach.lost(why, log, stop)?;
+                                continue;
+                            }
+                        }
                     }
                     Ok(_) => {}
                     Err(why) => {
