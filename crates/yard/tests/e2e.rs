@@ -2288,6 +2288,76 @@ fn a_queued_exec_leaves_when_stopped_or_when_its_caller_dies() {
 
 #[test]
 #[cfg(unix)]
+fn detached_exec_waits_while_queued() {
+    use std::os::unix::process::CommandExt;
+    let mut sb = Sandbox::new("exec-detached");
+    sb.stop_daemon();
+    let cfg = sb.root.join("config/config.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap().replace("min_free = \"1M\"\n", "share_cores = 0\nmax_jobs = 1\nmin_free = \"0\"\n");
+    std::fs::write(&cfg, text).unwrap();
+    sb.start();
+    let work = sb.root.join("work");
+    let release = work.join("release");
+
+    let blocker_cmd =
+        format!("i=0; while [ ! -e '{}' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; echo blocker", release.display());
+    let blocker = sb
+        .cmd()
+        .current_dir(&work)
+        .args(["exec", "--here", "--", "sh", "-c", &blocker_cmd])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    until("blocker building", 20, || {
+        let ls = sb.cmd().args(["ls", "--json"]).output().unwrap();
+        serde_json::from_slice::<Value>(&ls.stdout)
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .is_some_and(|a| a.iter().any(|t| t["phase"] == "building" && t["id"].as_str().is_some_and(|id| id.starts_with("exec."))))
+    });
+
+    let mut cmd = sb.cmd();
+    cmd.current_dir(&work)
+        .args(["exec", "--here", "--", "sh", "-c", "echo detached_ran; exit 7"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut detached = cmd.spawn().unwrap();
+    until("detached exec queued", 20, || {
+        let ls = sb.cmd().args(["ls", "--json"]).output().unwrap();
+        serde_json::from_slice::<Value>(&ls.stdout).ok().and_then(|v| v.as_array().cloned()).is_some_and(|a| {
+            a.iter().any(|t| {
+                matches!(t["phase"].as_str(), Some("queued" | "waiting")) && t["id"].as_str().is_some_and(|id| id.starts_with("exec."))
+            })
+        })
+    });
+
+    // Ignored SIGHUP must not abort the detached exec while it waits.
+    unsafe {
+        libc::kill(detached.id() as i32, libc::SIGHUP);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(detached.try_wait().unwrap().is_none(), "detached exec exited while still queued");
+
+    std::fs::write(&release, "").unwrap();
+    let bo = blocker.wait_with_output().unwrap();
+    assert_eq!(bo.status.code(), Some(0), "{bo:?}");
+    let out = detached.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("detached_ran"), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("queued on the main line"), "{out:?}");
+}
+
+#[test]
+#[cfg(unix)]
 fn an_exec_gets_its_callers_environment_as_it_is_and_nobody_else_does() {
     use std::os::unix::ffi::OsStrExt;
     let sb = Sandbox::new("exec-env");

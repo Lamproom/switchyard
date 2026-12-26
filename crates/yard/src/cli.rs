@@ -308,8 +308,14 @@ fn interrupted() -> i32 {
 fn catch_interrupts() {
     #[cfg(unix)]
     unsafe {
-        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        for sig in [libc::SIGINT, libc::SIGTERM] {
             libc::signal(sig, on_signal as *const () as libc::sighandler_t);
+        }
+        // Keep SIGHUP ignored for nohup and detached callers so a terminal
+        // hangup does not abort a queued or running exec with exit 129.
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut old) == 0 && old.sa_sigaction != libc::SIG_IGN {
+            libc::signal(libc::SIGHUP, on_signal as *const () as libc::sighandler_t);
         }
     }
     #[cfg(windows)]
