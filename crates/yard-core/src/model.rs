@@ -575,6 +575,14 @@ fn guard<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Confirm, D::Error> {
     Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or(Confirm::Type))
 }
 
+/// A host's system battery, read from Linux `/sys/class/power_supply`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostBattery {
+    /// Charge percentage, 0..=100.
+    pub percent: u8,
+    pub charging: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct Snapshot {
@@ -614,6 +622,9 @@ pub struct Snapshot {
     /// Local Roundhouse compact lamp view (`View`), when `rh.sock` answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<serde_json::Value>,
+    /// Local host battery, when `/sys/class/power_supply` exposes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery: Option<HostBattery>,
 }
 
 /// Another machine's daemon, as its link shows it.

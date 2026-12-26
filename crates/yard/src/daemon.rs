@@ -68,6 +68,7 @@ const CONFIG_DEBOUNCE: Duration = Duration::from_millis(250);
 const CONFIG_SETTLE: Duration = Duration::from_millis(300);
 const CONFIG_POLL: Duration = Duration::from_secs(3);
 const IDLE_MAX_SLEEP: Duration = Duration::from_secs(60);
+const BATTERY_EVERY: Duration = Duration::from_secs(60);
 const HISTORY_SAVE_DELAY: Duration = Duration::from_secs(10);
 const WORKER_THREADS: usize = 3;
 
@@ -491,6 +492,9 @@ pub struct Daemon {
     served_oom: std::collections::HashSet<u64>,
     /// Local Roundhouse compact lamp view, when `rh.sock` answers.
     health: Option<serde_json::Value>,
+    /// Local host battery, read from Linux `/sys/class/power_supply`.
+    battery: Option<yard_core::model::HostBattery>,
+    battery_at: Option<Instant>,
     /// Handle updating the watched Roundhouse socket path on reload.
     rh_watch: roundhouse::RhWatch,
     /// Bounded worker pool for short-lived blocking client requests.
@@ -939,6 +943,8 @@ impl Daemon {
             serve: None,
             served_oom: Default::default(),
             health: None,
+            battery: None,
+            battery_at: None,
             rh_watch: roundhouse::RhWatch::default(),
             workers: WorkerPool::new(WORKER_THREADS),
             copy_saver: peers::CopySaver::default(),
@@ -1022,6 +1028,9 @@ impl Daemon {
             }
         }
         consider_instant(&mut best, self.next_expire);
+        if let Some(at) = self.battery_at {
+            consider_instant(&mut best, at + BATTERY_EVERY);
+        }
         if self.history_dirty {
             consider_instant(&mut best, self.history_dirty_since.map_or(now_i, |t| t + HISTORY_SAVE_DELAY));
         }
@@ -3204,6 +3213,14 @@ impl Daemon {
             self.expire();
             self.next_expire = Instant::now() + EXPIRE_EVERY;
         }
+        if self.battery_at.is_none_or(|a| now_i.duration_since(a) >= BATTERY_EVERY) {
+            self.battery_at = Some(now_i);
+            let next = crate::sys::host_battery();
+            if next != self.battery {
+                self.battery = next;
+                self.dirty = true;
+            }
+        }
         if self.history_dirty && self.history_dirty_since.is_some_and(|at| now_i.duration_since(at) >= HISTORY_SAVE_DELAY) {
             self.save_history();
         }
@@ -4092,6 +4109,7 @@ impl Daemon {
             machine: self.machine.clone(),
             serve: self.serve_view(),
             health: self.health.clone(),
+            battery: self.battery,
         }
     }
 

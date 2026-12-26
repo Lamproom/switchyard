@@ -581,7 +581,13 @@ Exactly one of `http`, `tcp`, `ping` and `cmd` says what is checked.
 from `act` (socket loss never fires a recovery), with `YARD_HEALTH_LEVEL`,
 `YARD_HEALTH_PREV`, `YARD_HEALTH_REASONS`, `YARD_HEALTH_KEYS` and
 `YARD_MACHINE`. When available, the compact Roundhouse lamp view is included as
-`health` on snapshots, `PeerView` and `MachineSummary`.
+`health` on snapshots, `PeerView` and `MachineSummary`. On Linux, when
+`/sys/class/power_supply` exposes a system battery (first `type=Battery` entry
+whose `scope` is not `Device`), it is sent as top-level `Snapshot.battery`
+(`{"percent": 0..=100, "charging": bool}`) and attached as
+`MachineSummary.health.battery` even without Roundhouse. `Snapshot.health` and
+`PeerView.health` stay Roundhouse-only, and both fields are absent when the
+host has no system battery.
 
 `yard probes` prints each probe with its lamp ("up since 09:12", "down since
 03:40: HTTP 502", "failing since 03:41, held behind proxy") and

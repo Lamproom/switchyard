@@ -433,6 +433,51 @@ pub fn pacman_tools() -> Vec<ShelfItem> {
     vec![]
 }
 
+/// Reads the first system battery (`type == "Battery"`, `scope != "Device"`)
+/// from a Linux `/sys/class/power_supply`-shaped directory.
+#[cfg(any(target_os = "linux", test))]
+pub fn read_battery_in(dir: &Path) -> Option<yard_core::model::HostBattery> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir).ok()?.filter_map(Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let Ok(kind) = std::fs::read_to_string(path.join("type")) else { continue };
+        if kind.trim() != "Battery" {
+            continue;
+        }
+        if let Ok(scope) = std::fs::read_to_string(path.join("scope")) {
+            if scope.trim() == "Device" {
+                continue;
+            }
+        }
+        let Ok(cap_raw) = std::fs::read_to_string(path.join("capacity")) else { continue };
+        let Ok(cap) = cap_raw.trim().parse::<u32>() else { continue };
+        let charging = std::fs::read_to_string(path.join("status")).is_ok_and(|s| s.trim() == "Charging");
+        return Some(yard_core::model::HostBattery { percent: cap.min(100) as u8, charging });
+    }
+    None
+}
+
+/// Reads this host's system battery when present.
+#[cfg(target_os = "linux")]
+pub fn host_battery() -> Option<yard_core::model::HostBattery> {
+    let dir = if yard_core::paths::isolated() {
+        std::env::var_os("SWITCHYARD_POWER_SUPPLY_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/sys/class/power_supply"))
+    } else {
+        PathBuf::from("/sys/class/power_supply")
+    };
+    read_battery_in(&dir)
+}
+
+// Host battery reads Linux /sys/class/power_supply only; macOS and Windows peers report none.
+#[cfg(not(target_os = "linux"))]
+pub fn host_battery() -> Option<yard_core::model::HostBattery> {
+    None
+}
+
 /// Finds a binary next to the running executable, then on PATH.
 pub fn sibling_binary(name: &str) -> PathBuf {
     let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
@@ -475,6 +520,54 @@ mod tests {
         std::fs::write(wt.join(".git"), format!("gitdir: {}\n", main.join(".git/worktrees/t3-8db853b5").display())).unwrap();
         assert_eq!(repo_name(&main), "kepler");
         assert_eq!(repo_name(&wt), "kepler");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn read_battery_filters_and_clamps() {
+        use yard_core::model::HostBattery;
+        let d = std::env::temp_dir().join(format!("yard-battery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(read_battery_in(&d), None);
+
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(read_battery_in(&d), None);
+
+        let write_ps = |name: &str, kind: &str, scope: Option<&str>, cap: Option<&str>, status: Option<&str>| {
+            let p = d.join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("type"), format!("{kind}\n")).unwrap();
+            if let Some(s) = scope {
+                std::fs::write(p.join("scope"), format!("{s}\n")).unwrap();
+            }
+            if let Some(c) = cap {
+                std::fs::write(p.join("capacity"), format!("{c}\n")).unwrap();
+            }
+            if let Some(st) = status {
+                std::fs::write(p.join("status"), format!("{st}\n")).unwrap();
+            }
+        };
+
+        // Mains and peripheral batteries are ignored.
+        write_ps("AC", "Mains", None, None, None);
+        write_ps("hidpp_battery_0", "Battery", Some("Device"), Some("45"), Some("Charging"));
+        assert_eq!(read_battery_in(&d), None);
+
+        // Missing or unparseable capacity skips to the next valid battery.
+        write_ps("BAT_BAD", "Battery", Some("System"), Some("not-a-num"), Some("Charging"));
+        write_ps("BAT_EMPTY", "Battery", None, None, Some("Charging"));
+        assert_eq!(read_battery_in(&d), None);
+
+        // Deterministic ordering picks BAT0 before BAT1 and clamps capacity to 100.
+        write_ps("BAT1", "Battery", Some("System"), Some("50"), Some("Discharging"));
+        write_ps("BAT0", "Battery", Some("System"), Some("105"), Some("Charging"));
+        assert_eq!(read_battery_in(&d), Some(HostBattery { percent: 100, charging: true }));
+
+        for st in ["Discharging", "Full", "Not charging"] {
+            std::fs::write(d.join("BAT0/status"), format!("{st}\n")).unwrap();
+            std::fs::write(d.join("BAT0/capacity"), "63\n").unwrap();
+            assert_eq!(read_battery_in(&d), Some(HostBattery { percent: 63, charging: false }), "{st}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }

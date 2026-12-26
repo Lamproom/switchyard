@@ -37,6 +37,7 @@ struct Sandbox {
     daemon: Option<Child>,
     /// A PATH of the test's own, for the daemon too.
     path: Option<String>,
+    env: Vec<(String, String)>,
 }
 
 #[cfg(windows)]
@@ -155,7 +156,7 @@ run = "{beat}"
             ),
         )
         .unwrap();
-        let mut sb = Sandbox { root, daemon: None, path: None };
+        let mut sb = Sandbox { root, daemon: None, path: None, env: vec![] };
         sb.start();
         sb
     }
@@ -173,6 +174,9 @@ run = "{beat}"
             .env("SWITCHYARD_RUNTIME_DIR", self.root.join("run"));
         if let Some(p) = &self.path {
             c.env("PATH", p);
+        }
+        for (k, v) in &self.env {
+            c.env(k, v);
         }
         c
     }
@@ -2098,7 +2102,7 @@ fn a_client_says_when_the_daemon_is_of_another_version() {
     ] {
         let root = std::env::temp_dir().join(format!("yard-e2e-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let sb = Sandbox { root: root.clone(), daemon: None, path: None };
+        let sb = Sandbox { root: root.clone(), daemon: None, path: None, env: vec![] };
         let t = fake_daemon(&root, reply);
         let o = sb.cmd().args(["ls", "--json"]).output().unwrap();
         assert!(o.status.success(), "{o:?}");
@@ -3163,4 +3167,86 @@ fn an_exec_from_a_repo_with_remote_runs_on_a_peer() {
     unsafe {
         assert_ne!(libc::kill(build_pid, 0), 0, "image build process {build_pid} survived stop");
     }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn peer_exposes_host_battery_in_peers_json() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut deck = Sandbox::new("bat-deck");
+    let mut nobat = Sandbox::new("bat-none");
+    let mut a = Sandbox::new("bat-host");
+    deck.stop_daemon();
+    nobat.stop_daemon();
+    a.stop_daemon();
+
+    let deck_ps = deck.root.join("power_supply");
+    let nobat_ps = nobat.root.join("power_supply");
+    std::fs::create_dir_all(deck_ps.join("AC")).unwrap();
+    std::fs::write(deck_ps.join("AC/type"), "Mains\n").unwrap();
+    std::fs::create_dir_all(deck_ps.join("hidpp_battery_0")).unwrap();
+    std::fs::write(deck_ps.join("hidpp_battery_0/type"), "Battery\n").unwrap();
+    std::fs::write(deck_ps.join("hidpp_battery_0/scope"), "Device\n").unwrap();
+    std::fs::write(deck_ps.join("hidpp_battery_0/capacity"), "15\n").unwrap();
+    std::fs::write(deck_ps.join("hidpp_battery_0/status"), "Discharging\n").unwrap();
+    std::fs::create_dir_all(deck_ps.join("BAT0")).unwrap();
+    std::fs::write(deck_ps.join("BAT0/type"), "Battery\n").unwrap();
+    std::fs::write(deck_ps.join("BAT0/scope"), "System\n").unwrap();
+    std::fs::write(deck_ps.join("BAT0/capacity"), "82\n").unwrap();
+    std::fs::write(deck_ps.join("BAT0/status"), "Charging\n").unwrap();
+    std::fs::create_dir_all(&nobat_ps).unwrap();
+
+    deck.env.push(("SWITCHYARD_POWER_SUPPLY_DIR".into(), deck_ps.to_string_lossy().into()));
+    nobat.env.push(("SWITCHYARD_POWER_SUPPLY_DIR".into(), nobat_ps.to_string_lossy().into()));
+    deck.start();
+    nobat.start();
+
+    let write_fake_ssh = |name: &str, peer: &Sandbox| -> PathBuf {
+        let p = a.root.join(format!("fake-ssh-{name}"));
+        std::fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\nshift\nexport SWITCHYARD_CONFIG_DIR='{}' SWITCHYARD_STATE_DIR='{}' SWITCHYARD_RUNTIME_DIR='{}'\nexec sh -c \"$1\"\n",
+                peer.root.join("config").display(),
+                peer.root.join("state").display(),
+                peer.root.join("run").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    let ssh_deck = write_fake_ssh("deck", &deck);
+    let ssh_nobat = write_fake_ssh("nobat", &nobat);
+
+    let cfg = a.root.join("config/config.toml");
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str(&format!(
+        "\n[[peer]]\nname = \"deck\"\nssh = [{}]\nhost = \"deck.example\"\nyard = {}\n\n[[peer]]\nname = \"nobat\"\nssh = [{}]\nhost = \"nobat.example\"\nyard = {}\n",
+        toml_str(&ssh_deck.to_string_lossy()),
+        toml_str(YARD),
+        toml_str(&ssh_nobat.to_string_lossy()),
+        toml_str(YARD),
+    ));
+    std::fs::write(&cfg, text).unwrap();
+    a.start();
+
+    let peers = |a: &Sandbox| -> Vec<Value> {
+        let o = a.cmd().args(["peers", "--json"]).output().unwrap();
+        serde_json::from_slice::<Value>(&o.stdout).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
+    };
+    until("both peers linked", 20, || {
+        let ps = peers(&a);
+        ps.len() == 2 && ps.iter().all(|p| p["state"] == "up" && p.get("summary").is_some_and(|s| !s.is_null()))
+    });
+
+    let ps = peers(&a);
+    let d = ps.iter().find(|p| p["name"] == "deck").unwrap();
+    assert_eq!(d["summary"]["health"]["battery"], serde_json::json!({ "percent": 82, "charging": true }), "{d}");
+    assert!(d.get("health").is_none_or(Value::is_null), "PeerView.health must stay absent without Roundhouse: {d}");
+
+    let n = ps.iter().find(|p| p["name"] == "nobat").unwrap();
+    assert!(n["summary"].get("health").is_none_or(Value::is_null), "{n}");
+    assert!(n.get("health").is_none_or(Value::is_null), "{n}");
 }

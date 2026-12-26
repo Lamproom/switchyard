@@ -123,7 +123,9 @@ pub struct MachineSummary {
     /// Probes going down and up again, newest first: the last
     /// [`CHANGE_SECS`], at most [`CHANGES`].
     pub probe_changes: Vec<ProbeChange>,
-    /// Compact Roundhouse lamp view (`View`), when Roundhouse is running there.
+    /// Compact Roundhouse lamp view (`View`) when Roundhouse is running there,
+    /// and/or host `battery` (`{"percent": 0..=100, "charging": bool}`) on
+    /// Linux. Its presence alone does not mean Roundhouse is running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<serde_json::Value>,
 }
@@ -384,13 +386,29 @@ pub struct ProbeCounts {
     pub held: usize,
 }
 
+/// Returns `health` with `battery` attached under `"battery"` when present.
+/// Keeps `health` untouched when `battery` is `None`.
+pub fn health_with_battery(health: Option<&serde_json::Value>, battery: Option<crate::model::HostBattery>) -> Option<serde_json::Value> {
+    let Some(b) = battery else { return health.cloned() };
+    let bat = serde_json::json!({ "percent": b.percent, "charging": b.charging });
+    match health {
+        Some(serde_json::Value::Object(map)) => {
+            let mut out = map.clone();
+            out.insert("battery".into(), bat);
+            Some(serde_json::Value::Object(out))
+        }
+        Some(other) => Some(other.clone()),
+        None => Some(serde_json::json!({ "battery": bat })),
+    }
+}
+
 impl MachineSummary {
     pub fn of(snap: &Snapshot, name: &str) -> MachineSummary {
         let mut m = MachineSummary {
             name: name.to_string(),
             now: snap.now,
             tasks: snap.tasks.len(),
-            health: snap.health.clone(),
+            health: health_with_battery(snap.health.as_ref(), snap.battery),
             ..Default::default()
         };
         let item =
@@ -710,5 +728,22 @@ mod tests {
         assert!(v["jobs"][1]["schedule"].is_null() && v["jobs"][1]["last"]["exit"].is_null(), "{v}");
         assert!(v["probe_list"][0]["hours"][0]["worst"].is_null() && v["probe_list"][1]["after"].is_null(), "{v}");
         assert!(m.without_lists().jobs.is_empty());
+    }
+
+    #[test]
+    fn health_merges_battery_without_dropping_roundhouse() {
+        use crate::model::HostBattery;
+        let bat = HostBattery { percent: 82, charging: true };
+        let rh = serde_json::json!({ "lamp": { "level": "ok" } });
+
+        assert_eq!(health_with_battery(None, None), None);
+        assert_eq!(health_with_battery(Some(&rh), None), Some(rh.clone()));
+        assert_eq!(health_with_battery(None, Some(bat)), Some(serde_json::json!({ "battery": { "percent": 82, "charging": true } })));
+        assert_eq!(
+            health_with_battery(Some(&rh), Some(bat)),
+            Some(serde_json::json!({ "lamp": { "level": "ok" }, "battery": { "percent": 82, "charging": true } }))
+        );
+        let snap = Snapshot { battery: Some(bat), ..Default::default() };
+        assert_eq!(MachineSummary::of(&snap, "deck").health, Some(serde_json::json!({ "battery": { "percent": 82, "charging": true } })));
     }
 }
