@@ -2,22 +2,22 @@
 class Switchyard < Formula
   desc "A dispatch board for the scripts you keep writing"
   homepage "https://github.com/Lamproom/switchyard"
-  version "0.12.1"
+  version "0.13.0"
   license "MIT"
 
   on_macos do
-    url "https://github.com/Lamproom/switchyard/archive/refs/tags/v0.12.1.tar.gz"
-    sha256 "096d4457bbaefa8dc3744e638c2390e036fd51aa7a307cc0e911ac2554372fd2"
+    url "https://github.com/Lamproom/switchyard/archive/refs/tags/v0.13.0.tar.gz"
+    sha256 "be2b542c6bd6de1d07ce4c4846685fa725bce5254a3984c233e666cf759a1379"
     depends_on "rust" => :build
   end
 
   on_linux do
     if Hardware::CPU.intel?
-      url "https://github.com/Lamproom/switchyard/releases/download/v0.12.1/switchyard-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "376b8186d06dcc856d53d6e7c9106cf30b417c03698a0dfdf5aa36e8fffb7a21"
+      url "https://github.com/Lamproom/switchyard/releases/download/v0.13.0/switchyard-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "92bf50f4f60a84567ba10a84a527fe3bab075c068e17435359adce5c14fab5ae"
     else
-      url "https://github.com/Lamproom/switchyard/archive/refs/tags/v0.12.1.tar.gz"
-      sha256 "096d4457bbaefa8dc3744e638c2390e036fd51aa7a307cc0e911ac2554372fd2"
+      url "https://github.com/Lamproom/switchyard/archive/refs/tags/v0.13.0.tar.gz"
+      sha256 "be2b542c6bd6de1d07ce4c4846685fa725bce5254a3984c233e666cf759a1379"
       depends_on "rust" => :build
     end
   end
