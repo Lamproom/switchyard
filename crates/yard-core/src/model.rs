@@ -720,9 +720,21 @@ pub struct PlaceView {
     pub cores_used: f32,
     pub mem: Option<u64>,
     pub mem_used: u64,
-    /// The memory caps its jobs asked for together: what it is counted full
-    /// by.
+    /// The memory caps its jobs asked for together.
     pub mem_asked: u64,
+    /// What its jobs may come to use together by the place's own rules (each
+    /// at its usual cores, or what it uses now when that is more; its memory
+    /// at twice its most, never past its cap): what it judges its room by,
+    /// so a machine sending it a job judges the same. None from a Switchyard
+    /// before 0.13.1, which judged by `cores_used` and `mem_asked`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cores_load: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_load: Option<u64>,
+    /// A job there is too new to judge (no record, not yet `SETTLE_SECS`
+    /// old): it takes nothing more until it is.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unjudged: bool,
     /// Each job's memory, by task: what it asked for against what it uses.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub job_mem: BTreeMap<String, JobMem>,

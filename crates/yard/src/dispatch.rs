@@ -32,6 +32,12 @@ const LOST_AFTER: Duration = Duration::from_secs(24 * 3600);
 const STOP_REACH: Duration = Duration::from_secs(30);
 /// How often a run there is asked after while its log is quiet.
 const POLL: Duration = Duration::from_millis(500);
+/// How long a place may keep a job queued, judging itself full, before a
+/// job with another lane is taken back from it for that lane.
+pub(crate) const HELD_AFTER: Duration = Duration::from_secs(120);
+/// How the reason a run was taken back from its place starts: the daemon
+/// counts that place full a while, not down.
+pub(crate) const HELD: &str = "kept it queued";
 /// How long an answer may take: a big tree is linked file by file.
 const ANSWER: Duration = Duration::from_secs(300);
 
@@ -56,6 +62,9 @@ enum Stop {
     Code(i32),
     /// Stopped from the board or the CLI.
     Stopped,
+    /// The place kept it queued and gave it back: nothing ran, the run goes
+    /// to its next lane.
+    Held(String),
 }
 
 /// One attended link to the place's peer.
@@ -255,7 +264,11 @@ pub fn run(spec: &RunSpec, r: &RemoteSpec, path: &str) -> Result<i32> {
     };
     let down = |log: &mut File, why: &str, again: bool| -> Result<i32> {
         let _ = std::fs::remove_file(&state_file);
-        writeln!(log, "switchyard: {} {}: {why}", r.place, if again { "down" } else { "lost" })?;
+        if why.starts_with(HELD) {
+            writeln!(log, "switchyard: {} {why}, taken back for the next lane", r.place)?;
+        } else {
+            writeln!(log, "switchyard: {} {}: {why}", r.place, if again { "down" } else { "lost" })?;
+        }
         log.flush()?;
         Ok(crate::runner::finish(spec, path, "build", if again { 0 } else { 1 }, false, Some((why, again))))
     };
@@ -277,7 +290,7 @@ pub fn run(spec: &RunSpec, r: &RemoteSpec, path: &str) -> Result<i32> {
                     save(&state);
                     run
                 }
-                Err(Stop::Down(why)) => return down(&mut log, &why, true),
+                Err(Stop::Down(why) | Stop::Held(why)) => return down(&mut log, &why, true),
                 Err(Stop::Code(c)) => return end(&mut log, c, false, 1),
                 Err(Stop::Stopped) => return end(&mut log, 143, false, 1),
             }
@@ -288,6 +301,7 @@ pub fn run(spec: &RunSpec, r: &RemoteSpec, path: &str) -> Result<i32> {
     let (mut code, oom) = match follow(r, run, &mut reach, &mut log, &stop, &mut state, &save, &progress) {
         Ok(x) => x,
         Err(Stop::Down(why)) => return down(&mut log, &why, false),
+        Err(Stop::Held(why)) => return down(&mut log, &why, true),
         Err(Stop::Code(c)) => (c, false),
         Err(Stop::Stopped) => return end(&mut log, 143, false, 3),
     };
@@ -467,6 +481,9 @@ fn follow(
     let mut asked_stop = false;
     let mut said: Option<String> = None;
     let mut saved = Instant::now();
+    // Since when the place keeps it queued, and whether it was asked back.
+    let mut queued: Option<Instant> = None;
+    let mut asked_back = false;
     loop {
         if stop.exists() && !asked_stop {
             match reach.ask(&Request::StopRun { run }, Duration::from_secs(30)) {
@@ -508,6 +525,29 @@ fn follow(
                 let _ = writeln!(log, "switchyard: on {}: {m}", r.place);
             }
             said = p.message.clone();
+        }
+        // A place that keeps it queued while it has another lane gives it
+        // back, once: the place judged itself full after this machine judged
+        // it had room. One that started it meanwhile, or that is too old to
+        // be asked, keeps it.
+        if p.end.is_none() && matches!(p.phase.as_str(), "queued" | "waiting") {
+            let since = *queued.get_or_insert_with(Instant::now);
+            if r.recall && !asked_back && !asked_stop && since.elapsed() >= HELD_AFTER {
+                asked_back = true;
+                match reach.ask(&Request::Unqueue { run }, Duration::from_secs(30)) {
+                    Ok(a) if a.ok => {
+                        let mins = (since.elapsed().as_secs_f64() / 60.0).round().max(1.0);
+                        return Err(Stop::Held(format!("{HELD} for {mins} min, full by its own count")));
+                    }
+                    Ok(_) => {}
+                    Err(why) => {
+                        reach.lost(why, log, stop)?;
+                        continue;
+                    }
+                }
+            }
+        } else {
+            queued = None;
         }
         let _ = log.flush();
         if saved.elapsed() > Duration::from_secs(5) {

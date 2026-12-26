@@ -17,6 +17,8 @@ use yard_core::model::{JobMem, PlaceView, ServedFrom};
 
 /// How long a place that could not be reached is skipped.
 const DOWN_SECS: f64 = 60.0;
+/// How long a place that gave a held job back counts as full.
+const HELD_SECS: f64 = 180.0;
 /// How often a place with jobs is asked how busy they are.
 const POLL_EVERY: Duration = Duration::from_secs(5);
 /// Polls in a row a place that is up may miss and stay up. One blip (broker
@@ -66,6 +68,9 @@ pub struct PlaceState {
     downs: Vec<(f64, f64)>,
     /// Polls missed in a row since it was last reached.
     missed: u8,
+    /// Until when it counts as full: it kept a job of this machine's queued
+    /// after this machine judged it had room, and gave it back.
+    full_until: f64,
 }
 
 /// Whether a missed poll leaves a place up: only one that is up, and only
@@ -110,7 +115,7 @@ enum Check {
 }
 
 /// Whether a lane can take a job now.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Room {
     Go,
     Full,
@@ -216,6 +221,35 @@ pub enum Pick {
 /// half of what Docker has.
 fn capacity(p: &ServeConfig, probe: &Probe) -> (f32, u64) {
     (p.cores.unwrap_or((probe.cpus / 2.0).max(1.0)), p.mem_bytes().unwrap_or(probe.mem / 2))
+}
+
+/// Whether a place offering `cores` and `mem` has room for a job that
+/// usually uses `head_cores` and asks for `head_mem`, beside jobs that may
+/// come to use `load` cores (None: one is too new to judge) and `used`
+/// memory. The one rule the place judges its served lane by and a machine
+/// sending it a job judges it by, so a job sent is one the place takes.
+fn fits(cores: Option<f32>, mem: Option<u64>, load: Option<f32>, used: u64, head_cores: f32, head_mem: u64) -> Room {
+    match (cores, load) {
+        (_, None) => return Room::Full,
+        (Some(c), Some(l)) if l + head_cores > c => return Room::Full,
+        _ => {}
+    }
+    match mem {
+        Some(m) if used.saturating_add(head_mem) > m => Room::Full,
+        _ => Room::Go,
+    }
+}
+
+/// What a place's jobs may come to use together as it judges them, with
+/// this machine's that it has not shown yet (None: one has no record).
+fn place_load(v: &PlaceView, unseen_cores: Option<f32>, unseen_mem: u64) -> (Option<f32>, u64) {
+    let (load, used) = match v.cores_load {
+        Some(l) => (Some(l), v.mem_load.unwrap_or(v.mem_asked)),
+        None if v.unjudged => (None, v.mem_asked),
+        // A Switchyard before 0.13.1 says only what its jobs use now.
+        None => (Some(v.cores_used), v.mem_asked),
+    };
+    (load.zip(unseen_cores).map(|(a, b)| a + b), used.saturating_add(unseen_mem))
 }
 
 impl Daemon {
@@ -369,6 +403,10 @@ impl Daemon {
                 return Room::Down(reason.clone());
             }
         }
+        // It gave back a job it kept queued a moment ago.
+        if self.pstate.get(name).is_some_and(|s| now() < s.full_until) {
+            return Room::Full;
+        }
         let Some(peer) = self.peers.iter().find(|q| q.cfg.name == cfg.peer_name()) else {
             return Room::Down(format!("no peer {}", cfg.peer_name()));
         };
@@ -409,20 +447,24 @@ impl Daemon {
                 _ => Room::Go,
             };
         }
-        let typical = |id: &str| self.history.typical_cores(&self.stats_of(id)).unwrap_or(0.0);
-        if let Some(cores) = v.cores {
-            let load = v.cores_used + unseen.iter().map(|j| typical(j)).sum::<f32>() + typical(&head.id);
-            if load > cores {
-                return Room::Full;
-            }
-        }
-        if let Some(mem) = v.mem {
-            let asked = v.mem_asked + unseen.iter().map(|j| self.line_mem(j).0).sum::<u64>();
-            if asked.saturating_add(self.mem_ask(head).0.min(mem)) > mem {
-                return Room::Full;
-            }
-        }
-        Room::Go
+        // Its jobs as it judges them, and this machine's unseen ones as the
+        // place will once they show: a job too new to judge there takes the
+        // place's room until it is, so one with no record here does too.
+        let typical = |id: &str| self.history.typical_cores(&self.stats_of(id));
+        let unseen_cores = unseen.iter().map(|j| typical(j)).sum::<Option<f32>>();
+        let unseen_mem = unseen.iter().map(|j| self.line_mem(j).0).sum::<u64>();
+        let (load, used) = place_load(&v, unseen_cores, unseen_mem);
+        let ask = self.mem_ask(head).0;
+        fits(v.cores, v.mem, load, used, typical(&head.id).unwrap_or(0.0), v.mem.map_or(ask, |m| ask.min(m)))
+    }
+
+    /// What the served lane's jobs may come to use together, by the line's
+    /// own rules: their cores (None while one is too new to judge) and
+    /// memory. What it judges its room by and tells the machines that send
+    /// it jobs.
+    fn served_load(&self, jobs: &[String]) -> (Option<f32>, u64) {
+        let cores = jobs.iter().map(|j| self.line_load(j)).sum::<Option<f32>>();
+        (cores, jobs.iter().map(|j| self.line_mem(j).0).sum())
     }
 
     /// Whether the served lane can take `head` now, by the line's own rules:
@@ -449,24 +491,9 @@ impl Daemon {
             return Room::Go;
         }
         let (cores, mem) = capacity(&cfg, &probe);
-        let mut load = 0.0;
-        for j in &jobs {
-            match self.line_load(j) {
-                Some(l) => load += l,
-                None => return Room::Full,
-            }
-        }
-        if load + self.history.typical_cores(&self.stats_of(&head.id)).unwrap_or(0.0) > cores {
-            return Room::Full;
-        }
-        // Each job counts at what it may come to use, which is never past
-        // its cap: the head at its whole request.
-        let used: u64 = jobs.iter().map(|j| self.line_mem(j).0).sum();
-        let cap = self.mem_ask(head).0.min(mem);
-        if used.saturating_add(cap) > mem {
-            return Room::Full;
-        }
-        Room::Go
+        let (load, used) = self.served_load(&jobs);
+        let head_cores = self.history.typical_cores(&self.stats_of(&head.id)).unwrap_or(0.0);
+        fits(Some(cores), Some(mem), load, used, head_cores, self.mem_ask(head).0.min(mem))
     }
 
     /// Asks this machine's Docker what it has for the served lane, off the
@@ -555,8 +582,18 @@ impl Daemon {
         self.dirty = true;
     }
 
-    /// A run whose place could not be reached before anything of it ran goes
-    /// back to the head of the queue, for the next lane.
+    /// A place kept a job queued past `HELD_AFTER` and gave it back: it
+    /// counts as full for a while, so the job and the ones after it go to
+    /// their next lane instead of back to it.
+    pub(super) fn mark_held(&mut self, name: &str, why: &str) {
+        eprintln!("switchyard: place {name} {why}: counted full for {HELD_SECS:.0}s");
+        self.pstate.entry(name.to_string()).or_default().full_until = now() + HELD_SECS;
+        self.dirty = true;
+    }
+
+    /// A run whose place could not be reached before anything of it ran, or
+    /// that it gave back, goes back to the head of the queue, for the next
+    /// lane.
     pub(super) fn requeue(&mut self, rec: RunRec, place: &str, why: &str) {
         let task = rec.task.clone();
         self.release_mainline(&task);
@@ -565,10 +602,11 @@ impl Daemon {
         let m = r.meta.take().unwrap_or_default();
         r.clear_live();
         let mut tried = m.tried.clone();
-        tried.push(format!("{place} down ({why})"));
+        let said = if why.starts_with(crate::dispatch::HELD) { format!("{place} full ({why})") } else { format!("{place} down ({why})") };
+        tried.push(said.clone());
         r.requested = Some(m.requested);
         r.set(Phase::Queued);
-        r.note = Some(format!("{place} down ({why})"));
+        r.note = Some(said);
         r.pending = Some(Pending {
             run: Some(rec.id),
             followed: m.followed,
@@ -696,6 +734,7 @@ impl Daemon {
         };
         let cap = probe.as_ref().map(|pr| capacity(p, pr));
         let job_mem = self.job_mem(&jobs);
+        let (cores_load, mem_load) = self.served_load(&jobs);
         let from = jobs
             .iter()
             .filter_map(|j| {
@@ -722,6 +761,9 @@ impl Daemon {
             mem: cap.map(|c| c.1).or(p.mem_bytes()),
             mem_used: usage(&|u| u.1 as f64) as u64,
             mem_asked: job_mem.values().map(|m| m.asked).sum(),
+            cores_load,
+            mem_load: Some(mem_load),
+            unjudged: cores_load.is_none(),
             job_mem,
             volumes: p.volumes.keys().cloned().collect(),
             gpu: p.gpu.clone(),
@@ -781,6 +823,9 @@ impl Daemon {
             mem: theirs.and_then(|v| v.mem),
             mem_used: theirs.map(|v| v.mem_used).unwrap_or(0),
             mem_asked: theirs.map(|v| v.mem_asked).unwrap_or_else(|| job_mem.values().map(|m| m.asked).sum()),
+            cores_load: theirs.and_then(|v| v.cores_load),
+            mem_load: theirs.and_then(|v| v.mem_load),
+            unjudged: theirs.is_some_and(|v| v.unjudged),
             job_mem,
             jobs,
             volumes: theirs.map(|v| v.volumes.clone()).unwrap_or_default(),
@@ -842,6 +887,7 @@ impl Daemon {
         spec.cache_key = if pl.remote.caches.is_empty() { String::new() } else { crate::dispatch::cache_key(&pl.root) };
         spec.volumes = pl.remote.volumes.iter().map(|v| (v.clone(), String::new())).collect();
         spec.mem = self.mem_ask(def).0.min(mem);
+        spec.recall = pl.lanes.iter().any(|l| l != place);
         spec.peer = Some(PeerDial {
             name: peer.cfg.name.clone(),
             attended: peer.cfg.attended.clone()?,
@@ -919,6 +965,48 @@ mod tests {
             matches!(p, Pick::Go(ref l, Some(ref n)) if l == "rime" && n == "rime too small (4 cores), hoarfrost down (EOF), running on rime"),
             "{p:?}"
         );
+    }
+
+    #[test]
+    fn a_place_and_its_sender_judge_its_room_alike() {
+        // 2026-12-25: hoarfrost (14 cores) ran a picture-disc farm that usually
+        // fills 12 cores but used 1 just then. The desktop counted the farm
+        // at the 1 core docker stats showed, so a 13-core pre-push fit and
+        // was sent; hoarfrost counted the farm at its usual 12 and kept the
+        // pre-push queued for over an hour.
+        const G: u64 = 1 << 30;
+        let place = fits(Some(14.0), Some(48 * G), Some(12.0), 24 * G, 13.0, 2 * G);
+        assert_eq!(place, Room::Full);
+        let mut v = PlaceView {
+            cores: Some(14.0),
+            mem: Some(48 * G),
+            cores_used: 1.0,
+            mem_asked: 24 * G,
+            cores_load: Some(12.0),
+            mem_load: Some(22 * G),
+            jobs: vec!["exec.picture-disc.rm-pd-farm".into()],
+            ..Default::default()
+        };
+        let (load, used) = place_load(&v, Some(0.0), 0);
+        assert_eq!(fits(v.cores, v.mem, load, used, 13.0, 2 * G), place);
+        // Room for a lighter job on both sides.
+        assert_eq!(fits(v.cores, v.mem, load, used, 2.0, 2 * G), Room::Go);
+        // A job of this machine's it has not shown yet counts as well, and
+        // one with no record leaves no room, as it does there.
+        let (load, used) = place_load(&v, Some(0.5), 2 * G);
+        assert_eq!(fits(v.cores, v.mem, load, used, 1.0, 2 * G), Room::Go);
+        assert_eq!(fits(v.cores, v.mem, load, used, 1.0, 25 * G), Room::Full, "22 + 2 + 25 GB is past 48");
+        let (load, _) = place_load(&v, None, 0);
+        assert_eq!(load, None);
+        // A job there too new to judge: no room there, none here either.
+        v.cores_load = None;
+        v.unjudged = true;
+        let (load, used) = place_load(&v, Some(0.0), 0);
+        assert_eq!(fits(v.cores, v.mem, load, used, 1.0, G), Room::Full);
+        // An older place says only what its jobs use now.
+        v.unjudged = false;
+        let (load, used) = place_load(&v, Some(0.0), 0);
+        assert_eq!((load, used), (Some(1.0), 24 * G));
     }
 
     #[test]

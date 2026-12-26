@@ -87,6 +87,9 @@ pub struct RemoteSpec {
     pub gpu: bool,
     /// Marks the containers this daemon started.
     pub owner: String,
+    /// The job has another lane to go to: one the place keeps queued past
+    /// [`crate::dispatch::HELD_AFTER`] is taken back for it.
+    pub recall: bool,
 }
 
 /// How the machine that asks reaches the place: its peer's attended link.

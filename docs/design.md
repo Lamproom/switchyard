@@ -1114,7 +1114,29 @@ is open anyway: the place's own view of its `served` lane (`serve` in the
 snapshot), with every job there whoever sent it, their cores (from `docker
 stats`, which the place polls every 5 seconds while it has jobs) and
 memory, its volumes and gpu. Jobs of this machine's that the place has not
-shown yet count as well. Nothing is polled over SSH. A place whose peer is
+shown yet count as well. Nothing is polled over SSH.
+
+The place and the machine sending it a job judge its room by the same
+rule, so a job sent is one the place takes. The place counts each job at
+what it may come to use (its usual cores, or what it uses now when that is
+more), and says what that comes to in its snapshot (`cores_load`,
+`mem_load`, and `unjudged` while a job there is too new to judge); the
+sender adds its unseen jobs and the head to those numbers, not to the cores
+`docker stats` shows. Until 0.13.1 the sender counted what the jobs used
+that moment: a farm that usually fills 12 of hoarfrost's 14 cores was using
+1, so a 13-core check was sent, and hoarfrost, counting the farm at 12, kept
+it queued for over an hour. A place that answers without these numbers (an
+older Switchyard) is judged by what its jobs use now.
+
+Should they still disagree (the head's usual cores come from each machine's
+own History), a place keeps a job queued at most two minutes when the job
+has another lane: the sender takes it back (`unqueue`, which removes it only
+if it has not started), counts that place full for three minutes, and puts
+the job at the head of the queue for its next lane. Its log says
+"switchyard: hoarfrost kept it queued for 2 min, full by its own count,
+taken back for the next lane", and `yard exec` says `yard: hoarfrost full,
+running here`. A job whose only lane is that place
+waits there as before. A place whose peer is
 connecting waits; one whose peer is down, or whose own Docker is down, or
 that lacks a volume or gpu the job needs, is skipped with the reason. A
 place with no jobs still turns down one whose busiest recent run used more

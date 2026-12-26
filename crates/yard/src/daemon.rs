@@ -1205,6 +1205,11 @@ impl Daemon {
                 Some(id) => self.stop(&id),
                 None => Reply::msg(format!("run {run} is not going")),
             },
+            Request::Unqueue { run } => match self.task_of(run) {
+                Some(id) if matches!(self.rt(&id).phase, Phase::Queued | Phase::Waiting) => self.stop(&id),
+                Some(_) => Reply::err(format!("run {run} started")),
+                None => Reply::err(format!("run {run} is not going")),
+            },
             Request::Follow { run } => {
                 self.follow(run, stream, conn);
                 return;
@@ -2365,7 +2370,11 @@ impl Daemon {
             self.served_oom.insert(run);
         }
         if let (Some(place), Some((why, again))) = (rec.place.clone(), down) {
-            self.mark_down(&place, &why);
+            if why.starts_with(crate::dispatch::HELD) {
+                self.mark_held(&place, &why);
+            } else {
+                self.mark_down(&place, &why);
+            }
             if again && !rec.stopping {
                 self.requeue(rec, &place, &why);
                 self.dirty = true;

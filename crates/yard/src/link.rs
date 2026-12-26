@@ -39,6 +39,7 @@ pub fn allowed(req: &Request, attended: bool) -> Result<(), String> {
             | Request::RunAt { .. }
             | Request::Stop { .. }
             | Request::StopRun { .. }
+            | Request::Unqueue { .. }
             | Request::Ack { .. }
             | Request::ServeExec { .. }
             | Request::ServePoll { .. }

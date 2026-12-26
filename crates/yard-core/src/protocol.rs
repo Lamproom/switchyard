@@ -105,6 +105,12 @@ pub enum Request {
     StopRun {
         run: u64,
     },
+    /// Takes a run off the queue if it is still waiting there, and answers
+    /// an error when it started: a place's sender taking back a job the
+    /// place kept queued, to run it on another lane.
+    Unqueue {
+        run: u64,
+    },
     /// Follows one run: the connection stays open and carries a [`RunEvent`]
     /// line now, one each time the run's state changes, and a last one when it
     /// ended. A run that already ended is answered from the history.
