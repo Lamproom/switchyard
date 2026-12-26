@@ -18,6 +18,7 @@ mod stage;
 mod supervise;
 mod sys;
 mod timers;
+mod watch;
 
 use anyhow::Result;
 

@@ -192,7 +192,9 @@ pub struct Board {
     log_guard: Cell<Guard>,
     /// When the newest failure that opened by itself failed.
     failure_shown: Cell<f64>,
-    last_slow: Cell<Option<Instant>>,
+    dirty_render: Cell<bool>,
+    anim_timer: RefCell<Option<glib::SourceId>>,
+    in_anim: Cell<bool>,
     connected: Cell<bool>,
 }
 
@@ -379,7 +381,9 @@ impl Board {
             press: RefCell::new(None),
             log_guard: Cell::new(Guard::default()),
             failure_shown: Cell::new(0.0),
-            last_slow: Cell::new(None),
+            dirty_render: Cell::new(false),
+            anim_timer: RefCell::new(None),
+            in_anim: Cell::new(false),
             connected: Cell::new(false),
         });
         b.wire();
@@ -402,7 +406,17 @@ impl Board {
                 b.inspect_action(a);
             }
         });
+        let w = Rc::downgrade(&b);
+        b.inspect.connect_hold(move || {
+            if let Some(b) = w.upgrade() {
+                b.ensure_anim_timer();
+            }
+        });
         b
+    }
+
+    pub fn open_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.drawer.open_flag()
     }
 
     fn wire(self: &Rc<Self>) {
@@ -411,15 +425,17 @@ impl Board {
         let w = Rc::downgrade(self);
         self.drawer.on_close(move |_| {
             if let Some(b) = w.upgrade() {
+                b.stop_anim_timer();
                 b.let_go();
                 b.close_menu();
             }
         });
-        // Clocks, pulses, holds and the log's follow, only while open.
+        // Clocks and the log's follow, only while open; the 16ms animation
+        // timer runs only while something actually moves or is held.
         let w = Rc::downgrade(self);
-        self.drawer.every(Duration::from_millis(16), move || {
+        self.drawer.every(Duration::from_millis(500), move || {
             if let Some(b) = w.upgrade() {
-                b.frame();
+                b.slow_tick();
             }
         });
         // The daemon hears whether the board is open, again after it restarts.
@@ -620,24 +636,48 @@ impl Board {
         CLOCK_SKEW.with(|c| c.set(s.now - now()));
         // Other machines' tiles after this one's.
         let s = grid::swarm(s);
-        let notice = yard_core::protocol::mismatch(s.version, "the board").map(|m| capitalize(&m) + ".");
-        self.notice.set_standing(notice.as_deref().map(|n| (n, Tone::Error)));
         let geometry_changed = self.snap.borrow().as_ref().is_none_or(|o| o.board != s.board);
         if geometry_changed {
             self.drawer.set_geometry(s.board.width as f64, s.board.max_height, s.board.gap as f64);
             bar_anchor::look::set_font(s.board.font.as_deref());
         }
-        // Drop tiles for tasks that no longer exist.
-        {
-            let ids: Vec<&str> = s.tasks.iter().map(|t| t.id.as_str()).collect();
-            self.tiles.borrow_mut().retain(|k, _| ids.contains(&k.as_str()));
+        *self.snap.borrow_mut() = Some(s);
+        if !self.drawer.is_open() {
+            self.dirty_render.set(true);
+            return;
         }
-        let rev = s.history_rev;
-        let irev = s.inspection.as_ref().map(|i| i.rev);
-        if s.inspection.is_none() && *self.mode.borrow() == Mode::Inspection {
+        self.sync_snapshot_state();
+        self.sync_revs();
+        // What a finger is holding may have failed, or gone, meanwhile.
+        let gone = self.hold.borrow().as_ref().is_some_and(|h| h.row.is_none() && !self.task(&h.id).is_some_and(|v| needs_hold(&v)));
+        if gone {
+            self.let_go();
+        }
+        self.render(false);
+        self.ensure_anim_timer();
+    }
+
+    fn sync_snapshot_state(&self) {
+        let (notice, ids, inspection_gone) = {
+            let snap = self.snap.borrow();
+            let Some(s) = snap.as_ref() else { return };
+            let notice = yard_core::protocol::mismatch(s.version, "the board").map(|m| capitalize(&m) + ".");
+            let ids: Vec<String> = s.tasks.iter().map(|t| t.id.clone()).collect();
+            (notice, ids, s.inspection.is_none())
+        };
+        self.notice.set_standing(notice.as_deref().map(|n| (n, Tone::Error)));
+        self.tiles.borrow_mut().retain(|k, _| ids.iter().any(|id| id == k));
+        if inspection_gone && *self.mode.borrow() == Mode::Inspection {
             self.set_mode(Mode::Grid);
         }
-        *self.snap.borrow_mut() = Some(s);
+    }
+
+    fn sync_revs(&self) {
+        let (rev, irev) = {
+            let snap = self.snap.borrow();
+            let Some(s) = snap.as_ref() else { return };
+            (s.history_rev, s.inspection.as_ref().map(|i| i.rev))
+        };
         if let Some(irev) = irev {
             if irev != self.inspect_rev.get() && *self.mode.borrow() == Mode::Inspection {
                 self.inspect_rev.set(irev);
@@ -648,12 +688,6 @@ impl Board {
             self.history_rev.set(rev);
             self.fetch_history();
         }
-        // What a finger is holding may have failed, or gone, meanwhile.
-        let gone = self.hold.borrow().as_ref().is_some_and(|h| h.row.is_none() && !self.task(&h.id).is_some_and(|v| needs_hold(&v)));
-        if gone {
-            self.let_go();
-        }
-        self.render(false);
     }
 
     fn fetch_history(&self) {
@@ -778,6 +812,9 @@ impl Board {
             self.search.set_text("");
             *self.selected.borrow_mut() = None;
             self.let_go();
+            if self.dirty_render.replace(false) {
+                self.sync_snapshot_state();
+            }
             // A fresh failure opens straight to its log, once. That is not reading it.
             let failed = self.snap.borrow().as_ref().and_then(|s| yard_core::status::fresh_failure(&s.tasks, self.failure_shown.get()));
             match failed {
@@ -796,8 +833,10 @@ impl Board {
                     }
                 }
             }
+            self.sync_revs();
             self.render(opening == Opening::Fresh);
         });
+        self.ensure_anim_timer();
         if opening == Opening::Fresh {
             // GTK may focus the filter box when the window maps; keys belong
             // to the hints until "/" is pressed.
@@ -823,12 +862,40 @@ impl Board {
         self.drawer.close(why);
     }
 
-    /// Runs every frame while the board is open.
-    fn frame(self: &Rc<Self>) {
+    fn needs_anim(&self) -> bool {
+        self.hold.borrow().is_some()
+            || self.press.borrow().is_some()
+            || self.inspect.has_hold()
+            || (animations_enabled() && self.order.borrow().iter().any(|id| self.tiles.borrow().get(id).is_some_and(|t| t.animating())))
+    }
+
+    fn ensure_anim_timer(self: &Rc<Self>) {
+        if !self.drawer.is_open() || self.anim_timer.borrow().is_some() || !self.needs_anim() {
+            return;
+        }
+        let w = Rc::downgrade(self);
+        let id = glib::timeout_add_local(Duration::from_millis(16), move || match w.upgrade() {
+            Some(b) => b.anim_tick(),
+            None => glib::ControlFlow::Break,
+        });
+        *self.anim_timer.borrow_mut() = Some(id);
+    }
+
+    fn stop_anim_timer(&self) {
+        if !self.in_anim.get() {
+            if let Some(id) = self.anim_timer.borrow_mut().take() {
+                id.remove();
+            }
+        }
+    }
+
+    /// Runs every 16ms while the board is open and something moves or is held.
+    fn anim_tick(self: &Rc<Self>) -> glib::ControlFlow {
+        self.in_anim.set(true);
         let anim = animations_enabled();
-        for id in self.order.borrow().iter() {
-            if let Some(t) = self.tiles.borrow().get(id) {
-                if anim {
+        if anim {
+            for id in self.order.borrow().iter() {
+                if let Some(t) = self.tiles.borrow().get(id) {
                     t.animate();
                 }
             }
@@ -852,42 +919,53 @@ impl Board {
         if let Some(id) = long {
             self.open_menu(&id);
         }
-        let slow_due = self.last_slow.get().is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
-        if slow_due {
-            self.last_slow.set(Some(Instant::now()));
-            self.slow_tick();
+        self.in_anim.set(false);
+        if !self.drawer.is_open() || !self.needs_anim() {
+            *self.anim_timer.borrow_mut() = None;
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
         }
     }
 
     /// Twice a second: clocks and the log's follow.
     fn slow_tick(self: &Rc<Self>) {
         let now = now_corrected();
-        let snap = self.snap.borrow().clone();
-        if let Some(s) = &snap {
-            for id in self.order.borrow().iter() {
-                if let (Some(t), Some(v)) = (self.tiles.borrow().get(id), s.tasks.iter().find(|x| &x.id == id)) {
-                    if v.phase.active() || v.phase == Phase::Failed {
-                        t.update(v, now);
+        let is_overview = *self.mode.borrow() == Mode::Overview;
+        let log_id = match &*self.mode.borrow() {
+            Mode::Log(id) => Some(id.clone()),
+            _ => None,
+        };
+        {
+            let snap = self.snap.borrow();
+            if let Some(s) = snap.as_ref() {
+                let tiles = self.tiles.borrow();
+                for id in self.order.borrow().iter() {
+                    if let (Some(t), Some(v)) = (tiles.get(id), s.tasks.iter().find(|x| &x.id == id)) {
+                        if v.phase.active() || v.phase == Phase::Failed {
+                            t.update(v, now);
+                        }
                     }
+                }
+                self.line.update_tick(s, now);
+                if is_overview {
+                    let hints = self.overview.update(s, now);
+                    *self.hints.borrow_mut() = hints;
+                }
+                if self.monitors.root.is_visible() {
+                    self.monitors.update(s, now);
                 }
             }
         }
-        self.render_mainline();
-        if *self.mode.borrow() == Mode::Overview {
-            self.render_overview();
-        }
-        if let Mode::Log(id) = self.mode.borrow().clone() {
+        if let Some(id) = log_id {
             self.log.poll();
             self.fetch_log(&id);
-            if let Some(v) = self.task(&id) {
-                self.log.update_head(&v);
+            let snap = self.snap.borrow();
+            if let Some(v) = snap.as_ref().and_then(|s| s.tasks.iter().find(|x| x.id == id)) {
+                self.log.update_head(v);
             }
         }
-        if self.monitors.root.is_visible() {
-            if let Some(s) = self.snap.borrow().as_ref() {
-                self.monitors.update(s, now);
-            }
-        }
+        self.ensure_anim_timer();
     }
 
     /// Reads more of a log that is on another machine, through the daemon
@@ -1086,6 +1164,7 @@ impl Board {
                 b.start_hold(&id, RunArgs::default(), None, None);
             } else {
                 *b.press.borrow_mut() = Some(Press::new(&id, Instant::now()));
+                b.ensure_anim_timer();
             }
         });
         let w = Rc::downgrade(self);
@@ -1298,6 +1377,7 @@ impl Board {
         } else {
             self.empty.set_visible(false);
         }
+        self.ensure_anim_timer();
     }
 
     fn render_recent(self: &Rc<Self>) {
@@ -1586,12 +1666,13 @@ impl Board {
         }
     }
 
-    fn start_hold(&self, id: &str, run: RunArgs, key: Option<u32>, row: Option<usize>) {
+    fn start_hold(self: &Rc<Self>, id: &str, run: RunArgs, key: Option<u32>, row: Option<usize>) {
         self.let_go();
         if !self.online() {
             return;
         }
         *self.hold.borrow_mut() = Some(Hold::new(id, run, key, row, Instant::now()));
+        self.ensure_anim_timer();
     }
 
     /// Shows how far the hold has come, on its tile or its menu row.
@@ -1890,7 +1971,7 @@ impl Board {
         row.add_controller(g);
     }
 
-    fn hold_row(&self, i: usize, key: Option<u32>) {
+    fn hold_row(self: &Rc<Self>, i: usize, key: Option<u32>) {
         let held = {
             let m = self.menu.borrow();
             let Some(m) = m.as_ref() else { return };

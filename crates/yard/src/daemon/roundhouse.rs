@@ -27,11 +27,15 @@ pub fn socket_path(cfg: &Config) -> Option<PathBuf> {
     None
 }
 
-/// Removes top-level `"now"` so clock ticks do not look like state changes.
+/// Removes top-level `"now"` and `"host.uptime"` so clock and uptime ticks do
+/// not look like state changes.
 pub(super) fn strip_now(v: &Value) -> Value {
     let mut out = v.clone();
     if let Some(obj) = out.as_object_mut() {
         obj.remove("now");
+        if let Some(host) = obj.get_mut("host").and_then(Value::as_object_mut) {
+            host.remove("uptime");
+        }
     }
     out
 }
@@ -270,10 +274,12 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn strip_now_ignores_clock_ticks() {
-        let a = json!({"now": 1.0, "lamp": {"level": "calm"}});
-        let b = json!({"now": 2.0, "lamp": {"level": "calm"}});
+    fn strip_now_ignores_clock_and_uptime_ticks() {
+        let a = json!({"now": 1.0, "host": {"uptime": 100, "load": 0.5}, "lamp": {"level": "calm"}});
+        let b = json!({"now": 2.0, "host": {"uptime": 105, "load": 0.5}, "lamp": {"level": "calm"}});
+        let c = json!({"now": 2.0, "host": {"uptime": 105, "load": 1.5}, "lamp": {"level": "calm"}});
         assert_eq!(strip_now(&a), strip_now(&b));
+        assert_ne!(strip_now(&a), strip_now(&c));
     }
 
     #[test]

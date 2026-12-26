@@ -437,17 +437,23 @@ pub struct Aggregate {
 impl Aggregate {
     /// The most urgent state wins: failed, building, queued, running, ok, idle.
     pub fn from_tasks(tasks: &[TaskView]) -> Aggregate {
+        Self::from_items(tasks.iter().map(|t| (t.label.as_str(), t.phase, crate::status::overdue(t).is_some())))
+    }
+
+    /// Aggregates `(label, phase, overdue)` tuples without constructing full
+    /// `TaskView` values.
+    pub fn from_items<'a>(items: impl IntoIterator<Item = (&'a str, Phase, bool)>) -> Aggregate {
         let mut a = Aggregate::default();
-        for t in tasks {
-            if crate::status::overdue(t).is_some() {
-                a.overdue.push(t.label.clone());
+        for (label, phase, overdue) in items {
+            if overdue {
+                a.overdue.push(label.to_string());
             }
-            match t.phase {
-                Phase::Failed => a.failed.push(t.label.clone()),
-                Phase::Building => a.building.push(t.label.clone()),
-                Phase::Queued | Phase::Waiting => a.queued.push(t.label.clone()),
-                Phase::Running => a.running.push(t.label.clone()),
-                Phase::Ok => a.ok.push(t.label.clone()),
+            match phase {
+                Phase::Failed => a.failed.push(label.to_string()),
+                Phase::Building => a.building.push(label.to_string()),
+                Phase::Queued | Phase::Waiting => a.queued.push(label.to_string()),
+                Phase::Running => a.running.push(label.to_string()),
+                Phase::Ok => a.ok.push(label.to_string()),
                 _ => {}
             }
         }

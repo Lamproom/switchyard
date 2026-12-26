@@ -38,9 +38,10 @@ pub fn main() -> glib::ExitCode {
     boot::on_activate_once(&app, |app| {
         let (tx, rx) = async_channel::unbounded::<Msg>();
         // One drawer open at a time across the apps: another app's drawer
-        // opening closes this one.
-        let drawers = boot::join_drawers("switchyard", &tx, || Msg::OtherDrawerOpened);
+        // opening closes this one; ignore notifications while hidden so the
+        // main loop stays asleep.
         let board = Board::new(app, tx.clone());
+        let drawers = boot::join_drawers_when("switchyard", board.open_flag(), &tx, || Msg::OtherDrawerOpened);
         // Stopped while open (a logout, an upgrade), the board takes its
         // mouse binds back out of Hyprland before it goes.
         boot::on_terminate({

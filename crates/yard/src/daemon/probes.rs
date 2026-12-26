@@ -25,6 +25,8 @@ pub struct ProbeState {
     busy: bool,
     #[serde(skip)]
     next: f64,
+    #[serde(skip)]
+    last_emit: f64,
 }
 
 fn state_file() -> PathBuf {
@@ -114,6 +116,14 @@ impl Daemon {
         self.probes = defs;
     }
 
+    pub(super) fn probe_next(&self, id: &str) -> Option<f64> {
+        let st = self.prstate.get(id);
+        if st.is_some_and(|s| s.busy) {
+            return None;
+        }
+        Some(st.map_or(0.0, |s| s.next))
+    }
+
     /// Starts every check whose time has come.
     pub(super) fn tick_probes(&mut self, t: f64) {
         for def in &self.probes {
@@ -149,6 +159,8 @@ impl Daemon {
         st.busy = false;
         st.checked = Some(t);
         let was = st.status;
+        let was_fails = st.fails;
+        let was_reason = st.reason.clone();
         let mut change = None;
         match r {
             Ok(ms) => {
@@ -202,6 +214,11 @@ impl Daemon {
             }
         }
         let moved = st.status != was;
+        let state_changed = moved || st.fails != was_fails || st.reason != was_reason;
+        let should_emit = state_changed || self.board_visible || t - st.last_emit >= 60.0;
+        if should_emit {
+            st.last_emit = t;
+        }
         let (status, ms) = (st.status, st.ms);
         if moved || change.is_some() {
             save_json(&state_file(), &self.prstate);
@@ -215,7 +232,9 @@ impl Daemon {
             let over = self.pchanges.len().saturating_sub(CHANGES);
             self.pchanges.drain(..over);
         }
-        self.dirty = true;
+        if should_emit {
+            self.dirty = true;
+        }
     }
 
     /// Whether failures since `since` are the news of `after`, the probe

@@ -65,6 +65,8 @@ pub struct LineView {
     has_timeline: Cell<bool>,
     /// The Overview's: shown idle or not, train and timeline at once.
     full: Cell<bool>,
+    /// Minute bucket of the last idle render, to skip redundant 500ms ticks.
+    last_idle_minute: Cell<Option<i64>>,
     on_open: OpenFn,
 }
 
@@ -163,6 +165,7 @@ impl LineView {
             idle: Cell::new(false),
             has_timeline: Cell::new(false),
             full: Cell::new(false),
+            last_idle_minute: Cell::new(None),
             on_open,
         });
         v.wire();
@@ -241,6 +244,7 @@ impl LineView {
     /// The Overview's strip: both views, shown while the line is idle too.
     pub fn set_full(&self, on: bool) {
         if self.full.replace(on) != on {
+            self.last_idle_minute.set(None);
             self.show_view();
         }
     }
@@ -265,6 +269,23 @@ impl LineView {
         }
     }
 
+    /// Periodic tick update: skips rebuilding when the main line is idle and
+    /// neither the minute nor strip visibility changed.
+    pub fn update_tick(&self, s: &Snapshot, now: f64) {
+        let should_show = self.full.get() || line::visible(&s.mainline, now);
+        if !should_show {
+            if self.root.is_visible() {
+                self.root.set_visible(false);
+            }
+            return;
+        }
+        let minute = (now / 60.0).floor() as i64;
+        if self.idle.get() && self.plan.borrow().idle() && self.root.is_visible() && self.last_idle_minute.get() == Some(minute) {
+            return;
+        }
+        self.update(s, now);
+    }
+
     pub fn update(&self, s: &Snapshot, now: f64) {
         let m = &s.mainline;
         if !self.full.get() && !line::visible(m, now) {
@@ -274,6 +295,7 @@ impl LineView {
         self.root.set_visible(true);
 
         let plan = line::plan(m, &s.tasks, &s.places, now);
+        self.last_idle_minute.set(plan.idle().then_some((now / 60.0).floor() as i64));
         let depots = !plan.depots.is_empty();
         let drawn = !plan.rows.is_empty() || !plan.tracks.is_empty();
         if plan.idle() != self.idle.get() || depots != self.has_depots.get() || drawn != self.has_timeline.get() {

@@ -110,6 +110,7 @@ pub struct InspectView {
     rows: RefCell<Vec<(gtk::Box, Repo)>>,
     hold: RefCell<Option<Held>>,
     on_action: RefCell<Option<Rc<dyn Fn(Action)>>>,
+    on_hold: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
 impl InspectView {
@@ -148,11 +149,20 @@ impl InspectView {
             rows: RefCell::new(vec![]),
             hold: RefCell::new(None),
             on_action: RefCell::new(None),
+            on_hold: RefCell::new(None),
         })
     }
 
     pub fn connect_action(&self, f: impl Fn(Action) + 'static) {
         *self.on_action.borrow_mut() = Some(Rc::new(f));
+    }
+
+    pub fn connect_hold(&self, f: impl Fn() + 'static) {
+        *self.on_hold.borrow_mut() = Some(Rc::new(f));
+    }
+
+    pub fn has_hold(&self) -> bool {
+        self.hold.borrow().is_some()
     }
 
     fn act(&self, a: Action) {
@@ -561,6 +571,9 @@ impl InspectView {
     fn start_hold(&self, dir: &str, kind: ActionKind, key: Option<u32>, bar: gtk::ProgressBar) {
         *self.hold.borrow_mut() =
             Some(Held { dir: dir.to_string(), kind, hold: widgets::Hold::new(key, Instant::now(), widgets::HOLD), bar });
+        if let Some(cb) = self.on_hold.borrow().clone() {
+            cb();
+        }
     }
 
     pub fn cancel_hold(&self) -> bool {

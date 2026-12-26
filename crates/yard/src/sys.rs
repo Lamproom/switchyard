@@ -183,6 +183,93 @@ pub fn repo_name(root: &Path) -> String {
     at.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "root".into())
 }
 
+/// Resolves `(gitdir, commondir)` for a checkout root `dir` (normal repo,
+/// linked worktree, or submodule) without spawning `git`.
+pub(crate) fn resolve_git_dirs(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dot_git = dir.join(".git");
+    let gitdir = if dot_git.is_dir() {
+        dot_git
+    } else if dot_git.is_file() {
+        let text = std::fs::read_to_string(&dot_git).ok()?;
+        let raw = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            p
+        } else {
+            dir.join(p)
+        }
+    } else {
+        return None;
+    };
+    if !gitdir.is_dir() {
+        return None;
+    }
+    let commondir = match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(t) => {
+            let raw = t.trim();
+            if raw.is_empty() {
+                gitdir.clone()
+            } else {
+                let p = PathBuf::from(raw);
+                if p.is_absolute() {
+                    p
+                } else {
+                    gitdir.join(p)
+                }
+            }
+        }
+        Err(_) => gitdir.clone(),
+    };
+    commondir.is_dir().then_some((gitdir, commondir))
+}
+
+/// Looks up `target_ref` (e.g. `"refs/stash"` or `"refs/heads/main"`) in
+/// `<commondir>/packed-refs`.
+pub(crate) fn packed_ref(commondir: &Path, target_ref: &str) -> Option<String> {
+    let file = std::fs::File::open(commondir.join("packed-refs")).ok()?;
+    let reader = std::io::BufReader::new(file);
+    for line in std::io::BufRead::lines(reader).map_while(Result::ok) {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        if let Some((sha, name)) = line.split_once(char::is_whitespace) {
+            if name.trim() == target_ref {
+                return Some(sha.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Reads HEAD's abbreviated commit and branch straight from `.git` files
+/// without spawning `git`, walking ancestors so subdirectories work too.
+pub(crate) fn git_head_fast(dir: &Path) -> Option<yard_core::history::GitRef> {
+    let (gitdir, commondir) = dir.ancestors().find_map(resolve_git_dirs)?;
+    let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
+    let head = head.trim();
+    if let Some(target) = head.strip_prefix("ref:") {
+        let target = target.trim();
+        if target.is_empty() || target.starts_with('/') || target.contains("..") {
+            return None;
+        }
+        let branch = target.strip_prefix("refs/heads/").unwrap_or(target).to_string();
+        let sha = std::fs::read_to_string(gitdir.join(target))
+            .ok()
+            .or_else(|| (gitdir != commondir).then(|| std::fs::read_to_string(commondir.join(target)).ok()).flatten())
+            .or_else(|| packed_ref(&commondir, target))?;
+        let sha = sha.trim();
+        if sha.len() < 7 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return Some(yard_core::history::GitRef { sha: sha[..7].to_string(), branch, dirty: 0 });
+    }
+    if head.len() >= 7 && head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(yard_core::history::GitRef { sha: head[..7].to_string(), branch: "detached".into(), dirty: 0 });
+    }
+    None
+}
+
 /// The git repository `dir` is in: its top folder.
 pub fn git_root(dir: &Path) -> Option<PathBuf> {
     Command::new("git")

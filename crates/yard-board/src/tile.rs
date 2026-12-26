@@ -60,6 +60,20 @@ pub struct Tile {
     /// 0..1 while a hold-to-confirm press is in progress.
     pub hold: Cell<f64>,
     pub pulse: Cell<f64>,
+    last_tone: Cell<Option<Status>>,
+    last_flags: Cell<(bool, bool, bool, bool)>,
+    last_lamp: Cell<Option<(Phase, bool, Status)>>,
+    last_label: RefCell<String>,
+    last_sub: RefCell<String>,
+    last_status: RefCell<String>,
+    last_tooltip: RefCell<String>,
+    last_spoken: RefCell<String>,
+    last_desc: RefCell<String>,
+    last_hint: Cell<Option<char>>,
+    last_selected: Cell<Option<bool>>,
+    last_mem: RefCell<Vec<u64>>,
+    last_badges: RefCell<Vec<(String, Option<&'static str>)>>,
+    last_places: RefCell<(Option<(String, Status, String)>, &'static str)>,
 }
 
 fn rgba(w: &impl IsA<gtk::Widget>) -> (f64, f64, f64, f64) {
@@ -148,6 +162,20 @@ impl Tile {
             view: RefCell::new(view.clone()),
             hold: Cell::new(0.0),
             pulse: Cell::new(0.0),
+            last_tone: Cell::new(None),
+            last_flags: Cell::new((false, false, false, false)),
+            last_lamp: Cell::new(None),
+            last_label: RefCell::new(String::new()),
+            last_sub: RefCell::new(String::new()),
+            last_status: RefCell::new(String::new()),
+            last_tooltip: RefCell::new(String::new()),
+            last_spoken: RefCell::new(String::new()),
+            last_desc: RefCell::new(String::new()),
+            last_hint: Cell::new(None),
+            last_selected: Cell::new(None),
+            last_mem: RefCell::new(vec![]),
+            last_badges: RefCell::new(vec![]),
+            last_places: RefCell::new((None, "")),
         });
         tile.install_drawing();
         tile
@@ -248,10 +276,14 @@ impl Tile {
     }
 
     pub fn set_hint(&self, h: Option<char>) {
+        if self.last_hint.replace(h) == h && self.hint.is_visible() == h.is_some() {
+            return;
+        }
         match h {
             Some(c) => {
-                self.hint.set_text(&c.to_string());
-                self.root.update_property(&[gtk::accessible::Property::KeyShortcuts(&c.to_string())]);
+                let s = c.to_string();
+                self.hint.set_text(&s);
+                self.root.update_property(&[gtk::accessible::Property::KeyShortcuts(&s)]);
                 self.hint.set_visible(true);
             }
             None => self.hint.set_visible(false),
@@ -259,12 +291,19 @@ impl Tile {
     }
 
     pub fn set_selected(&self, on: bool) {
+        if self.last_selected.replace(Some(on)) == Some(on) {
+            return;
+        }
         self.root.update_state(&[gtk::accessible::State::Selected(Some(on))]);
         if on {
             self.root.add_css_class("selected");
         } else {
             self.root.remove_css_class("selected");
         }
+    }
+
+    pub fn animating(&self) -> bool {
+        matches!(self.view.borrow().phase, Phase::Building | Phase::Waiting) || self.hold.get() > 0.0
     }
 
     /// Advances the pulse and redraws animated parts. Returns true while the
@@ -290,43 +329,87 @@ impl Tile {
     pub fn update(&self, v: &TaskView, now: f64) {
         *self.view.borrow_mut() = v.clone();
         let tone = status_of(v);
-        set_status(&self.root, tone);
-        set_status(&self.lamp, tone);
-        self.spark.set_status(tone);
-        if matches!(v.phase, Phase::Queued | Phase::Waiting) {
-            self.root.add_css_class("waiting");
-        } else {
-            self.root.remove_css_class("waiting");
+        if self.last_tone.replace(Some(tone)) != Some(tone) {
+            set_status(&self.root, tone);
+            set_status(&self.lamp, tone);
+            self.spark.set_status(tone);
         }
-        if v.unreachable.is_some() {
-            self.root.add_css_class("unreachable");
-        } else {
-            self.root.remove_css_class("unreachable");
+        let flags = (
+            matches!(v.phase, Phase::Queued | Phase::Waiting),
+            v.unreachable.is_some(),
+            v.machine.is_some(),
+            v.stale && v.phase == Phase::Idle,
+        );
+        let prev_flags = self.last_flags.replace(flags);
+        if flags.0 != prev_flags.0 {
+            if flags.0 {
+                self.root.add_css_class("waiting");
+            } else {
+                self.root.remove_css_class("waiting");
+            }
         }
-        if v.machine.is_some() {
+        if flags.1 != prev_flags.1 {
+            if flags.1 {
+                self.root.add_css_class("unreachable");
+            } else {
+                self.root.remove_css_class("unreachable");
+            }
+        }
+        if flags.2 && !prev_flags.2 {
             self.root.add_css_class("peer");
         }
-        if v.stale && v.phase == Phase::Idle {
-            self.root.add_css_class("stale");
-        } else {
-            self.root.remove_css_class("stale");
+        if flags.3 != prev_flags.3 {
+            if flags.3 {
+                self.root.add_css_class("stale");
+            } else {
+                self.root.remove_css_class("stale");
+            }
         }
-        self.name.set_text(&v.label);
-        self.sub.set_text(&status::subtitle(v));
-        self.status.set_text(&status::status_line(v, now));
-        self.root.set_tooltip_text(Some(&tooltip(v)));
-        self.root.update_property(&[
-            gtk::accessible::Property::Label(&status::spoken(v, now)),
-            gtk::accessible::Property::Description(&v.description),
-        ]);
+        if *self.last_label.borrow() != v.label {
+            self.name.set_text(&v.label);
+            *self.last_label.borrow_mut() = v.label.clone();
+        }
+        let sub = status::subtitle(v);
+        if *self.last_sub.borrow() != sub {
+            self.sub.set_text(&sub);
+            *self.last_sub.borrow_mut() = sub;
+        }
+        let status_line = status::status_line(v, now);
+        if *self.last_status.borrow() != status_line {
+            self.status.set_text(&status_line);
+            *self.last_status.borrow_mut() = status_line;
+        }
+        let tip = tooltip(v);
+        if *self.last_tooltip.borrow() != tip {
+            self.root.set_tooltip_text(Some(&tip));
+            *self.last_tooltip.borrow_mut() = tip;
+        }
+        let spoken = status::spoken(v, now);
+        if *self.last_spoken.borrow() != spoken || *self.last_desc.borrow() != v.description {
+            self.root.update_property(&[gtk::accessible::Property::Label(&spoken), gtk::accessible::Property::Description(&v.description)]);
+            *self.last_spoken.borrow_mut() = spoken;
+            *self.last_desc.borrow_mut() = v.description.clone();
+        }
         let building = v.phase == Phase::Building;
-        self.progress.set_visible(building);
+        if self.progress.is_visible() != building {
+            self.progress.set_visible(building);
+        }
         let show_spark = matches!(v.phase, Phase::Building | Phase::Running) && v.mem_history.len() >= 2;
-        self.spark.widget().set_visible(show_spark);
-        let mem: Vec<f64> = v.mem_history.iter().map(|m| *m as f64).collect();
-        self.spark.set(&mem, None);
-        self.progress.queue_draw();
-        self.lamp.queue_draw();
+        if self.spark.widget().is_visible() != show_spark {
+            self.spark.widget().set_visible(show_spark);
+        }
+        if *self.last_mem.borrow() != v.mem_history {
+            let mem: Vec<f64> = v.mem_history.iter().map(|m| *m as f64).collect();
+            self.spark.set(&mem, None);
+            *self.last_mem.borrow_mut() = v.mem_history.clone();
+        }
+        if building {
+            self.progress.queue_draw();
+        }
+        let lamp_key = (v.phase, status::overdue(v).is_some(), tone);
+        if self.last_lamp.replace(Some(lamp_key)) != Some(lamp_key) {
+            self.lamp.queue_draw();
+        }
         self.update_badges(v);
         self.update_places(v, now);
     }
@@ -334,67 +417,82 @@ impl Tile {
     /// The place this task fills, as a chip; the tile's edge takes its state
     /// while the task itself has nothing louder to say.
     fn update_places(&self, v: &TaskView, now: f64) {
-        widgets::clear(&self.places);
         let target = status::tile_target(v);
-        if let Some(t) = target {
-            let l = gtk::Label::new(Some(&t.chip()));
-            l.add_css_class("badge");
-            l.add_css_class("place");
-            set_status(&l, place_status(t.state()));
-            l.set_tooltip_text(Some(&t.detail(now)));
-            self.places.append(&l);
-        }
-        self.places.set_visible(target.is_some());
+        let key = target.as_ref().map(|t| (t.chip(), place_status(t.state()), t.detail(now)));
         let edge = status::target_edge(v);
-        for c in ["target-behind", "target-failed"] {
-            self.root.remove_css_class(c);
+        let prev = self.last_places.borrow();
+        let chip_changed = prev.0 != key;
+        let edge_changed = prev.1 != edge;
+        drop(prev);
+        if !chip_changed && !edge_changed {
+            return;
         }
-        if !edge.is_empty() {
-            self.root.add_css_class(&format!("target-{edge}"));
+        if chip_changed {
+            widgets::clear(&self.places);
+            if let Some((chip, st, detail)) = &key {
+                let l = gtk::Label::new(Some(chip));
+                l.add_css_class("badge");
+                l.add_css_class("place");
+                set_status(&l, *st);
+                l.set_tooltip_text(Some(detail));
+                self.places.append(&l);
+            }
+            self.places.set_visible(key.is_some());
         }
+        if edge_changed {
+            for c in ["target-behind", "target-failed"] {
+                self.root.remove_css_class(c);
+            }
+            if !edge.is_empty() {
+                self.root.add_css_class(&format!("target-{edge}"));
+            }
+        }
+        *self.last_places.borrow_mut() = (key, edge);
     }
 
     fn update_badges(&self, v: &TaskView) {
+        let mut items: Vec<(String, Option<&'static str>)> = vec![];
+        let mut has_git = false;
+        if let Some(g) = &v.git {
+            if g.dirty > 0 {
+                items.push((format!("● {}", g.dirty), Some("caution")));
+                has_git = true;
+            }
+            if g.ahead > 0 {
+                items.push((format!("↑{}", g.ahead), Some("go")));
+                has_git = true;
+            }
+            if g.behind > 0 {
+                items.push((format!("↓{}", g.behind), Some("caution")));
+                has_git = true;
+            }
+            if has_git && !g.branch.is_empty() && g.branch != "main" && g.branch != "master" {
+                items.push((g.branch.clone(), None));
+            }
+        }
+        if v.watched {
+            // systemd runs it; Switchyard only watches.
+            items.push(("systemd".into(), None));
+        }
+        if v.confirm == Confirm::Hold {
+            items.push(("hold".into(), Some("caution")));
+        } else if v.confirm == Confirm::Type {
+            items.push(("type to confirm".into(), Some("caution")));
+        }
+        if *self.last_badges.borrow() == items {
+            return;
+        }
         widgets::clear(&self.badges);
-        let mut any = false;
-        let add = |text: String, class: Option<&str>| {
-            let l = gtk::Label::new(Some(&text));
+        for (text, class) in &items {
+            let l = gtk::Label::new(Some(text));
             l.add_css_class("badge");
             if let Some(c) = class {
                 l.add_css_class(c);
             }
             self.badges.append(&l);
-        };
-        if let Some(g) = &v.git {
-            if g.dirty > 0 {
-                add(format!("● {}", g.dirty), Some("caution"));
-                any = true;
-            }
-            if g.ahead > 0 {
-                add(format!("↑{}", g.ahead), Some("go"));
-                any = true;
-            }
-            if g.behind > 0 {
-                add(format!("↓{}", g.behind), Some("caution"));
-                any = true;
-            }
-            if any && !g.branch.is_empty() && g.branch != "main" && g.branch != "master" {
-                add(g.branch.clone(), None);
-            }
         }
-        if v.watched {
-            // systemd runs it; Switchyard only watches.
-            add("systemd".into(), None);
-            any = true;
-        }
-        if v.confirm == Confirm::Hold {
-            add("hold".into(), Some("caution"));
-            any = true;
-        } else if v.confirm == Confirm::Type {
-            add("type to confirm".into(), Some("caution"));
-            any = true;
-        }
-        self.badges.set_visible(any);
+        self.badges.set_visible(!items.is_empty());
+        *self.last_badges.borrow_mut() = items;
     }
 }
 

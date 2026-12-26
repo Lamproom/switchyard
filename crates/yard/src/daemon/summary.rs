@@ -204,24 +204,28 @@ impl RecentRuns {
         };
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
         let mut head = vec![0u8; len.min(256) as usize];
-        if f.read_exact(&mut head).is_err() {
+        if !head.is_empty() && f.read_exact(&mut head).is_err() {
             return;
         }
-        if len < self.offset || !head.starts_with(&self.head) {
+        let reset = len < self.offset || !head.starts_with(&self.head);
+        if reset {
             *self = RecentRuns::default();
         }
         self.head = head;
         if len == self.offset || f.seek(SeekFrom::Start(self.offset)).is_err() {
             return;
         }
-        let mut bytes = vec![];
-        if f.take(len - self.offset).read_to_end(&mut bytes).is_err() {
-            return;
-        }
-        // Whole lines only: one being written is read next time.
-        let Some(end) = bytes.iter().rposition(|b| *b == b'\n') else { return };
-        for line in String::from_utf8_lossy(&bytes[..end]).lines() {
-            let Some(r) = serde_json::from_str::<RunRecord>(line).ok() else { continue };
+        let mut reader = BufReader::new(f);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut line) else { break };
+            if n == 0 || !line.ends_with(b"\n") {
+                // EOF, or a partial line still being written: read it next time.
+                break;
+            }
+            self.offset += n as u64;
+            let Ok(r) = serde_json::from_slice::<RunRecord>(&line) else { continue };
             let Some(b) = RunBrief::of(&r) else { continue };
             let runs = self.by_task.entry(r.task).or_default();
             runs.push_back(b);
@@ -229,7 +233,27 @@ impl RecentRuns {
                 runs.pop_front();
             }
         }
-        self.offset += end as u64 + 1;
+        if reset {
+            self.expire(now());
+        }
+    }
+
+    /// Evicts expired `exec.*` keys (older than `KEEP_EXEC_SECS` or beyond the
+    /// newest `KEEP_EXECS`) while keeping configured tasks.
+    pub fn expire(&mut self, now: f64) {
+        self.by_task.retain(|k, v| !k.starts_with("exec.") || v.back().is_some_and(|b| now - b.ended <= crate::history::KEEP_EXEC_SECS));
+        let mut execs: Vec<(f64, String)> = self
+            .by_task
+            .iter()
+            .filter(|(k, _)| k.starts_with("exec."))
+            .map(|(k, v)| (v.back().map(|b| b.ended).unwrap_or(0.0), k.clone()))
+            .collect();
+        if execs.len() > crate::history::KEEP_EXECS {
+            execs.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (_, k) in execs.into_iter().skip(crate::history::KEEP_EXECS) {
+                self.by_task.remove(&k);
+            }
+        }
     }
 
     pub fn runs(&self) -> HashMap<String, Vec<RunBrief>> {
@@ -257,5 +281,52 @@ impl Daemon {
             machines.extend(peers::ask_summaries(asks));
             write_reply(&mut stream, Reply { summary: Some(Box::new(Summary { version: 1, machines })), ..Reply::ok() });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brief(ended: f64) -> RunBrief {
+        RunBrief { started: ended - 1.0, ended, outcome: Outcome::Ok, code: 0, error: None }
+    }
+
+    #[test]
+    fn recent_runs_evicts_expired_exec_keys_and_keeps_tasks() {
+        let now = 100.0 * 86400.0;
+        let mut r = RecentRuns::default();
+        r.by_task.insert("deploy".into(), VecDeque::from([brief(1.0)]));
+        r.by_task.insert("exec.old.test".into(), VecDeque::from([brief(now - crate::history::KEEP_EXEC_SECS - 1.0)]));
+        for i in 0..(crate::history::KEEP_EXECS + 5) {
+            r.by_task.insert(format!("exec.r.c{i}"), VecDeque::from([brief(now - 1000.0 + i as f64)]));
+        }
+        r.expire(now);
+        assert!(r.by_task.contains_key("deploy"));
+        assert!(!r.by_task.contains_key("exec.old.test"));
+        assert!(!r.by_task.contains_key("exec.r.c4"));
+        assert!(r.by_task.contains_key("exec.r.c5"));
+        assert_eq!(r.by_task.len(), crate::history::KEEP_EXECS + 1);
+    }
+
+    #[test]
+    fn recent_runs_refresh_streams_complete_lines_only() {
+        let path = std::env::temp_dir().join(format!("yard-recent-stream-{}.jsonl", std::process::id()));
+        let line1 = r#"{"run":1,"task":"build","label":"build","requested":10,"started":10,"ended":12,"outcome":"ok","build_secs":2}"#
+            .to_string()
+            + "\n";
+        let partial = r#"{"run":2,"task":"build","label":"build","requested":20,"started":20,"ended":25,"outcome":"ok""#;
+        std::fs::write(&path, format!("{line1}{partial}")).unwrap();
+        let mut r = RecentRuns::default();
+        r.refresh(&path);
+        assert_eq!(r.by_task["build"].len(), 1);
+        assert_eq!(r.offset, line1.len() as u64);
+        let rest = r#","build_secs":5}"#.to_string() + "\n";
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(rest.as_bytes()).unwrap();
+        drop(f);
+        r.refresh(&path);
+        assert_eq!(r.by_task["build"].len(), 2);
+        let _ = std::fs::remove_file(&path);
     }
 }

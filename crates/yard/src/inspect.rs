@@ -124,6 +124,16 @@ fn temp_roots() -> Vec<PathBuf> {
     v
 }
 
+fn has_stash_ref(gitdir: &Path, commondir: &Path) -> bool {
+    commondir.join("refs/stash").exists()
+        || (gitdir != commondir && gitdir.join("refs/stash").exists())
+        || crate::sys::packed_ref(commondir, "refs/stash").is_some()
+}
+
+fn has_linked_worktrees(commondir: &Path) -> bool {
+    std::fs::read_dir(commondir.join("worktrees")).is_ok_and(|mut rd| rd.next().is_some())
+}
+
 pub fn status(dir: &Path) -> Option<Status> {
     let mut c = git(dir);
     c.args(["status", "--porcelain=v2", "--branch", "--untracked-files=normal"]);
@@ -142,9 +152,14 @@ pub fn status(dir: &Path) -> Option<Status> {
     c.arg("remote");
     let has_remotes = out(c).is_some_and(|s| !s.trim().is_empty());
 
-    let mut c = git(dir);
-    c.args(["stash", "list", "--format=%ct"]);
-    let stashes = out(c).map(|t| times(&t)).unwrap_or_default();
+    let git_dirs = crate::sys::resolve_git_dirs(dir);
+    let stashes = if git_dirs.as_ref().is_none_or(|(g, c)| has_stash_ref(g, c)) {
+        let mut c = git(dir);
+        c.args(["stash", "list", "--format=%ct"]);
+        out(c).map(|t| times(&t)).unwrap_or_default()
+    } else {
+        vec![]
+    };
 
     let (mut unpushed, mut unpushed_oldest) = (0, None);
     if has_remotes {
@@ -157,30 +172,32 @@ pub fn status(dir: &Path) -> Option<Status> {
 
     let default = default_branch(dir);
     let mut worktrees = vec![];
-    let mut c = git(dir);
-    c.args(["worktree", "list", "--porcelain"]);
-    let canon = dir.canonicalize().unwrap_or(dir.to_path_buf());
-    let temps = temp_roots();
-    let in_temp = |p: &Path| temps.iter().any(|t| p.starts_with(t));
-    let repo_in_temp = in_temp(&canon);
-    for w in out(c).map(|t| inspect::parse_worktrees(&t)).unwrap_or_default() {
-        let p = PathBuf::from(&w.path);
-        if w.bare || p.canonicalize().unwrap_or(p.clone()) == canon || !p.exists() {
-            continue;
+    if git_dirs.as_ref().is_none_or(|(_, c)| has_linked_worktrees(c)) {
+        let mut c = git(dir);
+        c.args(["worktree", "list", "--porcelain"]);
+        let canon = dir.canonicalize().unwrap_or(dir.to_path_buf());
+        let temps = temp_roots();
+        let in_temp = |p: &Path| temps.iter().any(|t| p.starts_with(t));
+        let repo_in_temp = in_temp(&canon);
+        for w in out(c).map(|t| inspect::parse_worktrees(&t)).unwrap_or_default() {
+            let p = PathBuf::from(&w.path);
+            if w.bare || p.canonicalize().unwrap_or(p.clone()) == canon || !p.exists() {
+                continue;
+            }
+            let merged = match (&w.branch, &default) {
+                (Some(b), Some(d)) => is_ancestor(dir, &format!("refs/heads/{b}"), d),
+                _ => false,
+            };
+            let temp = !repo_in_temp && in_temp(&p.canonicalize().unwrap_or(p.clone()));
+            worktrees.push(Worktree {
+                path: w.path.clone(),
+                branch: w.branch.clone(),
+                dirty: dirty_count(&p),
+                merged,
+                last_commit: last_commit(&p),
+                temp,
+            });
         }
-        let merged = match (&w.branch, &default) {
-            (Some(b), Some(d)) => is_ancestor(dir, &format!("refs/heads/{b}"), d),
-            _ => false,
-        };
-        let temp = !repo_in_temp && in_temp(&p.canonicalize().unwrap_or(p.clone()));
-        worktrees.push(Worktree {
-            path: w.path.clone(),
-            branch: w.branch.clone(),
-            dirty: dirty_count(&p),
-            merged,
-            last_commit: last_commit(&p),
-            temp,
-        });
     }
 
     let mut merged_branches = vec![];
@@ -402,6 +419,54 @@ mod tests {
         assert_eq!(act(&repo, ActionKind::DeleteBranches).unwrap(), "Deleted 2 merged branches");
         let s = status(&repo).unwrap();
         assert!(s.worktrees.is_empty() && s.merged_branches.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gitdir_shortcuts_work_for_linked_worktrees_and_stashes() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("yard-inspect-wt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "-q", "-m", "feat: start"]);
+
+        let (g, c) = crate::sys::resolve_git_dirs(&repo).unwrap();
+        assert_eq!(g, c);
+        assert!(!has_stash_ref(&g, &c));
+        assert!(!has_linked_worktrees(&c));
+
+        // Add a stash and a linked worktree; verify both main repo and linked
+        // worktree resolve commondir and report the stash and sibling worktree.
+        std::fs::write(repo.join("a.txt"), "modified").unwrap();
+        run(&repo, &["stash", "push", "-q", "-m", "wip"]);
+        run(&repo, &["branch", "wt-b"]);
+        let wt = root.join("wt");
+        run(&repo, &["worktree", "add", "-q", wt.to_str().unwrap(), "wt-b"]);
+
+        let (wt_g, wt_c) = crate::sys::resolve_git_dirs(&wt).unwrap();
+        assert_ne!(wt_g, wt_c);
+        assert_eq!(wt_c.canonicalize().unwrap(), c.canonicalize().unwrap());
+        assert!(has_stash_ref(&wt_g, &wt_c));
+        assert!(has_linked_worktrees(&wt_c));
+
+        let wt_status = status(&wt).unwrap();
+        assert_eq!(wt_status.stashes.len(), 1);
+        assert_eq!(wt_status.worktrees.len(), 1);
+        assert_eq!(Path::new(&wt_status.worktrees[0].path).canonicalize().unwrap(), repo.canonicalize().unwrap());
+
+        // Relative gitdir inside a linked worktree also resolves cleanly.
+        let rel_gitdir = format!("gitdir: ../repo/.git/worktrees/{}\n", wt_g.file_name().unwrap().to_string_lossy());
+        std::fs::write(wt.join(".git"), rel_gitdir).unwrap();
+        let (rel_g, rel_c) = crate::sys::resolve_git_dirs(&wt).unwrap();
+        assert_eq!(rel_g.canonicalize().unwrap(), wt_g.canonicalize().unwrap());
+        assert_eq!(rel_c.canonicalize().unwrap(), c.canonicalize().unwrap());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

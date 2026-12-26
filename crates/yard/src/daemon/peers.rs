@@ -64,7 +64,49 @@ impl Copy {
             let _ = std::fs::create_dir_all(d);
         }
         if let Ok(text) = serde_json::to_string(self) {
-            let _ = crate::history::write_whole(&path, &text);
+            let _ = crate::history::write_cache(&path, &text);
+        }
+    }
+}
+
+/// Coalesces peer cache writes per peer onto the shared worker pool so the
+/// event loop never blocks and two threads never race on the same `.tmp` file.
+#[derive(Default)]
+struct CopyQueue {
+    busy: bool,
+    pending: HashMap<String, Copy>,
+}
+
+#[derive(Clone, Default)]
+pub struct CopySaver(Arc<Mutex<CopyQueue>>);
+
+impl CopySaver {
+    fn save(&self, name: &str, copy: Copy, workers: &WorkerPool) {
+        let start = {
+            let Ok(mut q) = self.0.lock() else { return };
+            q.pending.insert(name.to_string(), copy);
+            if q.busy {
+                false
+            } else {
+                q.busy = true;
+                true
+            }
+        };
+        if start {
+            let queue = self.0.clone();
+            workers.spawn(move || loop {
+                let batch = {
+                    let Ok(mut q) = queue.lock() else { return };
+                    if q.pending.is_empty() {
+                        q.busy = false;
+                        return;
+                    }
+                    std::mem::take(&mut q.pending)
+                };
+                for (name, copy) in batch {
+                    copy.save(&name);
+                }
+            });
         }
     }
 }
@@ -161,6 +203,14 @@ impl Peer {
         self.since
     }
 
+    pub fn is_live(&self) -> bool {
+        self.child.lock().map(|c| c.is_some()).unwrap_or(false)
+    }
+
+    pub fn next_try(&self) -> f64 {
+        self.next_try
+    }
+
     fn hang_up(&self) {
         if let Ok(mut c) = self.child.lock() {
             if let Some(mut ch) = c.take() {
@@ -230,15 +280,44 @@ pub fn ask_summaries(asks: Vec<SummaryAsk>) -> Vec<MachineSummary> {
         .collect()
 }
 
+fn count_lines(path: &Path) -> usize {
+    let Ok(f) = std::fs::File::open(path) else { return 0 };
+    let mut reader = BufReader::with_capacity(64 * 1024, f);
+    let mut lines = 0usize;
+    let mut last_byte = None;
+    loop {
+        let Ok(buf) = reader.fill_buf() else { return lines };
+        let n = buf.len();
+        if n == 0 {
+            break;
+        }
+        lines += buf.iter().filter(|&&b| b == b'\n').count();
+        last_byte = Some(buf[n - 1]);
+        reader.consume(n);
+    }
+    if last_byte.is_some_and(|b| b != b'\n') {
+        lines += 1;
+    }
+    lines
+}
+
 fn mirror_count(name: &str) -> usize {
-    std::fs::read_to_string(mirror_file(name)).map(|t| t.lines().count()).unwrap_or(0)
+    count_lines(&mirror_file(name))
 }
 
 /// Where the copy leaves off: the last record's end, and the run ids that
 /// ended then (asked for again, they are dropped).
 fn mirror_cursor(name: &str) -> (f64, Vec<u64>) {
-    let Ok(text) = std::fs::read_to_string(mirror_file(name)) else { return (0.0, vec![]) };
-    let recs: Vec<RunRecord> = text.lines().rev().take(200).filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let mut recs: Vec<RunRecord> = Vec::with_capacity(200);
+    crate::runlog::for_each_line_rev(&mirror_file(name), |l| {
+        if let Ok(r) = serde_json::from_str::<RunRecord>(l) {
+            recs.push(r);
+            if recs.len() >= 200 {
+                return false;
+            }
+        }
+        true
+    });
     let last = recs.iter().map(|r| r.ended).fold(0.0, f64::max);
     (last, recs.iter().filter(|r| r.ended == last).map(|r| r.run).collect())
 }
@@ -305,7 +384,7 @@ impl Daemon {
                 // Its clock moves every time; what it says need not.
                 let same = copy_same(&p.copy, &c);
                 if !same {
-                    c.save(name);
+                    self.copy_saver.save(name, c.clone(), &self.workers);
                 }
                 p.copy = c;
                 self.dirty |= !same;
@@ -459,6 +538,7 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
         *s = Some(child);
     }
     let (mut after, mut seen) = mirror_cursor(&cfg.name);
+    let mut runs_count = mirror_count(&cfg.name);
     let mut first = after == 0.0;
     let ask = |req: &Request| -> bool { wire.lock().is_ok_and(|mut w| w.ask(req, None)) };
     let mut ok = ask(&Request::Subscribe { kind: SubKind::Snapshot });
@@ -501,7 +581,7 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
                 first = false;
                 continue;
             }
-            let count = append_mirror(&cfg.name, &new);
+            let count = append_mirror(&cfg.name, &new, &mut runs_count);
             let last = new.iter().map(|r| r.ended).fold(after, f64::max);
             if last > after {
                 seen.clear();
@@ -539,21 +619,28 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
 }
 
 /// Adds records to a peer's copy, trimmed as this machine's own History is;
-/// how many it then holds.
-fn append_mirror(name: &str, recs: &[RunRecord]) -> usize {
+/// how many it then holds. Tracks the line count incrementally and only
+/// recounts when trimming rewrites the file.
+fn append_mirror(name: &str, recs: &[RunRecord], count: &mut usize) -> usize {
     let path = mirror_file(name);
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
+    let mut added = 0usize;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         for r in recs {
             if let Ok(line) = serde_json::to_string(r) {
-                let _ = writeln!(f, "{line}");
+                if writeln!(f, "{line}").is_ok() {
+                    added += 1;
+                }
             }
         }
     }
-    crate::runlog::keep_small(&path);
-    mirror_count(name)
+    *count += added;
+    if crate::runlog::keep_small(&path) {
+        *count = count_lines(&path);
+    }
+    *count
 }
 
 /// A peer's task named here (`rime.daily-report`): which peer, and the

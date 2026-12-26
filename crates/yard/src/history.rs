@@ -12,8 +12,8 @@ use yard_core::model::{LastRun, ParamUse};
 const KEEP_RUNS: usize = 50;
 const KEEP_DURATIONS: usize = 10;
 /// Execs are any command anyone ran: what is kept of them ends.
-const KEEP_EXECS: usize = 300;
-const KEEP_EXEC_SECS: f64 = 30.0 * 86400.0;
+pub(crate) const KEEP_EXECS: usize = 300;
+pub(crate) const KEEP_EXEC_SECS: f64 = 30.0 * 86400.0;
 const HALF_LIFE_DAYS: f64 = 7.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -215,6 +215,18 @@ pub fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
     f.write_all(text.as_bytes())?;
     f.sync_all()?;
     drop(f);
+    std::fs::rename(&tmp, path)
+}
+
+/// Atomically replaces a reconstructible cache file without `fsync`.
+pub fn write_cache(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path)
 }
 

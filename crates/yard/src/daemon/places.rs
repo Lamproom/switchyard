@@ -30,12 +30,13 @@ const MISSES_FORGIVEN: u8 = 1;
 /// stopped (`docker stop` waits 10 seconds, then the output comes back).
 const STOP_GRACE: Duration = Duration::from_secs(90);
 
-/// Where an exec came from, worked out off the event loop: its repository and
-/// that repository's `[remote]` table.
+/// Where an exec came from, worked out off the event loop: its repository,
+/// that repository's `[remote]` table, and HEAD resolved in-process.
 pub struct ExecFrom {
     pub repo: String,
     pub root: Option<PathBuf>,
     pub remote: Result<Option<Remote>, String>,
+    pub head: Option<GitRef>,
 }
 
 impl ExecFrom {
@@ -49,7 +50,8 @@ impl ExecFrom {
             Some(r) => manifest::read_remote(r),
             None => Ok(None),
         };
-        ExecFrom { repo, root, remote }
+        let head = root.as_deref().and_then(|_| sys::git_head_fast(dir));
+        ExecFrom { repo, root, remote, head }
     }
 }
 

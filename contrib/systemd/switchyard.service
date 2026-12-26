@@ -5,6 +5,7 @@ PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
+Environment=MALLOC_ARENA_MAX=2
 ExecStart=@BINDIR@/yard daemon
 Restart=on-failure
 RestartSec=2

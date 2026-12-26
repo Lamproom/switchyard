@@ -178,6 +178,8 @@ pub struct App {
     outside: crate::outside::Outside,
     /// The daemon answers. Until then the board shows what it last said.
     connected: bool,
+    /// Serialized `Request::BoardVisible` sender so rapid toggles never reorder.
+    presence: Presence,
     /// Why what is shown can't be taken at its word, while connected.
     notice: Option<String>,
     /// The active tab as last drawn, to scroll to a new one.
@@ -208,6 +210,37 @@ impl ShelfRow {
             ShelfRow::Tool(name, _) => Some(format!("tool {name}")),
             ShelfRow::Bind(name, _) => Some(format!("bind {name}")),
         }
+    }
+}
+
+/// Sends `Request::BoardVisible` updates on one worker thread, coalescing
+/// rapid toggles so an older update never lands after a newer one.
+struct Presence {
+    tx: Sender<bool>,
+}
+
+impl Presence {
+    fn new() -> Presence {
+        let (tx, rx) = channel::<bool>();
+        let _ = std::thread::Builder::new().name("yard-tray-presence".into()).spawn(move || {
+            drain_presence(rx, |visible| {
+                let _ = yard_core::protocol::request(&Request::BoardVisible { visible });
+            });
+        });
+        Presence { tx }
+    }
+
+    fn set(&self, visible: bool) {
+        let _ = self.tx.send(visible);
+    }
+}
+
+fn drain_presence(rx: Receiver<bool>, mut send: impl FnMut(bool)) {
+    while let Ok(mut visible) = rx.recv() {
+        while let Ok(newer) = rx.try_recv() {
+            visible = newer;
+        }
+        send(visible);
     }
 }
 
@@ -334,6 +367,7 @@ impl App {
             #[cfg(any(windows, target_os = "macos"))]
             outside: Default::default(),
             connected: false,
+            presence: Presence::new(),
             notice: None,
             tab_shown: None,
             started: false,
@@ -446,7 +480,7 @@ impl App {
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         if !was {
-            self.send_quiet(Request::BoardVisible { visible: true });
+            self.presence.set(true);
         }
     }
 
@@ -481,7 +515,7 @@ impl App {
         self.let_go();
         self.hide_at = Some(Instant::now() + Duration::from_millis(130));
         self.last_hidden = Some(Instant::now());
-        self.send_quiet(Request::BoardVisible { visible: false });
+        self.presence.set(false);
     }
 
     // ------------------------------------------------------------- data
@@ -491,6 +525,9 @@ impl App {
             Msg::Connected => {
                 self.connected = true;
                 self.notice = None;
+                if self.visible {
+                    self.presence.set(true);
+                }
             }
             Msg::Disconnected => {
                 self.connected = false;
@@ -2411,3 +2448,21 @@ impl App {
 
 #[allow(dead_code)]
 fn unused(_: Pos2) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presence_coalesces_to_latest_visibility() {
+        let (tx, rx) = channel();
+        tx.send(true).unwrap();
+        tx.send(false).unwrap();
+        tx.send(true).unwrap();
+        tx.send(false).unwrap();
+        drop(tx);
+        let mut sent = vec![];
+        drain_presence(rx, |v| sent.push(v));
+        assert_eq!(sent, vec![false]);
+    }
+}

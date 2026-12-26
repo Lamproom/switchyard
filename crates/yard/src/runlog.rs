@@ -2,16 +2,25 @@
 //! each run's log so any entry can still open its own output.
 
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
-use yard_core::history::RunRecord;
+use yard_core::history::{RunRecord, WeekStats};
+use yard_core::model::Outcome;
 use yard_core::paths;
 
 /// How long a record is kept, and the most the file may hold (tens of
 /// thousands of runs): past it the oldest go early.
 const KEEP_SECS: f64 = 400.0 * 86400.0;
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// How big `hooks.log` may grow before trimming, and how much tail stays.
+pub const HOOKS_MAX_BYTES: u64 = 2 * 1024 * 1024;
+pub const HOOKS_KEEP_BYTES: u64 = 1024 * 1024;
+/// Reverse scan block size (64 KB).
+const REV_CHUNK: u64 = 64 * 1024;
+/// How many bytes of file head fingerprint a file against trims/replacements.
+const HEAD_BYTES: usize = 256;
 /// How many records a feed gets unless it asks for more.
 pub const FEED: usize = 800;
 const LOGS_PER_TASK: usize = 20;
@@ -22,6 +31,159 @@ const EXEC_FOLDERS: (Duration, usize) = (Duration::from_secs(30 * 86400), 300);
 const EXEC_LOGS: (Duration, usize) = (Duration::from_secs(14 * 86400), 200);
 /// Nothing this young goes, whatever the count: a caller may still read it.
 const YOUNG: Duration = Duration::from_secs(3600);
+
+#[derive(Default)]
+struct Cache {
+    warm: bool,
+    invalidate_gen: u64,
+    path: PathBuf,
+    len: u64,
+    head: Vec<u8>,
+    week_start: f64,
+    records: Vec<RunRecord>,
+    /// Cached 7-day summary with `(expires_at, stats)` where `expires_at` is
+    /// when the oldest in-week record falls outside `WEEK_SECS`.
+    week: Option<(f64, WeekStats)>,
+}
+
+impl Cache {
+    fn invalidate(&mut self) {
+        let next_gen = self.invalidate_gen.wrapping_add(1);
+        *self = Cache { invalidate_gen: next_gen, ..Cache::default() };
+    }
+
+    fn matches(&self, path: &Path, len: u64, head: &[u8]) -> bool {
+        self.warm && self.path == path && self.len == len && self.head == head
+    }
+
+    fn cached_week(&mut self, now: f64) -> WeekStats {
+        match &self.week {
+            Some((expires_at, stats)) if now < *expires_at => stats.clone(),
+            _ => {
+                let stats = yard_core::history::week_stats(&self.records, now);
+                let expires_at = week_expires_at(&self.records, now);
+                self.week = Some((expires_at, stats.clone()));
+                stats
+            }
+        }
+    }
+
+    fn on_append(&mut self, path: &Path, rec: &RunRecord, pre_len: u64, post_len: u64, line: &[u8], now: f64) {
+        if !self.warm || self.path != path || self.len != pre_len {
+            return;
+        }
+        self.len = post_len;
+        if self.head.len() < HEAD_BYTES {
+            let need = HEAD_BYTES - self.head.len();
+            self.head.extend_from_slice(&line[..line.len().min(need)]);
+        }
+        let cutoff = now - yard_core::history::WEEK_SECS;
+        self.records.push(rec.clone());
+        let drop_n = self.records.iter().take(self.records.len().saturating_sub(FEED)).take_while(|r| r.ended < cutoff).count();
+        if drop_n > 0 {
+            self.records.drain(..drop_n);
+            if self.week_start < cutoff {
+                self.week_start = cutoff;
+            }
+            self.week = None;
+        }
+        // Update cached `WeekStats` incrementally when the new record cannot
+        // alter `flakiest` or `slower`; otherwise recompute lazily from the
+        // in-memory `records` slice on next query.
+        if let Some((expires_at, stats)) = self.week.as_mut() {
+            if now >= *expires_at || rec.outcome == Outcome::Ok || rec.retried() {
+                self.week = None;
+            } else if rec.outcome != Outcome::Missed && now - rec.ended < yard_core::history::WEEK_SECS {
+                stats.runs += 1;
+                stats.building_secs += rec.build_secs;
+                stats.waiting_secs += rec.queued_secs;
+                if rec.outcome == Outcome::Failed {
+                    stats.failures += 1;
+                }
+                let rec_exp = rec.ended + yard_core::history::WEEK_SECS;
+                if rec_exp < *expires_at {
+                    *expires_at = rec_exp;
+                }
+            }
+        }
+    }
+}
+
+fn week_expires_at(records: &[RunRecord], now: f64) -> f64 {
+    records
+        .iter()
+        .filter(|r| r.outcome != Outcome::Missed && now - r.ended < yard_core::history::WEEK_SECS)
+        .map(|r| r.ended + yard_core::history::WEEK_SECS)
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Reads and caches `(records, week_stats)` without holding the cache mutex
+/// during disk I/O. Only warms the cache when neither the file signature nor
+/// `invalidate_gen` changed while reading.
+fn history_feed_with(
+    mu: &Mutex<Cache>,
+    path: &Path,
+    limit: usize,
+    now: f64,
+    read_fn: impl FnOnce(&Path, f64) -> Vec<RunRecord>,
+) -> (Vec<RunRecord>, WeekStats) {
+    let cutoff = now - yard_core::history::WEEK_SECS;
+    let sig = file_sig(path);
+    let before_gen = {
+        let Ok(mut c) = mu.lock() else {
+            let records = read_fn(path, cutoff);
+            let week = yard_core::history::week_stats(&records, now);
+            let start = records.len().saturating_sub(limit);
+            return (records[start..].to_vec(), week);
+        };
+        if c.matches(path, sig.0, &sig.1) && c.week_start <= cutoff {
+            let week = c.cached_week(now);
+            let start = c.records.len().saturating_sub(limit);
+            return (c.records[start..].to_vec(), week);
+        }
+        c.invalidate_gen
+    };
+    let records = read_fn(path, cutoff);
+    let sig_after = file_sig(path);
+    let week = yard_core::history::week_stats(&records, now);
+    let expires_at = week_expires_at(&records, now);
+    if let Ok(mut c) = mu.lock() {
+        if c.invalidate_gen == before_gen && sig_after == sig {
+            c.path = path.to_path_buf();
+            c.len = sig.0;
+            c.head = sig.1;
+            c.week_start = cutoff;
+            c.records = records.clone();
+            c.week = Some((expires_at, week.clone()));
+            c.warm = true;
+        }
+    }
+    let start = records.len().saturating_sub(limit);
+    (records[start..].to_vec(), week)
+}
+
+fn cache() -> &'static Mutex<Cache> {
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Cache::default()))
+}
+
+fn invalidate_cache(path: &Path) {
+    if let Ok(mut c) = cache().lock() {
+        if c.path == path || c.path.as_os_str().is_empty() {
+            c.invalidate();
+        }
+    }
+}
+
+fn file_sig(path: &Path) -> (u64, Vec<u8>) {
+    let Ok(mut f) = std::fs::File::open(path) else { return (0, vec![]) };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut head = vec![0u8; len.min(HEAD_BYTES as u64) as usize];
+    if !head.is_empty() && f.read_exact(&mut head).is_err() {
+        return (len, vec![]);
+    }
+    (len, head)
+}
 
 pub fn dir() -> PathBuf {
     paths::state_dir().join("history")
@@ -34,46 +196,188 @@ pub fn file() -> PathBuf {
 pub fn append(rec: &RunRecord) {
     let _ = std::fs::create_dir_all(dir());
     let path = file();
+    let pre_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let mut written = None;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        if let Ok(line) = serde_json::to_string(rec) {
-            let _ = writeln!(f, "{line}");
+        if let Ok(mut line) = serde_json::to_string(rec) {
+            line.push('\n');
+            if f.write_all(line.as_bytes()).is_ok() {
+                let post_len = f.metadata().ok().map(|m| m.len());
+                written = Some((line, post_len));
+            }
         }
     }
-    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > MAX_BYTES {
+    if let Some((line, post_len)) = written {
+        if post_len.is_some_and(|n| n > MAX_BYTES)
+            || (post_len.is_none() && std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > MAX_BYTES)
+        {
+            trim(&path, 0.0, MAX_BYTES / 4 * 3);
+        } else if let Ok(mut c) = cache().lock() {
+            if post_len == Some(pre_len + line.len() as u64) {
+                c.on_append(&path, rec, pre_len, pre_len + line.len() as u64, line.as_bytes(), yard_core::model::now());
+            } else if c.path == path || c.path.as_os_str().is_empty() {
+                // Another writer raced between `pre_len` and `write_all`, or metadata failed; leave cold.
+                c.invalidate();
+            }
+        }
+    } else if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > MAX_BYTES {
         trim(&path, 0.0, MAX_BYTES / 4 * 3);
     }
 }
 
-/// Drops records that ended before `since`, then the oldest until the rest
-/// fits in `bytes`.
-fn trim(path: &Path, since: f64, bytes: u64) {
-    let Ok(text) = std::fs::read_to_string(path) else { return };
-    let lines: Vec<&str> = text.lines().collect();
-    // In the order they ended, so the first recent one decides.
-    let ended = |l: &str| serde_json::from_str::<RunRecord>(l).map(|r| r.ended).ok();
-    let mut from = if since > 0.0 { lines.iter().position(|l| ended(l).is_some_and(|e| e >= since)).unwrap_or(0) } else { 0 };
-    let mut size: u64 = lines[from..].iter().map(|l| l.len() as u64 + 1).sum();
-    while size > bytes && from < lines.len() {
-        size -= lines[from].len() as u64 + 1;
-        from += 1;
-    }
-    if from == 0 {
+/// Iterates lines in `path` from end to start in 64 KB chunks without loading
+/// the whole file into memory, stopping early when `f` returns `false`.
+pub fn for_each_line_rev(path: &Path, mut f: impl FnMut(&str) -> bool) {
+    let Ok(mut file) = std::fs::File::open(path) else { return };
+    let Ok(mut pos) = file.metadata().map(|m| m.len()) else { return };
+    if pos == 0 {
         return;
     }
-    let keep: String = lines[from..].iter().flat_map(|l| [l, "\n"]).collect();
-    let _ = crate::history::write_whole(path, &keep);
+    let mut tail: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; REV_CHUNK as usize];
+    let mut first_end = true;
+    while pos > 0 {
+        let start = pos.saturating_sub(REV_CHUNK);
+        let n = (pos - start) as usize;
+        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf[..n]).is_err() {
+            return;
+        }
+        pos = start;
+        let mut end = n;
+        while let Some(nl) = buf[..end].iter().rposition(|&b| b == b'\n') {
+            let line_slice = &buf[nl + 1..end];
+            let stop = if tail.is_empty() {
+                if first_end && line_slice.is_empty() {
+                    false
+                } else {
+                    let s = String::from_utf8_lossy(line_slice);
+                    !f(s.strip_suffix('\r').unwrap_or(&s))
+                }
+            } else {
+                let mut joined = Vec::with_capacity(line_slice.len() + tail.len());
+                joined.extend_from_slice(line_slice);
+                joined.extend_from_slice(&tail);
+                tail.clear();
+                let s = String::from_utf8_lossy(&joined);
+                !f(s.strip_suffix('\r').unwrap_or(&s))
+            };
+            first_end = false;
+            if stop {
+                return;
+            }
+            end = nl;
+        }
+        if end > 0 {
+            if tail.is_empty() {
+                tail.extend_from_slice(&buf[..end]);
+            } else {
+                let mut joined = Vec::with_capacity(end + tail.len());
+                joined.extend_from_slice(&buf[..end]);
+                joined.extend_from_slice(&tail);
+                tail = joined;
+            }
+        }
+    }
+    if !tail.is_empty() {
+        let s = String::from_utf8_lossy(&tail);
+        let _ = f(s.strip_suffix('\r').unwrap_or(&s));
+    }
+}
+
+/// Drops records that ended before `since`, then the oldest until the rest
+/// fits in `bytes`. Streams through a temporary file instead of loading the
+/// whole file into memory. Returns true if the file was rewritten.
+fn trim(path: &Path, since: f64, bytes: u64) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let Ok(file_len) = f.metadata().map(|m| m.len()) else { return false };
+    let mut since_offset = 0u64;
+    if since > 0.0 {
+        let mut reader = BufReader::new(&mut f);
+        let mut line = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            line.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut line) else { return false };
+            if n == 0 {
+                break;
+            }
+            if serde_json::from_slice::<RunRecord>(&line).is_ok_and(|r| r.ended >= since) {
+                since_offset = offset;
+                break;
+            }
+            offset += n as u64;
+        }
+    }
+    let mut start = since_offset;
+    if file_len.saturating_sub(since_offset) > bytes {
+        let target = file_len - bytes;
+        let mut aligned = false;
+        if target > since_offset {
+            let mut b = [0u8; 1];
+            if f.seek(SeekFrom::Start(target - 1)).is_ok() && f.read_exact(&mut b).is_ok() && b[0] == b'\n' {
+                start = target;
+                aligned = true;
+            }
+        }
+        if !aligned {
+            if f.seek(SeekFrom::Start(target)).is_err() {
+                return false;
+            }
+            let mut reader = BufReader::new(&mut f);
+            let mut line = Vec::new();
+            let Ok(n) = reader.read_until(b'\n', &mut line) else { return false };
+            start = target + n as u64;
+        }
+    }
+    if start == 0 {
+        return false;
+    }
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let copied = (|| -> std::io::Result<()> {
+        let mut out = std::fs::File::create(&tmp)?;
+        std::io::copy(&mut f, &mut out)?;
+        out.sync_all()?;
+        Ok(())
+    })();
+    drop(f);
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    let ok = std::fs::rename(&tmp, path).is_ok();
+    if ok {
+        invalidate_cache(path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    ok
 }
 
 /// Keeps a file of records, such as a peer's copy, as small as History.
-pub fn keep_small(path: &Path) {
-    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_BYTES {
-        trim(path, 0.0, MAX_BYTES / 4 * 3);
+/// Returns true if the file was trimmed.
+pub fn keep_small(path: &Path) -> bool {
+    keep_small_at(path, MAX_BYTES, MAX_BYTES / 4 * 3)
+}
+
+/// Trims a line-oriented log or JSONL file when it exceeds `max_bytes`,
+/// keeping whole trailing lines totaling at most `keep_bytes`.
+pub fn keep_small_at(path: &Path, max_bytes: u64, keep_bytes: u64) -> bool {
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) <= max_bytes {
+        return false;
     }
+    trim(path, 0.0, keep_bytes)
 }
 
 /// Drops records past their time.
 pub fn expire_records(now: f64) {
-    trim(&file(), now - KEEP_SECS, MAX_BYTES);
+    let path = file();
+    trim(&path, now - KEEP_SECS, MAX_BYTES);
+    invalidate_cache(&path);
 }
 
 /// The newest `limit` records, oldest first, optionally for one task.
@@ -84,12 +388,40 @@ pub fn read(task: Option<&str>, limit: usize) -> Vec<RunRecord> {
 /// The newest `limit` records and every one that ended at `since` or later,
 /// however many, oldest first, optionally for one task.
 pub fn read_since(task: Option<&str>, limit: usize, since: f64) -> Vec<RunRecord> {
-    let Ok(text) = std::fs::read_to_string(file()) else { return vec![] };
-    let mut out = newest(text.lines().rev(), task, limit, since);
+    read_since_in(&file(), task, limit, since)
+}
+
+/// Cached `(records, week_stats)` for the full history feed (`task == None`
+/// and `limit <= FEED`). Falls back to reverse chunked reads otherwise.
+pub fn history_feed(task: Option<&str>, limit: usize, now: f64) -> (Vec<RunRecord>, WeekStats) {
+    let path = file();
+    if task.is_none() && limit <= FEED {
+        return history_feed_with(cache(), &path, limit, now, |p, cutoff| read_since_in(p, None, FEED, cutoff));
+    }
+    let all = read_since_in(&path, task, limit, now - yard_core::history::WEEK_SECS);
+    let week = yard_core::history::week_stats(&all, now);
+    let records = all[all.len().saturating_sub(limit)..].to_vec();
+    (records, week)
+}
+
+fn read_since_in(path: &Path, task: Option<&str>, limit: usize, since: f64) -> Vec<RunRecord> {
+    let mut out: Vec<RunRecord> = vec![];
+    for_each_line_rev(path, |l| {
+        let Ok(r) = serde_json::from_str::<RunRecord>(l) else { return true };
+        if task.is_some_and(|t| r.task != t) {
+            return true;
+        }
+        if out.len() >= limit && r.ended < since {
+            return false;
+        }
+        out.push(r);
+        true
+    });
     out.reverse();
     out
 }
 
+#[cfg(test)]
 fn newest<'a>(lines: impl Iterator<Item = &'a str>, task: Option<&str>, limit: usize, since: f64) -> Vec<RunRecord> {
     let mut out: Vec<RunRecord> = vec![];
     for r in lines.filter_map(|l| serde_json::from_str::<RunRecord>(l).ok()).filter(|r| task.is_none_or(|t| r.task == t)) {
@@ -107,15 +439,41 @@ pub const RUNS_MAX: usize = 2000;
 /// Records that ended at `after` or later, in the order they ended, at most
 /// `limit`: the first ones after a peer's mirror leaves off.
 pub fn read_after(after: f64, limit: usize) -> Vec<RunRecord> {
-    let Ok(text) = std::fs::read_to_string(file()) else { return vec![] };
-    text.lines().filter_map(|l| serde_json::from_str::<RunRecord>(l).ok()).filter(|r| r.ended >= after).take(limit).collect()
+    let Ok(f) = std::fs::File::open(file()) else { return vec![] };
+    let mut out = vec![];
+    if limit == 0 {
+        return out;
+    }
+    for line in BufReader::new(f).lines().map_while(Result::ok) {
+        let Ok(r) = serde_json::from_str::<RunRecord>(&line) else { continue };
+        if r.ended >= after {
+            out.push(r);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// The record of one run, wherever it is in the file.
 pub fn find(run: u64) -> Option<RunRecord> {
-    let text = std::fs::read_to_string(file()).ok()?;
+    find_in(&file(), run)
+}
+
+fn find_in(path: &Path, run: u64) -> Option<RunRecord> {
     let key = format!("\"run\":{run},");
-    text.lines().rev().filter(|l| l.contains(&key)).find_map(|l| serde_json::from_str::<RunRecord>(l).ok().filter(|r| r.run == run))
+    let mut found = None;
+    for_each_line_rev(path, |l| {
+        if l.contains(&key) {
+            if let Some(r) = serde_json::from_str::<RunRecord>(l).ok().filter(|r| r.run == run) {
+                found = Some(r);
+                return false;
+            }
+        }
+        true
+    });
+    found
 }
 
 /// Copies the end of a task's log next to the history and returns its path.
@@ -317,5 +675,127 @@ mod tests {
         left.sort();
         assert_eq!(left, ["1.log", "4.log"]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reverse_chunked_reads_handle_chunk_and_utf8_boundaries() {
+        let f = std::env::temp_dir().join(format!("yard-rev-chunk-{}.jsonl", std::process::id()));
+        // Build > 3 chunks (200 KB+) containing multi-byte UTF-8 labels so
+        // records and multi-byte characters cross 64 KB read boundaries.
+        let mut text = String::new();
+        let pad = "é✓🦀".repeat(40);
+        let base = 1_800_000_000.0;
+        let total = 1000u64;
+        for i in 0..total {
+            let ended = base + i as f64;
+            let rec = format!(
+                r#"{{"run":{i},"task":"t","label":"{pad}-{i}","requested":{ended},"started":{ended},"ended":{ended},"outcome":"ok","build_secs":1}}"#
+            );
+            text.push_str(&rec);
+            text.push('\n');
+        }
+        assert!(text.len() > (REV_CHUNK * 3) as usize);
+        std::fs::write(&f, &text).unwrap();
+
+        // Exact line-by-line parity with `str::lines().rev()` (including UTF-8).
+        let mut got_lines = Vec::new();
+        for_each_line_rev(&f, |l| {
+            got_lines.push(l.to_string());
+            true
+        });
+        let want_lines: Vec<String> = text.lines().rev().map(str::to_string).collect();
+        assert_eq!(got_lines.len(), want_lines.len());
+        assert_eq!(got_lines, want_lines);
+
+        // `read_since_in` crosses 64 KB boundaries cleanly and stops past cutoff.
+        let recent = read_since_in(&f, None, 10, base + 900.0);
+        assert_eq!(recent.len(), 100);
+        assert_eq!(recent.first().unwrap().run, 900);
+        assert_eq!(recent.last().unwrap().run, 999);
+        assert!(recent.last().unwrap().label.starts_with(&pad));
+
+        // `find_in` locates records in the first chunk, middle, and last chunk.
+        for target in [0, 350, 999] {
+            let found = find_in(&f, target).unwrap();
+            assert_eq!(found.run, target);
+            assert_eq!(found.label, format!("{pad}-{target}"));
+        }
+        assert!(find_in(&f, 99999).is_none());
+
+        // Partial trailing line without newline is still yielded cleanly.
+        let partial_path = std::env::temp_dir().join(format!("yard-rev-partial-{}.jsonl", std::process::id()));
+        let mut raw = text.into_bytes();
+        // Force a line right across the 64 KB mark with no final newline.
+        raw.pop();
+        std::fs::write(&partial_path, &raw).unwrap();
+        assert_eq!(find_in(&partial_path, total - 1).unwrap().run, total - 1);
+        assert_eq!(find_in(&partial_path, 0).unwrap().run, 0);
+
+        // Incremental cache updates on append and invalidates on trim.
+        let c = Mutex::new(Cache::default());
+        let (recs, w) = history_feed_with(&c, &f, FEED, base + 1000.0, |p, cutoff| read_since_in(p, None, FEED, cutoff));
+        assert_eq!(recs.len(), FEED);
+        assert_eq!(w.runs, total as usize);
+        let pre = std::fs::metadata(&f).unwrap().len();
+        let extra = format!(
+            r#"{{"run":1000,"task":"t","label":"x","requested":{},"started":{},"ended":{},"outcome":"failed","build_secs":5}}"#,
+            base + 1000.0,
+            base + 1000.0,
+            base + 1000.0
+        ) + "\n";
+        let extra_rec: RunRecord = serde_json::from_str(extra.trim()).unwrap();
+        let mut file = std::fs::OpenOptions::new().append(true).open(&f).unwrap();
+        file.write_all(extra.as_bytes()).unwrap();
+        drop(file);
+        let post = std::fs::metadata(&f).unwrap().len();
+        c.lock().unwrap().on_append(&f, &extra_rec, pre, post, extra.as_bytes(), base + 1000.0);
+        let (recs2, w2) = history_feed_with(&c, &f, FEED, base + 1000.0, |p, cutoff| read_since_in(p, None, FEED, cutoff));
+        assert_eq!(recs2.last().unwrap().run, 1000);
+        assert_eq!((w2.runs, w2.failures), (total as usize + 1, 1));
+        assert!(trim(&f, base + 950.0, u64::MAX));
+        assert_eq!(find_in(&f, 949), None);
+        assert_eq!(find_in(&f, 950).unwrap().run, 950);
+
+        // Concurrent append during cold load leaves the cache cold (no double-count).
+        let raced = Mutex::new(Cache::default());
+        let raced_rec = format!(
+            r#"{{"run":1001,"task":"t","label":"y","requested":{},"started":{},"ended":{},"outcome":"failed","build_secs":3}}"#,
+            base + 1001.0,
+            base + 1001.0,
+            base + 1001.0
+        ) + "\n";
+        let (got_raced, _) = history_feed_with(&raced, &f, FEED, base + 1001.0, |p, cutoff| {
+            let mut file = std::fs::OpenOptions::new().append(true).open(p).unwrap();
+            file.write_all(raced_rec.as_bytes()).unwrap();
+            drop(file);
+            read_since_in(p, None, FEED, cutoff)
+        });
+        assert_eq!(got_raced.last().unwrap().run, 1001);
+        assert!(!raced.lock().unwrap().warm, "cache must remain cold when file changed mid-read");
+
+        // Concurrent invalidation during cold load leaves the cache cold.
+        let inv = Mutex::new(Cache::default());
+        let (_, _) = history_feed_with(&inv, &f, FEED, base + 1001.0, |p, cutoff| {
+            inv.lock().unwrap().invalidate();
+            read_since_in(p, None, FEED, cutoff)
+        });
+        assert!(!inv.lock().unwrap().warm, "cache must remain cold when invalidated mid-read");
+        assert_eq!(inv.lock().unwrap().invalidate_gen, 1);
+
+        // Cold-cache invalidation still bumps `invalidate_gen` so an in-flight read cannot warm it.
+        let cold = Mutex::new(Cache::default());
+        let (_, _) = history_feed_with(&cold, &f, FEED, base + 1001.0, |p, cutoff| {
+            let mut c = cold.lock().unwrap();
+            if c.path == p || c.path.as_os_str().is_empty() {
+                c.invalidate();
+            }
+            drop(c);
+            read_since_in(p, None, FEED, cutoff)
+        });
+        assert!(!cold.lock().unwrap().warm, "cold cache invalidation must leave in-flight read cold");
+        assert_eq!(cold.lock().unwrap().invalidate_gen, 1);
+
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_file(&partial_path);
     }
 }
