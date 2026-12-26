@@ -75,6 +75,10 @@ pub struct RunRecord {
     /// The place it ran on; absent for here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
+    /// The tests its log names as failed (`errors::failed_tests`), for a
+    /// failed run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_tests: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -619,6 +623,7 @@ mod tests {
             log: None,
             trigger: Trigger::Manual,
             place: None,
+            failed_tests: vec![],
         }
     }
 

@@ -725,8 +725,10 @@ Every finished run appends one JSON line to
 `~/.local/state/switchyard/history/runs.jsonl` (outcome and exit code, the
 first error, each step's time and attempts, time in the main-line queue, peak
 memory and the cap, params and variant, the commit and branch at start, and
-its `trigger`: `manual`, `schedule`, `timer` or `mark`, and the `place` a
-run went to when it was not here) and
+its `trigger`: `manual`, `schedule`, `timer` or `mark`, the `place` a
+run went to when it was not here, and for a failed run `failed_tests`: the
+tests its log names as failed, from libtest, unittest, pytest and go test
+lines, or else plain `FAIL: <what>` lines, at most 50) and
 keeps a copy of the end of its log under `history/logs/<task>/<run>.log`, the
 20 written last per task. A run id is the milliseconds since 1970 its daemon
 started at, times a million, plus a counter, so ids grow across restarts; ids

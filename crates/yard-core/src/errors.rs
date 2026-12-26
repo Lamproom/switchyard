@@ -180,6 +180,56 @@ pub fn failing_section<'a>(lines: &'a [&'a str], step: Option<usize>) -> (usize,
     }
 }
 
+/// The tests a failed run's log names as failed, in order, each once: libtest
+/// (`test a::b ... FAILED`), unittest (`FAIL: test_x (mod.Class)`), pytest
+/// (`FAILED tests/t.py::test_x`), go (`--- FAIL: TestX`), and failing that a
+/// plain `FAIL: <what>` line (the Godot suites' own runners). History keeps
+/// them on the run's record, so which tests ever fail outlives the logs: a
+/// slow test that never has is a candidate for a nightly tier.
+pub fn failed_tests(lines: &[&str]) -> Vec<String> {
+    const MOST: usize = 50;
+    static RES: OnceLock<[Regex; 5]> = OnceLock::new();
+    let [libtest, unittest, pytest, go, plain] = RES.get_or_init(|| {
+        [
+            Regex::new(r"^test (\S+) \.\.\. FAILED\s*$").unwrap(),
+            Regex::new(r"^(?:FAIL|ERROR): (\S+) \(([^)\s]+)\)").unwrap(),
+            Regex::new(r"^FAILED (\S+::\S+)").unwrap(),
+            Regex::new(r"^\s*--- FAIL: (\S+)").unwrap(),
+            Regex::new(r"^\s*(?:FAIL|FAILED)[:\s]+(\S.*?)\s*$").unwrap(),
+        ]
+    });
+    let mut out: Vec<String> = vec![];
+    fn push(out: &mut Vec<String>, t: String) {
+        let t: String = t.chars().take(160).collect();
+        if out.len() < MOST && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    for raw in lines {
+        let l = strip_ansi(raw);
+        if let Some(c) = libtest.captures(&l) {
+            push(&mut out, c[1].to_string());
+        } else if let Some(c) = unittest.captures(&l) {
+            // 3.11 and later name the test in the parentheses already.
+            let (name, place) = (&c[1], &c[2]);
+            push(&mut out, if place.ends_with(&format!(".{name}")) { place.to_string() } else { format!("{place}.{name}") });
+        } else if let Some(c) = pytest.captures(&l) {
+            push(&mut out, c[1].to_string());
+        } else if let Some(c) = go.captures(&l) {
+            push(&mut out, c[1].to_string());
+        }
+    }
+    if out.is_empty() {
+        for raw in lines {
+            let l = strip_ansi(raw);
+            if let Some(c) = plain.captures(&l) {
+                push(&mut out, c[1].to_string());
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,5 +326,32 @@ mod tests {
         assert_eq!(broker_no_grant(&["{\"error\":\"denied\",\"names\":[\"X\"]}", "no_grant"]), None);
         assert!(unattended_trigger(Some("schedule")) && unattended_trigger(Some("timer")));
         assert!(!unattended_trigger(Some("manual")) && !unattended_trigger(None));
+    }
+
+    #[test]
+    fn failed_tests_are_named_by_each_runner_once() {
+        let log = [
+            "test walk::boot::tests::c64 ... FAILED",
+            "test walk::ok ... ok",
+            "test walk::boot::tests::c64 ... FAILED",
+            "FAIL: test_a (tests.test_app.AppTest)",
+            "ERROR: test_b (tests.test_app.AppTest.test_b)",
+            "FAILED tests/test_x.py::test_y - AssertionError: no",
+            "    --- FAIL: TestPick (0.00s)",
+            "FAIL: something plain",
+        ];
+        assert_eq!(
+            failed_tests(&log),
+            vec![
+                "walk::boot::tests::c64",
+                "tests.test_app.AppTest.test_a",
+                "tests.test_app.AppTest.test_b",
+                "tests/test_x.py::test_y",
+                "TestPick",
+            ]
+        );
+        // A runner of its own: its FAIL lines are the names.
+        assert_eq!(failed_tests(&["ok: fine", "FAIL: the card has a Use now button", "1 failures"]), vec!["the card has a Use now button"]);
+        assert!(failed_tests(&["all good"]).is_empty());
     }
 }

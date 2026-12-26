@@ -2743,6 +2743,12 @@ impl Daemon {
         } else {
             0.0
         };
+        let failed_tests = if outcome == Outcome::Failed {
+            let text = read_tail(&def.log, 4 * 1024 * 1024);
+            yard_core::errors::failed_tests(&text.lines().collect::<Vec<_>>())
+        } else {
+            vec![]
+        };
         let log = crate::runlog::archive_log(&def.log, id, m.run);
         if matches!(outcome, Outcome::Ok | Outcome::Failed) {
             self.made_up(id);
@@ -2771,6 +2777,7 @@ impl Daemon {
             log,
             trigger: if m.scheduled { Trigger::Schedule } else { Trigger::Manual },
             place: m.place.clone(),
+            failed_tests,
         };
         if def.target.is_some() {
             self.delivered(id, outcome, rec.git.as_ref(), rec.message.as_ref(), t);
@@ -2830,6 +2837,7 @@ impl Daemon {
             log: None,
             trigger: Trigger::Mark,
             place: None,
+            failed_tests: vec![],
         };
         crate::runlog::append(&rec);
         self.run_hook(&rec, &def.tags, &def.dir, None);
@@ -3117,6 +3125,7 @@ impl Daemon {
             log: None,
             trigger: Trigger::Schedule,
             place: None,
+            failed_tests: vec![],
         };
         crate::runlog::append(&rec);
         if let Some(def) = self.def(id) {
@@ -3349,6 +3358,7 @@ impl Daemon {
             log: crate::runlog::archive_log(&log, &id, run),
             trigger: Trigger::Timer,
             place: None,
+            failed_tests: vec![],
         };
         crate::runlog::append(&rec);
         self.run_hook(&rec, &w.tags, &paths::home(), None);
