@@ -9,6 +9,7 @@ authors.workspace = true
 
 [dependencies]
 yard-core = { path = "../yard-core" }
+bar-anchor.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
@@ -16,9 +17,6 @@ toml.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-bar-anchor.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -85,8 +85,8 @@ pub fn board(cmd: BoardCmd, rest: &[String]) -> Result<i32> {
         BoardCmd::Hide => Request::Hide,
         _ => {
             let (cfg, _) = Config::load();
-            let anchor = yard_core::hypr::anchor(&cfg.board.bar_namespace, center)
-                .or_else(|| center.then(|| yard_core::model::Anchor { center: true, ..Default::default() }));
+            let anchor = bar_anchor::anchor(&cfg.board.bar_namespace, bar_anchor::BarHint::default(), center)
+                .or_else(|| center.then(|| bar_anchor::Anchor { center: true, ..Default::default() }));
             match cmd {
                 BoardCmd::Toggle => Request::Toggle { anchor },
                 _ => Request::Show { anchor },
@@ -1152,13 +1152,17 @@ pub fn doctor() -> Result<i32> {
     let board_name = if cfg!(target_os = "linux") { "yard-board" } else { "yard-tray" };
     let board = sys::sibling_binary(board_name);
     all &= check(board.exists() || which(board_name), board_name, "install the board next to yard");
-    let hypr = yard_core::hypr::socket().is_some();
+    let compositor = bar_anchor::compositor();
     if cfg!(target_os = "linux") {
-        check(hypr, "Hyprland IPC", "not under Hyprland: the board opens centered");
+        let label = match compositor {
+            Some(wm) => format!("{wm} IPC"),
+            None => "compositor IPC".into(),
+        };
+        check(compositor.is_some(), &label, "not under Hyprland, sway or niri: the board opens centered");
     }
-    if hypr {
-        let a = yard_core::hypr::anchor(&cfg.board.bar_namespace, false);
-        let edge = a.as_ref().map(|a| format!("{:?}", a.edge).to_lowercase()).unwrap_or_default();
+    if compositor.is_some() {
+        let a = bar_anchor::anchor(&cfg.board.bar_namespace, bar_anchor::BarHint::default(), false);
+        let edge = a.as_ref().map(|a| a.edge.as_str()).unwrap_or_default();
         check(
             a.is_some(),
             &format!("bar \"{}\" found, {edge} edge", cfg.board.bar_namespace),

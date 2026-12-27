@@ -161,5 +161,6 @@ fn anchor_for(rect: tray_icon::Rect) -> Anchor {
         reserved: [0.0; 4],
         center: false,
         physical: true,
+        inset: 0.0,
     }
 }

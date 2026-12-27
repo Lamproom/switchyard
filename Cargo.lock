@@ -5147,6 +5147,7 @@ name = "yard-core"
 version = "0.14.0"
 dependencies = [
  "anyhow",
+ "bar-anchor",
  "chrono",
  "glob",
  "libc",

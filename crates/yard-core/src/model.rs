@@ -799,34 +799,7 @@ pub struct ShelfData {
     pub binds: Vec<ShelfItem>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum Edge {
-    Top,
-    #[default]
-    Bottom,
-    Left,
-    Right,
-}
-
-/// Where the board should open, in monitor-local logical pixels.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(default)]
-pub struct Anchor {
-    pub monitor: Option<String>,
-    pub edge: Edge,
-    /// Click position relative to the monitor's top-left corner.
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-    /// Space other surfaces reserve: left, top, right, bottom.
-    pub reserved: [f64; 4],
-    pub center: bool,
-    /// Coordinates are global physical pixels (tray icons) rather than
-    /// monitor-local logical ones (Hyprland).
-    pub physical: bool,
-}
+pub use bar_anchor::{Anchor, Edge};
 
 pub fn now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
