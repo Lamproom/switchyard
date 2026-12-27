@@ -41,11 +41,33 @@ pub struct Config {
     pub here: HereConfig,
     /// Serve the read-only summary over HTTP; `None` serves nothing.
     pub summary: Option<crate::summary::SummaryConfig>,
+    /// Phone viewer server (`yard serve` / `yard pair`).
+    pub phone: PhoneConfig,
     /// Optional local Roundhouse daemon socket for fleet health and live stats.
     pub roundhouse: RoundhouseConfig,
     /// Other machines' daemons this one keeps a link to.
     #[serde(rename = "peer")]
     pub peers: Vec<PeerConfig>,
+}
+
+/// `[phone]` in the config: the read-only HTTPS/HTTP viewer server (`yard serve`)
+/// and pairing link (`yard pair`) for the Android app.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct PhoneConfig {
+    /// Address and port to listen on, e.g. "192.168.1.55:8447".
+    pub listen: String,
+    /// Address written into `yard pair` links; empty picks this machine's LAN IP.
+    pub url: String,
+    /// Optional PEM certificate and key: when both are set, `yard serve` speaks HTTPS.
+    pub cert: String,
+    pub key: String,
+}
+
+impl Default for PhoneConfig {
+    fn default() -> Self {
+        PhoneConfig { listen: "0.0.0.0:8447".into(), url: String::new(), cert: String::new(), key: String::new() }
+    }
 }
 
 /// Local Roundhouse daemon location for health bridging and `yard link`.
@@ -357,6 +379,7 @@ impl Default for Config {
             serve: None,
             here: HereConfig::default(),
             summary: None,
+            phone: PhoneConfig::default(),
             roundhouse: RoundhouseConfig::default(),
             peers: vec![],
         }

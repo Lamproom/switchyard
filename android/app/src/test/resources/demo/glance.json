@@ -1,0 +1,69 @@
+{
+  "wire": 1,
+  "version": 1,
+  "now": 1796250000.0,
+  "machine": "desk",
+  "lamp": {
+    "state": "failed",
+    "count": 1,
+    "tooltip": "failed: atlas deploy\nbuilding: lanternfall · godot export, hollowdeep · cargo test\nqueued: storefront · pnpm build\noverdue: hollowdeep sim"
+  },
+  "active_count": 2,
+  "queued_count": 1,
+  "clears_in": 167.0,
+  "summary": "1 waiting · clears in ~3m",
+  "active": [
+    {
+      "id": "exec.lanternfall.godot-export",
+      "label": "godot export",
+      "from": "lanternfall",
+      "place": "forge",
+      "step": "2/3 pack",
+      "since": 1796249835.0,
+      "usual": 280.0,
+      "progress": 0.5892857142857143
+    },
+    {
+      "id": "exec.hollowdeep.cargo-test",
+      "label": "cargo test",
+      "from": "hollowdeep",
+      "place": "anvil",
+      "step": "test",
+      "since": 1796249952.0,
+      "usual": 120.0,
+      "progress": 0.4
+    }
+  ],
+  "needs": [
+    {
+      "id": "atlas-deploy",
+      "kind": "failed",
+      "mark": "✕",
+      "label": "atlas deploy",
+      "why": "failed 12m · E0308"
+    },
+    {
+      "id": "hollowdeep-sim",
+      "kind": "missed",
+      "mark": "▲",
+      "label": "hollowdeep sim",
+      "why": "missed 03:00 · next 03:00"
+    }
+  ],
+  "probes_down": [
+    {
+      "machine": "forge",
+      "id": "media",
+      "label": "media server",
+      "status": "down",
+      "reason": "Connection refused"
+    }
+  ],
+  "peers_down": [
+    {
+      "name": "handheld",
+      "since": 1796235600.0,
+      "reason": "No route to host"
+    }
+  ]
+}

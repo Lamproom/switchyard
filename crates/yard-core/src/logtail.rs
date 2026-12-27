@@ -227,7 +227,7 @@ pub fn last_lines(text: &str, n: usize) -> Vec<String> {
 
 /// One line as shown: no color codes, and nothing a text view would take for
 /// another line break.
-fn clean(line: &str) -> String {
+pub fn clean(line: &str) -> String {
     let l = strip_ansi(line.trim_end_matches('\r'));
     if l.contains(['\r', '\u{2029}']) {
         l.replace(['\r', '\u{2029}'], " ")

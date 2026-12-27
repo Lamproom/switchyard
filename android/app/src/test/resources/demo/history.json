@@ -1,0 +1,467 @@
+{
+  "offset": -21600,
+  "records": [
+    {
+      "run": 101,
+      "task": "atlas-deploy",
+      "label": "atlas deploy",
+      "requested": 1796249214.0,
+      "started": 1796249226.0,
+      "ended": 1796249280.0,
+      "outcome": "failed",
+      "code": 101,
+      "message": "exit 101 in step 2 of 2",
+      "error": {
+        "index": 12,
+        "text": "error[E0308]: mismatched types in deploy config",
+        "file": "src/deploy.rs",
+        "line": 42,
+        "col": 9,
+        "matcher": "rust"
+      },
+      "steps": [
+        {
+          "name": "build",
+          "secs": 37.8,
+          "attempts": 1
+        },
+        {
+          "name": "pack",
+          "secs": 16.2,
+          "attempts": 1
+        }
+      ],
+      "queued_secs": 12.0,
+      "build_secs": 54.0,
+      "run_secs": 0.0,
+      "peak_mem": 2100000000,
+      "mem_cap": 8589934592,
+      "mem_from": "learned: most 4.1 GB in last 6 good runs",
+      "params": {},
+      "variant": null,
+      "git": {
+        "sha": "3f2a165",
+        "branch": "main",
+        "dirty": 0
+      },
+      "log": null,
+      "trigger": "manual",
+      "place": "forge",
+      "failed_tests": [
+        "deploy::config_parses"
+      ]
+    },
+    {
+      "run": 100,
+      "task": "lanternfall-build",
+      "label": "lanternfall build",
+      "requested": 1796247446.0,
+      "started": 1796247458.0,
+      "ended": 1796247600.0,
+      "outcome": "ok",
+      "code": 0,
+      "message": null,
+      "error": null,
+      "steps": [
+        {
+          "name": "build",
+          "secs": 99.39999999999999,
+          "attempts": 1
+        },
+        {
+          "name": "pack",
+          "secs": 42.6,
+          "attempts": 1
+        }
+      ],
+      "queued_secs": 12.0,
+      "build_secs": 142.0,
+      "run_secs": 0.0,
+      "peak_mem": 4600000000,
+      "mem_cap": 8589934592,
+      "mem_from": "learned: most 4.1 GB in last 6 good runs",
+      "params": {},
+      "variant": null,
+      "git": {
+        "sha": "3f2a164",
+        "branch": "main",
+        "dirty": 0
+      },
+      "log": null,
+      "trigger": "manual",
+      "place": "forge"
+    },
+    {
+      "run": 99,
+      "task": "lanternfall-build",
+      "label": "lanternfall build",
+      "requested": 1796245050.0,
+      "started": 1796245062.0,
+      "ended": 1796245200.0,
+      "outcome": "ok",
+      "code": 0,
+      "message": null,
+      "error": null,
+      "steps": [
+        {
+          "name": "build",
+          "secs": 96.6,
+          "attempts": 1
+        },
+        {
+          "name": "pack",
+          "secs": 41.4,
+          "attempts": 1
+        }
+      ],
+      "queued_secs": 12.0,
+      "build_secs": 138.0,
+      "run_secs": 0.0,
+      "peak_mem": 4400000000,
+      "mem_cap": 8589934592,
+      "mem_from": "learned: most 4.1 GB in last 6 good runs",
+      "params": {},
+      "variant": null,
+      "git": {
+        "sha": "3f2a163",
+        "branch": "main",
+        "dirty": 0
+      },
+      "log": null,
+      "trigger": "manual",
+      "place": "forge"
+    },
+    {
+      "run": 98,
+      "task": "exec.hollowdeep.cargo-clippy",
+      "label": "hollowdeep · cargo clippy",
+      "requested": 1796249528.0,
+      "started": 1796249540.0,
+      "ended": 1796249610.0,
+      "outcome": "ok",
+      "code": 0,
+      "message": null,
+      "error": null,
+      "steps": [
+        {
+          "name": "build",
+          "secs": 49.0,
+          "attempts": 1
+        },
+        {
+          "name": "pack",
+          "secs": 21.0,
+          "attempts": 1
+        }
+      ],
+      "queued_secs": 12.0,
+      "build_secs": 70.0,
+      "run_secs": 0.0,
+      "peak_mem": 1800000000,
+      "mem_cap": 8589934592,
+      "mem_from": "learned: most 4.1 GB in last 6 good runs",
+      "params": {},
+      "variant": null,
+      "git": {
+        "sha": "3f2a162",
+        "branch": "main",
+        "dirty": 0
+      },
+      "log": null,
+      "trigger": "manual",
+      "place": "forge"
+    },
+    {
+      "run": 97,
+      "task": "backup-verify",
+      "label": "backup verify",
+      "requested": 1796242760.0,
+      "started": 1796242772.0,
+      "ended": 1796242800.0,
+      "outcome": "ok",
+      "code": 0,
+      "message": null,
+      "error": null,
+      "steps": [
+        {
+          "name": "build",
+          "secs": 19.599999999999998,
+          "attempts": 1
+        },
+        {
+          "name": "pack",
+          "secs": 8.4,
+          "attempts": 1
+        }
+      ],
+      "queued_secs": 12.0,
+      "build_secs": 28.0,
+      "run_secs": 0.0,
+      "peak_mem": 220000000,
+      "mem_cap": 8589934592,
+      "mem_from": "learned: most 4.1 GB in last 6 good runs",
+      "params": {},
+      "variant": null,
+      "git": {
+        "sha": "3f2a161",
+        "branch": "main",
+        "dirty": 0
+      },
+      "log": null,
+      "trigger": "manual",
+      "place": "forge"
+    },
+    {
+      "run": 96,
+      "task": "atlas-deploy",
+      "label": "atlas deploy",
+      "requested": 1796163526.0,
+      "started": 1796163538.0,
+      "ended": 1796163600.0,
+      "outcome": "ok",
+      "code": 0,
+      "message": null,
+      "error": null,
+      "steps": [
+        {
+          "name": "build",
+          "secs": 43.4,
+          "attempts": 1
+        },
+        {
+          "name": "pack",
+          "secs": 18.599999999999998,
+          "attempts": 1
+        }
+      ],
+      "queued_secs": 12.0,
+      "build_secs": 62.0,
+      "run_secs": 0.0,
+      "peak_mem": 2050000000,
+      "mem_cap": 8589934592,
+      "mem_from": "learned: most 4.1 GB in last 6 good runs",
+      "params": {},
+      "variant": null,
+      "git": {
+        "sha": "3f2a160",
+        "branch": "main",
+        "dirty": 0
+      },
+      "log": null,
+      "trigger": "manual",
+      "place": "forge"
+    },
+    {
+      "run": 95,
+      "task": "lanternfall-build",
+      "label": "lanternfall build",
+      "requested": 1796159900.0,
+      "started": 1796159912.0,
+      "ended": 1796160000.0,
+      "outcome": "failed",
+      "code": 1,
+      "message": "exit 1 in step 2 of 2",
+      "error": null,
+      "steps": [
+        {
+          "name": "build",
+          "secs": 61.599999999999994,
+          "attempts": 1
+        },
+        {
+          "name": "pack",
+          "secs": 26.4,
+          "attempts": 1
+        }
+      ],
+      "queued_secs": 12.0,
+      "build_secs": 88.0,
+      "run_secs": 0.0,
+      "peak_mem": 4100000000,
+      "mem_cap": 8589934592,
+      "mem_from": "learned: most 4.1 GB in last 6 good runs",
+      "params": {},
+      "variant": null,
+      "git": {
+        "sha": "3f2a15f",
+        "branch": "main",
+        "dirty": 0
+      },
+      "log": null,
+      "trigger": "manual",
+      "place": "forge",
+      "failed_tests": [
+        "deploy::config_parses"
+      ]
+    },
+    {
+      "run": 94,
+      "task": "lanternfall-build",
+      "label": "lanternfall build",
+      "requested": 1796161843.0,
+      "started": 1796161855.0,
+      "ended": 1796162000.0,
+      "outcome": "ok",
+      "code": 0,
+      "message": null,
+      "error": null,
+      "steps": [
+        {
+          "name": "build",
+          "secs": 101.5,
+          "attempts": 1
+        },
+        {
+          "name": "pack",
+          "secs": 43.5,
+          "attempts": 1
+        }
+      ],
+      "queued_secs": 12.0,
+      "build_secs": 145.0,
+      "run_secs": 0.0,
+      "peak_mem": 4500000000,
+      "mem_cap": 8589934592,
+      "mem_from": "learned: most 4.1 GB in last 6 good runs",
+      "params": {},
+      "variant": null,
+      "git": {
+        "sha": "3f2a15e",
+        "branch": "main",
+        "dirty": 0
+      },
+      "log": null,
+      "trigger": "manual",
+      "place": "forge"
+    }
+  ],
+  "days": [
+    {
+      "label": "TODAY",
+      "episodes": [
+        {
+          "task": "exec.hollowdeep.cargo-clippy",
+          "who": "hollowdeep · cargo clippy",
+          "lamp": "Go",
+          "what": "ok",
+          "sub": "1m 10s median",
+          "chip": null,
+          "when": "16:13",
+          "marks": [
+            "go"
+          ],
+          "detail": "3f2a162 on main.",
+          "runs": [
+            98
+          ],
+          "ended": 1796249610.0
+        },
+        {
+          "task": "atlas-deploy",
+          "who": "atlas deploy",
+          "lamp": "Stop",
+          "what": "failed",
+          "sub": "E0308 deploy.rs:42",
+          "chip": [
+            "still red",
+            "bad"
+          ],
+          "when": "16:08",
+          "marks": [
+            "stop"
+          ],
+          "detail": "Failing since 16:08 (12m 0s ago). exit 101 in step 2 of 2",
+          "runs": [
+            101
+          ],
+          "ended": 1796249280.0
+        },
+        {
+          "task": "lanternfall-build",
+          "who": "lanternfall build",
+          "lamp": "Go",
+          "what": "2 ok",
+          "sub": "2m 22s median",
+          "chip": null,
+          "when": "since 14:57",
+          "marks": [
+            "go",
+            "go"
+          ],
+          "detail": "3f2a163 to 3f2a164 on main.",
+          "runs": [
+            99,
+            100
+          ],
+          "ended": 1796247600.0
+        },
+        {
+          "task": "backup-verify",
+          "who": "backup verify",
+          "lamp": "Go",
+          "what": "ok",
+          "sub": "28s median",
+          "chip": null,
+          "when": "14:20",
+          "marks": [
+            "go"
+          ],
+          "detail": "3f2a161 on main.",
+          "runs": [
+            97
+          ],
+          "ended": 1796242800.0
+        }
+      ]
+    },
+    {
+      "label": "YESTERDAY",
+      "episodes": [
+        {
+          "task": "atlas-deploy",
+          "who": "atlas deploy",
+          "lamp": "Go",
+          "what": "ok",
+          "sub": "1m 2s median",
+          "chip": null,
+          "when": "16:20",
+          "marks": [
+            "go"
+          ],
+          "detail": "3f2a160 on main.",
+          "runs": [
+            96
+          ],
+          "ended": 1796163600.0
+        },
+        {
+          "task": "lanternfall-build",
+          "who": "lanternfall build",
+          "lamp": "Fix",
+          "what": "broken for 33m, fixed by 3f2a15e",
+          "sub": "1 fail · exit 1 in step 2 of 2",
+          "chip": null,
+          "when": "15:53",
+          "marks": [
+            "stop",
+            "go"
+          ],
+          "detail": "First failure at 15:20 on 3f2a15f. Passed again at 15:53.",
+          "runs": [
+            95,
+            94
+          ],
+          "ended": 1796162000.0
+        }
+      ]
+    }
+  ],
+  "week": {
+    "building_secs": 727.0,
+    "waiting_secs": 96.0,
+    "runs": 8,
+    "failures": 2,
+    "flakiest": null,
+    "slower": null
+  }
+}

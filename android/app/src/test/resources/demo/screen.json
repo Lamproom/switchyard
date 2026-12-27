@@ -1,0 +1,1054 @@
+{
+  "wire": 1,
+  "version": 1,
+  "read_only": true,
+  "now": 1796250000.0,
+  "machine": "desk",
+  "lamp": {
+    "state": "failed",
+    "count": 1,
+    "tooltip": "failed: atlas deploy\nbuilding: lanternfall · godot export, hollowdeep · cargo test\nqueued: storefront · pnpm build\noverdue: hollowdeep sim"
+  },
+  "headline": {
+    "active": 2,
+    "queued": 1,
+    "clears_in": 167.0,
+    "guessed": 0,
+    "summary": "1 waiting · clears in ~3m",
+    "stats": "waited 3m this hour · worst 1:32 · clears in ~3m",
+    "idle_summary": "last run 7m ago · 3 runs this hour · waited 3m",
+    "mem_used": 6700000000,
+    "mem_cap": 23622320128,
+    "mem_available": 40802189312,
+    "mem_total": 68719476736,
+    "waiting_memory": false
+  },
+  "depots": [
+    {
+      "name": "forge",
+      "here": false,
+      "lamp": "busy",
+      "full": false,
+      "checking": false,
+      "word": null,
+      "load": 0.4571428596973419,
+      "cores": 14.0,
+      "cores_used": 6.4,
+      "mem": 51539607552,
+      "mem_used": 4800000000,
+      "mem_asked": 17179869184,
+      "max_jobs": 6,
+      "down": null,
+      "jobs": [
+        {
+          "id": "exec.lanternfall.godot-export",
+          "what": "godot export",
+          "from": "lanternfall",
+          "right": "2:45",
+          "progress": 0.5892857142857143,
+          "waiting": false,
+          "long": false,
+          "detail": "lanternfall · godot export · 2/3 pack\nrunning on forge for 2:45, done in ~2m\nusing 6.4 cores\nusually 5m\nclick for its log",
+          "step": "2/3 pack",
+          "since": 1796249835.0,
+          "usual": 280.0,
+          "mem_used": 4800000000,
+          "mem_peak": 5200000000,
+          "mem_cap": 17179869184,
+          "cores": 6.4
+        },
+        {
+          "id": "exec.storefront.pnpm-build",
+          "what": "pnpm build",
+          "from": "storefront",
+          "right": "next · 1:32",
+          "progress": null,
+          "waiting": true,
+          "long": false,
+          "detail": "storefront · pnpm build\nwaiting 1:32 for forge or anvil\nforge full · anvil busy\nusually 2m, starts in ~2m\nclick for its log",
+          "step": null,
+          "since": 1796249908.0,
+          "usual": 95.0,
+          "mem_used": null,
+          "mem_peak": null,
+          "mem_cap": null,
+          "cores": null
+        }
+      ],
+      "more": 0,
+      "ticks": [
+        "ok"
+      ],
+      "runs": 1,
+      "failed": null,
+      "foot": "1 this hour",
+      "foot_bad": false
+    },
+    {
+      "name": "anvil",
+      "here": false,
+      "lamp": "busy",
+      "full": false,
+      "checking": false,
+      "word": null,
+      "load": 0.46666666865348816,
+      "cores": 6.0,
+      "cores_used": 2.8,
+      "mem": 10737418240,
+      "mem_used": 1900000000,
+      "mem_asked": 6442450944,
+      "max_jobs": 4,
+      "down": null,
+      "jobs": [
+        {
+          "id": "exec.hollowdeep.cargo-test",
+          "what": "cargo test",
+          "from": "hollowdeep",
+          "right": "0:48",
+          "progress": 0.4,
+          "waiting": false,
+          "long": false,
+          "detail": "hollowdeep · cargo test\nrunning on anvil for 0:48, done in ~1m\nusing 2.8 cores\nusually 2m\nclick for its log",
+          "step": "test",
+          "since": 1796249952.0,
+          "usual": 120.0,
+          "mem_used": 1900000000,
+          "mem_peak": 2300000000,
+          "mem_cap": 6442450944,
+          "cores": 2.8
+        }
+      ],
+      "more": 0,
+      "ticks": [
+        "ok"
+      ],
+      "runs": 1,
+      "failed": null,
+      "foot": "1 this hour",
+      "foot_bad": false
+    },
+    {
+      "name": "here",
+      "here": true,
+      "lamp": "idle",
+      "full": false,
+      "checking": false,
+      "word": null,
+      "load": 0.0,
+      "cores": null,
+      "cores_used": 0.0,
+      "mem": null,
+      "mem_used": 6700000000,
+      "mem_asked": 23622320128,
+      "max_jobs": 4,
+      "down": null,
+      "jobs": [],
+      "more": 0,
+      "ticks": [
+        "failed"
+      ],
+      "runs": 1,
+      "failed": {
+        "id": "atlas-deploy",
+        "ago": 720.0,
+        "detail": "atlas deploy\nfailed here 12m ago, after 0:54\nexit 101: error[E0308]: mismatched types in deploy config\nusually 1m\nclick for its log"
+      },
+      "foot": "✕ 12m ago",
+      "foot_bad": true
+    }
+  ],
+  "cars": [
+    {
+      "id": "exec.lanternfall.godot-export",
+      "what": "godot export",
+      "from": "lanternfall",
+      "subtitle": "lanternfall · 2/3 pack",
+      "place": null,
+      "waited": 25.0,
+      "running": 165.0,
+      "usual": 280.0,
+      "eta": 115.0,
+      "progress": 0.5892857142857143,
+      "step": "2/3 pack",
+      "long_wait": false,
+      "left": "2:45",
+      "right": "~5m",
+      "detail": "godot export\non the line for 2:45, waited 0:25 first\nusually 5m, done in ~2m",
+      "since": 1796249835.0,
+      "mem_used": null
+    },
+    {
+      "id": "exec.hollowdeep.cargo-test",
+      "what": "cargo test",
+      "from": "hollowdeep",
+      "subtitle": "hollowdeep",
+      "place": null,
+      "waited": 4.0,
+      "running": 48.0,
+      "usual": 120.0,
+      "eta": 72.0,
+      "progress": 0.4,
+      "step": null,
+      "long_wait": false,
+      "left": "0:48",
+      "right": "~2m",
+      "detail": "cargo test\non the line for 0:48, waited 0:04 first\nusually 2m, done in ~1m",
+      "since": 1796249952.0,
+      "mem_used": null
+    },
+    {
+      "id": "exec.storefront.pnpm-build",
+      "what": "pnpm build",
+      "from": "storefront",
+      "subtitle": "#1 · storefront",
+      "place": 1,
+      "waited": 92.0,
+      "running": null,
+      "usual": 95.0,
+      "eta": 72.0,
+      "progress": null,
+      "step": null,
+      "long_wait": false,
+      "left": "waited 1:32",
+      "right": "~2m",
+      "detail": "pnpm build\nwaiting for 1:32\nusually 2m, starts in ~1m",
+      "since": 1796249908.0,
+      "mem_used": null
+    }
+  ],
+  "stranded": [],
+  "tracks": [
+    {
+      "name": "forge",
+      "here": false,
+      "lamp": "busy",
+      "word": null,
+      "word_bad": false,
+      "lines": 1,
+      "bars": [
+        {
+          "id": "lanternfall-build",
+          "label": "lanternfall build",
+          "what": "lanternfall build",
+          "from": "",
+          "asked": -2600.0,
+          "start": -2542.0,
+          "end": -2400.0,
+          "kind": "ok",
+          "line": 0,
+          "guessed": false,
+          "detail": "lanternfall build\nran on forge 40m ago, took 2:22\nusually 3m\nclick for its log"
+        },
+        {
+          "id": "exec.lanternfall.godot-export",
+          "label": "lanternfall · godot export",
+          "what": "godot export",
+          "from": "lanternfall",
+          "asked": -190.0,
+          "start": -165.0,
+          "end": 115.0,
+          "kind": "running",
+          "line": 0,
+          "guessed": false,
+          "detail": "lanternfall · godot export · 2/3 pack\nrunning on forge for 2:45, done in ~2m\nusing 6.4 cores\nusually 5m\nclick for its log"
+        },
+        {
+          "id": "exec.storefront.pnpm-build",
+          "label": "storefront · pnpm build",
+          "what": "pnpm build",
+          "from": "storefront",
+          "asked": -92.0,
+          "start": 115.0,
+          "end": 210.0,
+          "kind": "next",
+          "line": 0,
+          "guessed": false,
+          "detail": "storefront · pnpm build\nwaiting 1:32 for forge or anvil\nforge full · anvil busy\nusually 2m, starts in ~2m\nclick for its log"
+        }
+      ],
+      "downs": [],
+      "down_note": "forge was down"
+    },
+    {
+      "name": "anvil",
+      "here": false,
+      "lamp": "busy",
+      "word": null,
+      "word_bad": false,
+      "lines": 1,
+      "bars": [
+        {
+          "id": "exec.hollowdeep.cargo-clippy",
+          "label": "hollowdeep · cargo clippy",
+          "what": "cargo clippy",
+          "from": "hollowdeep",
+          "asked": -480.0,
+          "start": -460.0,
+          "end": -390.0,
+          "kind": "ok",
+          "line": 0,
+          "guessed": false,
+          "detail": "hollowdeep · cargo clippy\nran on anvil 7m ago, took 1:10\nclick for its log"
+        },
+        {
+          "id": "exec.hollowdeep.cargo-test",
+          "label": "hollowdeep · cargo test",
+          "what": "cargo test",
+          "from": "hollowdeep",
+          "asked": -52.0,
+          "start": -48.0,
+          "end": 72.0,
+          "kind": "running",
+          "line": 0,
+          "guessed": false,
+          "detail": "hollowdeep · cargo test\nrunning on anvil for 0:48, done in ~1m\nusing 2.8 cores\nusually 2m\nclick for its log"
+        }
+      ],
+      "downs": [],
+      "down_note": "anvil was down"
+    },
+    {
+      "name": "here",
+      "here": true,
+      "lamp": "idle",
+      "word": "1 failed",
+      "word_bad": true,
+      "lines": 2,
+      "bars": [
+        {
+          "id": "atlas-deploy",
+          "label": "atlas deploy",
+          "what": "atlas deploy",
+          "from": "",
+          "asked": -780.0,
+          "start": -774.0,
+          "end": -720.0,
+          "kind": "failed",
+          "line": 0,
+          "guessed": false,
+          "detail": "atlas deploy\nfailed here 12m ago, after 0:54\nexit 101: error[E0308]: mismatched types in deploy config\nusually 1m\nclick for its log"
+        }
+      ],
+      "downs": [],
+      "down_note": "here was down"
+    }
+  ],
+  "span": [
+    -2656.2,
+    266.2
+  ],
+  "ticks": [
+    {
+      "at": -2400.0,
+      "label": "-40m"
+    },
+    {
+      "at": -1800.0,
+      "label": "-30m"
+    },
+    {
+      "at": -1200.0,
+      "label": "-20m"
+    },
+    {
+      "at": -600.0,
+      "label": "-10m"
+    },
+    {
+      "at": 0.0,
+      "label": "now"
+    }
+  ],
+  "notices": [],
+  "recent": [
+    {
+      "task": "lanternfall-build",
+      "label": "lanternfall build",
+      "place": "forge",
+      "asked": 1796247400.0,
+      "started": 1796247458.0,
+      "ended": 1796247600.0,
+      "outcome": "ok"
+    },
+    {
+      "task": "atlas-deploy",
+      "label": "atlas deploy",
+      "asked": 1796249220.0,
+      "started": 1796249226.0,
+      "ended": 1796249280.0,
+      "outcome": "failed",
+      "code": 101,
+      "error": "error[E0308]: mismatched types in deploy config"
+    },
+    {
+      "task": "exec.hollowdeep.cargo-clippy",
+      "label": "hollowdeep · cargo clippy",
+      "place": "anvil",
+      "asked": 1796249520.0,
+      "started": 1796249540.0,
+      "ended": 1796249610.0,
+      "outcome": "ok"
+    }
+  ],
+  "needs": [
+    {
+      "id": "atlas-deploy",
+      "kind": "failed",
+      "mark": "✕",
+      "label": "atlas deploy",
+      "why": "failed 12m · E0308"
+    },
+    {
+      "id": "hollowdeep-sim",
+      "kind": "missed",
+      "mark": "▲",
+      "label": "hollowdeep sim",
+      "why": "missed 03:00 · next 03:00"
+    }
+  ],
+  "coming": [
+    {
+      "id": "anvil.nightly-archive",
+      "label": "anvil · nightly archive",
+      "machine": "anvil",
+      "next_run": 1796257200.0,
+      "next_label": "01:30",
+      "schedule": "01:30"
+    },
+    {
+      "id": "hollowdeep-sim",
+      "label": "hollowdeep sim",
+      "machine": null,
+      "next_run": 1796262600.0,
+      "next_label": "03:00",
+      "schedule": "03:00"
+    },
+    {
+      "id": "backup-verify",
+      "label": "backup verify",
+      "machine": null,
+      "next_run": 1796271600.0,
+      "next_label": "05:30",
+      "schedule": "05:30"
+    },
+    {
+      "id": "forge.disk-scrub",
+      "label": "forge · disk scrub",
+      "machine": "forge",
+      "next_run": 1796430000.0,
+      "next_label": "Sun 02:00",
+      "schedule": "sun 02:00"
+    }
+  ],
+  "chips": [
+    {
+      "name": "Games",
+      "kind": "tags",
+      "configured": true,
+      "count": 2,
+      "failed": 0,
+      "unreachable": null
+    },
+    {
+      "name": "Deploys",
+      "kind": "tags",
+      "configured": true,
+      "count": 1,
+      "failed": 1,
+      "unreachable": null
+    },
+    {
+      "name": "Checks",
+      "kind": "tags",
+      "configured": true,
+      "count": 1,
+      "failed": 0,
+      "unreachable": null
+    },
+    {
+      "name": "forge",
+      "kind": "machine",
+      "configured": true,
+      "count": 1,
+      "failed": 0,
+      "unreachable": null
+    },
+    {
+      "name": "anvil",
+      "kind": "machine",
+      "configured": true,
+      "count": 1,
+      "failed": 0,
+      "unreachable": null
+    },
+    {
+      "name": "Monitors",
+      "kind": "monitors",
+      "configured": true,
+      "count": 4,
+      "failed": 1,
+      "unreachable": null
+    },
+    {
+      "name": "scheduled",
+      "kind": "tags",
+      "configured": false,
+      "count": 2,
+      "failed": 0,
+      "unreachable": null
+    }
+  ],
+  "tasks": [
+    {
+      "id": "atlas-deploy",
+      "label": "atlas deploy",
+      "subtitle": "publish web build",
+      "description": "publish web build",
+      "machine": null,
+      "place": null,
+      "tags": [
+        "deploy"
+      ],
+      "chips": [
+        "Deploys"
+      ],
+      "phase": "failed",
+      "since": 1796249280.0,
+      "status_line": "failed 12m · E0308",
+      "step": null,
+      "typical": 65.0,
+      "mem": null,
+      "cpu": null,
+      "last": {
+        "outcome": "failed",
+        "at": 1796249280.0,
+        "duration": 54.0,
+        "message": "exit 101 in step 2 of 2"
+      },
+      "next_run": null,
+      "next_label": null,
+      "overdue": false,
+      "approval": false,
+      "target": {
+        "name": "web",
+        "state": "failed",
+        "chip": "web ✕",
+        "commit": "4f8a21c",
+        "behind": 3,
+        "at": 1796163600.0,
+        "failed": "exit 101",
+        "detail": "web: 4f8a21c (yesterday)\nlast try failed: exit 101 (12m ago)"
+      },
+      "watched": false,
+      "shelf": false,
+      "stale": false,
+      "unreachable": null,
+      "error_text": "error[E0308]: mismatched types in deploy config",
+      "error_loc": "deploy.rs:42",
+      "is_exec": false,
+      "active": false
+    },
+    {
+      "id": "lanternfall-build",
+      "label": "lanternfall build",
+      "subtitle": "Boot.tscn",
+      "description": "Boot.tscn",
+      "machine": null,
+      "place": null,
+      "tags": [
+        "games"
+      ],
+      "chips": [
+        "Games"
+      ],
+      "phase": "idle",
+      "since": 1796246400.0,
+      "status_line": "idle · ok 40m ago",
+      "step": null,
+      "typical": 150.0,
+      "mem": null,
+      "cpu": null,
+      "last": {
+        "outcome": "ok",
+        "at": 1796247600.0,
+        "duration": 142.0,
+        "message": null
+      },
+      "next_run": null,
+      "next_label": null,
+      "overdue": false,
+      "approval": false,
+      "target": {
+        "name": "deck",
+        "state": "head",
+        "chip": "deck ●",
+        "commit": "9d2c77e",
+        "behind": 0,
+        "at": 1796247600.0,
+        "failed": null,
+        "detail": "deck: 9d2c77e (40m ago)"
+      },
+      "watched": false,
+      "shelf": false,
+      "stale": false,
+      "unreachable": null,
+      "error_text": null,
+      "error_loc": null,
+      "is_exec": false,
+      "active": false
+    },
+    {
+      "id": "backup-verify",
+      "label": "backup verify",
+      "subtitle": "check nightly snapshot hashes",
+      "description": "check nightly snapshot hashes",
+      "machine": null,
+      "place": null,
+      "tags": [
+        "scheduled",
+        "checks"
+      ],
+      "chips": [
+        "Checks",
+        "scheduled"
+      ],
+      "phase": "idle",
+      "since": 1796242800.0,
+      "status_line": "ok 2h ago · next 05:30",
+      "step": null,
+      "typical": 30.0,
+      "mem": null,
+      "cpu": null,
+      "last": {
+        "outcome": "ok",
+        "at": 1796242800.0,
+        "duration": 28.0,
+        "message": null
+      },
+      "next_run": 1796271600.0,
+      "next_label": "05:30",
+      "overdue": false,
+      "approval": false,
+      "target": null,
+      "watched": false,
+      "shelf": false,
+      "stale": false,
+      "unreachable": null,
+      "error_text": null,
+      "error_loc": null,
+      "is_exec": false,
+      "active": false
+    },
+    {
+      "id": "hollowdeep-sim",
+      "label": "hollowdeep sim",
+      "subtitle": "nightly seed sweep",
+      "description": "nightly seed sweep",
+      "machine": null,
+      "place": null,
+      "tags": [
+        "games",
+        "scheduled"
+      ],
+      "chips": [
+        "Games",
+        "scheduled"
+      ],
+      "phase": "idle",
+      "since": 1796239200.0,
+      "status_line": "missed 03:00 · next 03:00",
+      "step": null,
+      "typical": 410.0,
+      "mem": null,
+      "cpu": null,
+      "last": {
+        "outcome": "ok",
+        "at": 1796152800.0,
+        "duration": 420.0,
+        "message": null
+      },
+      "next_run": 1796262600.0,
+      "next_label": "03:00",
+      "overdue": true,
+      "approval": false,
+      "target": null,
+      "watched": false,
+      "shelf": false,
+      "stale": false,
+      "unreachable": null,
+      "error_text": null,
+      "error_loc": null,
+      "is_exec": false,
+      "active": false
+    },
+    {
+      "id": "forge.disk-scrub",
+      "label": "disk scrub",
+      "subtitle": "forge · weekly scrub",
+      "description": "weekly scrub",
+      "machine": "forge",
+      "place": null,
+      "tags": [
+        "nas"
+      ],
+      "chips": [
+        "forge"
+      ],
+      "phase": "idle",
+      "since": 1796206800.0,
+      "status_line": "ok 12h ago · next Sun 02:00",
+      "step": null,
+      "typical": null,
+      "mem": null,
+      "cpu": null,
+      "last": {
+        "outcome": "ok",
+        "at": 1796206800.0,
+        "duration": 920.0,
+        "message": null
+      },
+      "next_run": 1796430000.0,
+      "next_label": "Sun 02:00",
+      "overdue": false,
+      "approval": false,
+      "target": null,
+      "watched": false,
+      "shelf": false,
+      "stale": false,
+      "unreachable": null,
+      "error_text": null,
+      "error_loc": null,
+      "is_exec": false,
+      "active": false
+    },
+    {
+      "id": "anvil.nightly-archive",
+      "label": "nightly archive",
+      "subtitle": "anvil · sync snapshots off-site",
+      "description": "sync snapshots off-site",
+      "machine": "anvil",
+      "place": null,
+      "tags": [
+        "nas"
+      ],
+      "chips": [
+        "anvil"
+      ],
+      "phase": "idle",
+      "since": 1796221200.0,
+      "status_line": "ok 8h ago · next 01:30",
+      "step": null,
+      "typical": null,
+      "mem": null,
+      "cpu": null,
+      "last": {
+        "outcome": "ok",
+        "at": 1796221200.0,
+        "duration": 315.0,
+        "message": null
+      },
+      "next_run": 1796257200.0,
+      "next_label": "01:30",
+      "overdue": false,
+      "approval": false,
+      "target": null,
+      "watched": false,
+      "shelf": false,
+      "stale": false,
+      "unreachable": null,
+      "error_text": null,
+      "error_loc": null,
+      "is_exec": false,
+      "active": false
+    },
+    {
+      "id": "exec.hollowdeep.cargo-test",
+      "label": "hollowdeep · cargo test",
+      "subtitle": "workspace tests",
+      "description": "workspace tests",
+      "machine": null,
+      "place": "anvil",
+      "tags": [
+        "exec"
+      ],
+      "chips": [],
+      "phase": "building",
+      "since": 1796249952.0,
+      "status_line": "test · 0:48",
+      "step": {
+        "index": 1,
+        "total": 1,
+        "name": "test",
+        "attempt": 1
+      },
+      "typical": 120.0,
+      "mem": null,
+      "cpu": null,
+      "last": null,
+      "next_run": null,
+      "next_label": null,
+      "overdue": false,
+      "approval": false,
+      "target": null,
+      "watched": false,
+      "shelf": false,
+      "stale": false,
+      "unreachable": null,
+      "error_text": null,
+      "error_loc": null,
+      "is_exec": true,
+      "active": true
+    },
+    {
+      "id": "exec.lanternfall.godot-export",
+      "label": "lanternfall · godot export",
+      "subtitle": "Linux and Windows export",
+      "description": "Linux and Windows export",
+      "machine": null,
+      "place": "forge",
+      "tags": [
+        "exec"
+      ],
+      "chips": [],
+      "phase": "building",
+      "since": 1796249835.0,
+      "status_line": "pack 2/3 · 2:45",
+      "step": {
+        "index": 2,
+        "total": 3,
+        "name": "pack",
+        "attempt": 1
+      },
+      "typical": 280.0,
+      "mem": null,
+      "cpu": null,
+      "last": null,
+      "next_run": null,
+      "next_label": null,
+      "overdue": false,
+      "approval": false,
+      "target": null,
+      "watched": false,
+      "shelf": false,
+      "stale": false,
+      "unreachable": null,
+      "error_text": null,
+      "error_loc": null,
+      "is_exec": true,
+      "active": true
+    },
+    {
+      "id": "exec.storefront.pnpm-build",
+      "label": "storefront · pnpm build",
+      "subtitle": "production bundle",
+      "description": "production bundle",
+      "machine": null,
+      "place": null,
+      "tags": [
+        "exec"
+      ],
+      "chips": [],
+      "phase": "queued",
+      "since": 1796249908.0,
+      "status_line": "queued #1 · heavy",
+      "step": null,
+      "typical": 95.0,
+      "mem": null,
+      "cpu": null,
+      "last": null,
+      "next_run": null,
+      "next_label": null,
+      "overdue": false,
+      "approval": false,
+      "target": null,
+      "watched": false,
+      "shelf": false,
+      "stale": false,
+      "unreachable": null,
+      "error_text": null,
+      "error_loc": null,
+      "is_exec": true,
+      "active": true
+    }
+  ],
+  "monitors": [
+    {
+      "machine": "desk",
+      "peer": false,
+      "unreachable": null,
+      "link_words": "",
+      "probes": [
+        {
+          "id": "wan",
+          "label": "internet",
+          "kind": "ping",
+          "target": "1.1.1.1",
+          "status": "up",
+          "since": 1796163600.0,
+          "line": "up yesterday",
+          "reason": "",
+          "ms": 11.4,
+          "after": null,
+          "fails": 0,
+          "fails_down": 2
+        }
+      ]
+    },
+    {
+      "machine": "forge",
+      "peer": true,
+      "unreachable": null,
+      "link_words": "linked since 10:20",
+      "probes": [
+        {
+          "id": "media",
+          "label": "media server",
+          "kind": "tcp",
+          "target": "10.0.0.51:32400",
+          "status": "down",
+          "since": 1796249580.0,
+          "line": "down since 16:13 · Connection refused",
+          "reason": "Connection refused",
+          "ms": null,
+          "after": null,
+          "fails": 3,
+          "fails_down": 3
+        },
+        {
+          "id": "proxy",
+          "label": "reverse proxy",
+          "kind": "http",
+          "target": "https://apps.example.lan",
+          "status": "up",
+          "since": 1796163600.0,
+          "line": "up yesterday",
+          "reason": "",
+          "ms": 18.0,
+          "after": null,
+          "fails": 0,
+          "fails_down": 2
+        }
+      ]
+    },
+    {
+      "machine": "anvil",
+      "peer": true,
+      "unreachable": null,
+      "link_words": "linked since 10:20",
+      "probes": [
+        {
+          "id": "pool",
+          "label": "storage pool",
+          "kind": "cmd",
+          "target": "check-pool.sh",
+          "status": "up",
+          "since": 1796077200.0,
+          "line": "up 2d",
+          "reason": "",
+          "ms": 42.0,
+          "after": null,
+          "fails": 0,
+          "fails_down": 2
+        }
+      ]
+    }
+  ],
+  "machines": [
+    {
+      "name": "desk",
+      "here": true,
+      "state": "up",
+      "since": 1796250000.0,
+      "link_words": "this hub",
+      "reason": "",
+      "lamp": "red",
+      "tasks_count": 7,
+      "failing_count": 1,
+      "running_count": 2,
+      "probes_up": 1,
+      "probes_down": 0,
+      "probes_held": 0,
+      "health_level": "ok",
+      "health_reasons": [],
+      "battery": null
+    },
+    {
+      "name": "forge",
+      "here": false,
+      "state": "up",
+      "since": 1796228400.0,
+      "link_words": "linked since 10:20",
+      "reason": "",
+      "lamp": "red",
+      "tasks_count": 1,
+      "failing_count": 0,
+      "running_count": 0,
+      "probes_up": 1,
+      "probes_down": 1,
+      "probes_held": 0,
+      "health_level": "ok",
+      "health_reasons": [],
+      "battery": null
+    },
+    {
+      "name": "anvil",
+      "here": false,
+      "state": "up",
+      "since": 1796228400.0,
+      "link_words": "linked since 10:20",
+      "reason": "",
+      "lamp": "green",
+      "tasks_count": 1,
+      "failing_count": 0,
+      "running_count": 0,
+      "probes_up": 1,
+      "probes_down": 0,
+      "probes_held": 0,
+      "health_level": "ok",
+      "health_reasons": [],
+      "battery": null
+    },
+    {
+      "name": "handheld",
+      "here": false,
+      "state": "down",
+      "since": 1796235600.0,
+      "link_words": "unreachable since 12:20: No route to host",
+      "reason": "No route to host",
+      "lamp": "grey",
+      "tasks_count": 0,
+      "failing_count": 0,
+      "running_count": 0,
+      "probes_up": 0,
+      "probes_down": 0,
+      "probes_held": 0,
+      "health_level": null,
+      "health_reasons": [],
+      "battery": {
+        "percent": 74,
+        "charging": false
+      }
+    }
+  ],
+  "problems": [],
+  "history_rev": 42,
+  "inspection_configured": false,
+  "palette": {
+    "panel": "#1e2024",
+    "well": "#15171a",
+    "tile": "#2a2d32",
+    "tile_hover": "#33373d",
+    "border": "#41464e",
+    "fg": "#c5c8c6",
+    "bright": "#eceeed",
+    "dim": "#9ea6b2",
+    "accent": "#88c0d0",
+    "ok": "#a3be8c",
+    "warn": "#ebcb8b",
+    "burn": "#e29980",
+    "bad": "#ea858e",
+    "violet": "#b48ead",
+    "frost": "#88c0d0",
+    "blue": "#81a1c1"
+  }
+}

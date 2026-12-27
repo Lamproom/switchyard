@@ -24,6 +24,7 @@ pub mod size;
 pub mod status;
 pub mod summary;
 pub mod transport;
+pub mod wire;
 
 use serde::{Deserialize, Serialize};
 

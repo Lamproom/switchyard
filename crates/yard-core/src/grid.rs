@@ -48,7 +48,7 @@ pub struct Chip {
 }
 
 impl Chip {
-    fn has(&self, t: &TaskView) -> bool {
+    pub fn has(&self, t: &TaskView) -> bool {
         match self.kind {
             ChipKind::Tags => !t.shelf && t.machine.is_none() && t.tags.iter().any(|g| self.tags.contains(g)),
             ChipKind::Machine => t.machine.as_deref() == Some(self.name.as_str()),
