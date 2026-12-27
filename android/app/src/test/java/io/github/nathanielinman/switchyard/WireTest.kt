@@ -1,0 +1,83 @@
+package io.github.nathanielinman.switchyard
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class WireTest {
+    @Test
+    fun decodesAllDemoFixtures() {
+        val s = Fixtures.screen
+        assertEquals(WIRE, s.wire)
+        assertEquals(3, s.depots.size)
+        assertEquals(4, s.machines.size)
+        assertTrue(s.needs.any { it.id == "atlas-deploy" && it.kind == "failed" })
+
+        val g = Fixtures.glance
+        assertEquals(2, g.activeCount)
+        assertEquals(1, g.queuedCount)
+
+        val h = Fixtures.history
+        assertTrue(h.records.isNotEmpty())
+        assertTrue(h.days.isNotEmpty())
+
+        val l = Fixtures.log
+        assertEquals("atlas-deploy", l.id)
+        assertNotNull(l.errorLine)
+    }
+
+    @Test
+    fun parsesPairLinkWithName() {
+        val tok = "a".repeat(64)
+        val link = "switchyard://pair?url=https%3A%2F%2Fbroker.frosty.house%3A8447&token=$tok&name=frostyarch"
+        val ep = PeerEndpoint.parse(link)
+        assertNotNull(ep)
+        assertEquals("https://broker.frosty.house:8447", ep!!.url)
+        assertEquals(tok, ep.token)
+        assertEquals("frostyarch", ep.displayName)
+        assertNull(PeerEndpoint.parse("switchyard://pair?url=ftp://bad&token=$tok"))
+        assertNull(PeerEndpoint.parse("switchyard://pair?url=https://ok&token=short"))
+    }
+
+    @Test
+    fun ordersPreferredPeerFirst() {
+        val a = PeerEndpoint("https://a:8447", "a".repeat(32), "a")
+        val b = PeerEndpoint("https://b:8447", "b".repeat(32), "b")
+        val c = PeerEndpoint("https://c:8447", "c".repeat(32), "c")
+        assertEquals(listOf(a, b, c), orderedPeers(listOf(a, b, c), null))
+        assertEquals(listOf(b, a, c), orderedPeers(listOf(a, b, c), b.url))
+        assertEquals(listOf(a, b, c), orderedPeers(listOf(a, b, c), "https://missing:8447"))
+    }
+
+    @Test
+    fun detectsFinishedExecFromRecentRuns() {
+        val screen = Fixtures.screen.copy(
+            recent = listOf(
+                LineRun(
+                    task = "exec.lanternfall.godot-export",
+                    label = "lanternfall · godot export",
+                    place = "forge",
+                    asked = 100.0,
+                    started = 110.0,
+                    ended = 200.0,
+                    outcome = "ok",
+                    code = 0,
+                ),
+            ),
+        )
+        val watched = mapOf(
+            "exec.lanternfall.godot-export" to WatchedMeta(
+                id = "exec.lanternfall.godot-export",
+                label = "godot export",
+                since = 150.0,
+            ),
+        )
+        val finished = detectFinishedJobs(watched, screen)
+        assertEquals(1, finished.size)
+        assertTrue(finished[0].ok)
+        assertEquals("godot export", finished[0].label)
+        assertTrue(finished[0].detail.contains("forge"))
+    }
+}

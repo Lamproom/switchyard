@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Switchyard</string>
+    <string name="widget_name">Switchyard line</string>
+    <string name="widget_description">Active builds, main line ETA, failures and fleet alerts.</string>
+</resources>
