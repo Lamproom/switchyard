@@ -1445,6 +1445,44 @@ name = "rime"                               # default: the host name up to its f
 `yard summary` prints the same JSON from the daemon here, whether or not
 `[summary]` is set, and exits 1 while the lamp is red.
 
+## The phone
+
+`android/` is a read-only Kotlin and Jetpack Compose viewer app for Android.
+It follows one or more machines running `yard serve`, keeping the preferred
+hub pinned (or walking the paired list in order) and failing over to any other
+awake hub when one goes down.
+
+`yard serve` runs beside `yard daemon` as a normal local socket client (systemd
+user unit `packaging/switchyard-serve.service`). Every request is `GET`-only
+(other methods return `405`) and requires `Authorization: Bearer <token>` from
+`~/.config/switchyard/phone.token` (mode `0600`, re-read per request, compared
+in constant time).
+
+| Route | Purpose |
+|---|---|
+| `GET /v1/hello` | Wire version, current screen version, machine name, `read_only` and `daemon_ok` flags. |
+| `GET /v1/screen?after=N` | Pre-digested `yard_core::wire::Screen` (depots, cars, stranded, timeline tracks, recent runs, needs, coming up, tasks with chip names, monitors, machines, battery/health, palette). Long-polls up to 25 s when `after` matches the current version. |
+| `GET /v1/glance` | Compact `Glance` payload for the home screen widget, Quick Settings tile, and WorkManager refreshes. |
+| `GET /v1/history?task=<id>&limit=<n>` | Folded episodes, week stats, and records (defaults to 150 records when `task` is omitted, capped at 800). |
+| `GET /v1/log/<id>?run=<r>&from=<b>` | Incremental ANSI-stripped log chunk with `error_line` and `error_text` resolution, proxied through the daemon (including peer logs over SSH links). |
+| `GET /v1/inspection` | Inspection report when `[inspection]` is configured, or `{"configured":false}`. |
+
+Live daemon snapshots are coalesced in `yard serve`: structural changes
+(phase, step, queue, failure, probe, place state) bump the version and wake
+long-polling clients immediately, while pure memory/CPU ticks while builds are
+active are throttled to once every 3 s (idle heartbeat every 60 s).
+
+`yard pair [--url URL] [--new]` creates or rotates `phone.token` and prints
+`switchyard://pair?url=<url>&token=<token>&name=<machine>` (plus an ANSI QR
+code when `qrencode` is installed). Opening that link on Android asks for
+confirmation and adds the hub alongside any existing paired hubs.
+
+**Watch this run.** Tapping Watch on an active job or the main line starts a
+foreground service (`RunWatchService`) that shows an ongoing progress
+notification and sends a high-priority alert when the watched job completes or
+fails (checking `screen.recent` so ephemeral `yard exec` jobs are caught as
+soon as they finish) or when the main line clears.
+
 ## Inspection
 
 An optional tab with one row per repo under the folders in
@@ -1600,6 +1638,7 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | Path | Contents |
 |---|---|
 | `~/.config/switchyard/config.toml` | Global config. |
+| `~/.config/switchyard/phone.token` | Bearer token shared with paired Android viewers (mode 0600). |
 | `~/.config/switchyard/tasks.d/*.toml` | Manifests that live outside any repo. |
 | `~/.config/switchyard/style.css` | Board style overrides, after `~/.config/bar-anchor/style.css` (every drawer's). Both reload live when saved. |
 | `<repo>/.yard.toml` | A repo's own manifest, found through `scan`. |
@@ -1759,6 +1798,13 @@ hooks = false                          # true: hooks here also run for its runs
 listen = "0.0.0.0:7377"
 allow = ["192.168.1.0/24"]  # who may ask besides this machine
 name = "rime"               # default: the host name up to its first dot
+
+# Optional. Read-only phone viewer server (`yard serve` and `yard pair`).
+[phone]
+listen = "0.0.0.0:8447"     # address and port
+url = ""                    # URL written into pair links; empty picks LAN IP
+cert = ""                   # PEM certificate (enables HTTPS with key)
+key = ""                    # PEM private key
 
 # Optional. Without this table there is no Inspection tab and no scanning.
 [inspection]
