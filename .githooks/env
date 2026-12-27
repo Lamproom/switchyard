@@ -4,3 +4,7 @@ PREPUSH_WINE_TESTS=1
 # Under wine on a loaded desktop the e2e tests' waits run several times
 # slower; their limits (not their passing runs) stretch by this much.
 export YARD_E2E_SLOW=3
+# ring's C code needs clang and the stand-in headers beside this file for the
+# macOS clippy check from Linux.
+CC_aarch64_apple_darwin=clang
+CFLAGS_aarch64_apple_darwin="--target=arm64-apple-macos11 -ffreestanding -I$PWD/.githooks/macos-headers"

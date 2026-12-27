@@ -1185,6 +1185,8 @@ pub fn doctor() -> Result<i32> {
             check(false, &p.file, &p.message);
         }
     }
+    let (phone_ok, phone_msg) = crate::phone::check_doctor(&cfg);
+    all &= check(phone_ok, &format!("phone: {phone_msg}"), "check [phone] cert and key");
     let scan = cfg.scan_dirs();
     println!("     scanning {} directories, {} script dirs", scan.len(), cfg.scripts.len());
     Ok(if all { 0 } else { 1 })

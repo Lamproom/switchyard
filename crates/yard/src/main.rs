@@ -9,6 +9,7 @@ mod history;
 mod inspect;
 mod link;
 mod once;
+mod phone;
 mod remote;
 mod runlog;
 mod runner;
@@ -71,6 +72,9 @@ usage: yard <command> [args]
   adopt cron [--from file] [--print]
                            turn your crontab into scheduled tasks
   reload                   re-read config and manifests now
+  serve [--listen ADDR] [--demo]
+                           serve read-only viewer API for the phone app
+  pair [--url URL] [--new] print pairing link and QR code for the phone app
   bar                      waybar module: stream the aggregate state
   setup [--uninstall]      start Switchyard at login, write a starter config
   doctor                   check the setup
@@ -81,7 +85,7 @@ usage: yard <command> [args]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(unix)]
-    if !matches!(args.first().map(String::as_str), Some("daemon" | "__build" | "__launch")) {
+    if !matches!(args.first().map(String::as_str), Some("daemon" | "serve" | "__build" | "__launch")) {
         // Behave like a normal CLI when piped into `head`. Not the daemon or
         // a runner: a runner writes to links and containers that may be gone
         // (a place's ssh that refused at once), and SIGPIPE would kill it
@@ -131,6 +135,8 @@ fn dispatch(args: &[String]) -> Result<i32> {
         "add" => cli::add(rest),
         "adopt" => adopt::run(rest),
         "reload" => cli::simple(yard_core::protocol::Request::Reload),
+        "serve" => phone::serve(rest),
+        "pair" => phone::pair(rest),
         "bar" => cli::bar(),
         "doctor" => cli::doctor(),
         "setup" => setup::run(rest),

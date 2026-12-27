@@ -1,0 +1,11 @@
+[Unit]
+Description=Switchyard viewer server for the phone app
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/yard serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
