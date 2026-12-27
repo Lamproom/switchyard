@@ -1,33 +1,15 @@
-//! Key binds from Hyprland's IPC socket, for the Shelf.
+//! Key binds from the compositor via `bar-anchor`, for the Shelf.
 
-use serde::Deserialize;
+use bar_anchor::wm::Bind;
 
 /// Key binds with descriptions, for the Shelf.
 pub fn binds() -> Vec<(String, String)> {
-    bar_anchor::hypr::query("j/binds").map(|text| parse_binds(&text)).unwrap_or_default()
+    bar_anchor::wm::binds().map(format_binds).unwrap_or_default()
 }
 
-/// `hyprctl -j binds` as (keys, description) pairs: "Super + Alt + V",
-/// "Clipboard history".
-fn parse_binds(text: &str) -> Vec<(String, String)> {
-    #[derive(Deserialize)]
-    struct Bind {
-        #[serde(default)]
-        modmask: u32,
-        #[serde(default)]
-        key: String,
-        #[serde(default)]
-        keycode: u32,
-        #[serde(default)]
-        mouse: bool,
-        #[serde(default)]
-        description: String,
-        #[serde(default)]
-        dispatcher: String,
-        #[serde(default)]
-        arg: String,
-    }
-    let Ok(binds) = serde_json::from_str::<Vec<Bind>>(text) else { return vec![] };
+/// Formats `bar_anchor::wm::Bind` entries as (keys, description) pairs:
+/// "Super + Alt + V", "Clipboard history".
+fn format_binds(binds: Vec<Bind>) -> Vec<(String, String)> {
     binds
         .into_iter()
         // A bind by key code ("code:191") has no key name, only the code.
@@ -151,16 +133,46 @@ mod tests {
 
     #[test]
     fn binds_read_as_keys_and_names() {
-        let json = r#"[
-          {"modmask":72,"key":"V","keycode":0,"mouse":false,"description":"Clipboard history · paste","dispatcher":"HL.Dispatcher(exec_cmd)","arg":"33"},
-          {"modmask":0,"key":"","keycode":191,"mouse":false,"description":"Dictation","dispatcher":"HL.Dispatcher(exec_cmd)","arg":"48"},
-          {"modmask":64,"key":"mouse:272","keycode":0,"mouse":true,"description":"","dispatcher":"HL.Dispatcher(window.drag)","arg":""},
-          {"modmask":65,"key":"bracketright","keycode":0,"mouse":false,"description":"","dispatcher":"HL.Dispatcher(exec_cmd)","arg":"12"},
-          {"modmask":0,"key":"XF86AudioRaiseVolume","keycode":0,"mouse":false,"description":"","dispatcher":"exec","arg":"swayosd-client --output-volume +5"},
-          {"modmask":4,"key":"","keycode":0,"mouse":false,"description":"nothing to press","dispatcher":"exec","arg":""},
-          {"modmask":0,"key":"mouse:272","keycode":0,"mouse":false,"description":"bar-anchor: a press outside closes switchyard","dispatcher":"__lua","arg":"9"}
-        ]"#;
-        let got = parse_binds(json);
+        let binds = vec![
+            Bind {
+                modmask: 72,
+                key: "V".into(),
+                description: "Clipboard history · paste".into(),
+                dispatcher: "HL.Dispatcher(exec_cmd)".into(),
+                arg: "33".into(),
+                ..Bind::default()
+            },
+            Bind {
+                keycode: 191,
+                description: "Dictation".into(),
+                dispatcher: "HL.Dispatcher(exec_cmd)".into(),
+                arg: "48".into(),
+                ..Bind::default()
+            },
+            Bind { modmask: 64, key: "mouse:272".into(), mouse: true, dispatcher: "HL.Dispatcher(window.drag)".into(), ..Bind::default() },
+            Bind {
+                modmask: 65,
+                key: "bracketright".into(),
+                dispatcher: "HL.Dispatcher(exec_cmd)".into(),
+                arg: "12".into(),
+                ..Bind::default()
+            },
+            Bind {
+                key: "XF86AudioRaiseVolume".into(),
+                dispatcher: "exec".into(),
+                arg: "swayosd-client --output-volume +5".into(),
+                ..Bind::default()
+            },
+            Bind { modmask: 4, description: "nothing to press".into(), dispatcher: "exec".into(), ..Bind::default() },
+            Bind {
+                key: "mouse:272".into(),
+                description: "bar-anchor: a press outside closes switchyard".into(),
+                dispatcher: "__lua".into(),
+                arg: "9".into(),
+                ..Bind::default()
+            },
+        ];
+        let got = format_binds(binds);
         let want = [
             ("Super + Alt + V", "Clipboard history · paste"),
             ("F13", "Dictation"),
