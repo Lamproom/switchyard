@@ -1,12 +1,12 @@
 {
-  "version": "0.14.2",
+  "version": "0.15.0",
   "description": "A dispatch board for the scripts you keep writing",
   "homepage": "https://github.com/Lamproom/switchyard",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/Lamproom/switchyard/releases/download/v0.14.2/switchyard-x86_64-pc-windows-msvc.zip",
-      "hash": "efaa7fea756b21263a52b2495ce2ad952bf532889423f4dd548fe6a9b9c05ee0"
+      "url": "https://github.com/Lamproom/switchyard/releases/download/v0.15.0/switchyard-x86_64-pc-windows-msvc.zip",
+      "hash": "8f657aa13572f5830f098bc0f77550143ca1d225600399a7585238b128519a6a"
     }
   },
   "bin": [
