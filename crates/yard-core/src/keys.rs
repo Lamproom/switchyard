@@ -228,7 +228,7 @@ fn page(ctx: Ctx, key: Key, mods: Mods) -> Act {
             Key::Escape | Key::Backspace => Act::Back,
             Key::Left => Act::StepRun(-1),
             Key::Right => Act::StepRun(1),
-            Key::Char(c @ ('r' | 'l' | 'y')) if !mods.shift => Act::RunKey(c),
+            Key::Char(c @ ('r' | 'l' | 'y' | 's')) if !mods.shift => Act::RunKey(c),
             _ => tab_key.unwrap_or(Act::Nothing),
         },
         Page::History => match key {
@@ -362,7 +362,7 @@ pub fn footer_hints(page: Page, line: bool) -> &'static [(&'static str, &'static
             ("#", "tag"),
             ("esc", "close"),
         ],
-        Page::Strip => &[("←→", "runs"), ("r", "replay"), ("l", "log"), ("y", "copy error"), ("esc", "back")],
+        Page::Strip => &[("←→", "runs"), ("r", "replay"), ("l", "log"), ("s", "shot"), ("y", "copy error"), ("esc", "back")],
     }
 }
 
@@ -568,5 +568,8 @@ mod tests {
         assert!(!footer(Page::Shelf, true).contains("m man"));
         assert_eq!(footer(Page::Grid, false), "a-z run   shift variants   [ ] chips   / filter   tab next   esc close");
         assert_eq!(footer(Page::Shelf, false), "↑↓ move   ↵ run   shift ↵ man page   type to filter   tab next   esc close");
+        assert_eq!(press(Page::Strip, Key::Char('s'), PLAIN), Act::RunKey('s'));
+        assert_eq!(press(Page::Strip, Key::Char('s'), SHIFT), Act::Nothing);
+        assert!(footer(Page::Strip, false).contains("s shot"));
     }
 }

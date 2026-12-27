@@ -137,7 +137,7 @@ impl Approvals {
 /// Everything a scheduled run of `def` would run, and where and with what.
 fn what(def: &TaskDef, shell: &[String]) -> String {
     let steps = |s: &[Step]| s.iter().map(|s| serde_json::json!({"cmd": s.cmd, "argv": s.argv})).collect::<Vec<_>>();
-    serde_json::json!({
+    let mut val = serde_json::json!({
         "dir": def.dir,
         "shell": shell,
         "env": def.env,
@@ -153,8 +153,14 @@ fn what(def: &TaskDef, shell: &[String]) -> String {
             .collect::<Vec<_>>(),
         // It writes there, and moves what it finds there aside.
         "log": def.log,
-    })
-    .to_string()
+    });
+    // Include `shot` only when set so existing approvals without it stay valid.
+    if let Some(shot) = &def.shot {
+        if let Some(map) = val.as_object_mut() {
+            map.insert("shot".into(), serde_json::json!(shot));
+        }
+    }
+    val.to_string()
 }
 
 /// The same for a person, line by line.
@@ -165,6 +171,9 @@ pub fn describe(def: &TaskDef) -> Vec<String> {
     out.extend(def.steps.iter().map(|s| s.cmd.clone()));
     out.extend(def.check.clone());
     out.extend(def.run.clone());
+    if let Some(shot) = &def.shot {
+        out.push(format!("sends shot {shot}"));
+    }
     out.push(format!("logs to {}", paths::tilde(&def.log)));
     out
 }
@@ -213,6 +222,7 @@ mod tests {
             "log = '~/.bashrc'",
             "params = { p = { default = 'x' } }",
             "variants = [{ name = 'v', run = 'x' }]",
+            "shot = 'out.png'",
         ] {
             assert_eq!(a.pending(&of(&format!("{NIGHTLY}{more}\n")), &[]), Some("changed"), "{more}");
         }

@@ -12,6 +12,7 @@ pub enum Action {
     OpenStrip(String),
     Replay(RunRecord),
     OpenLog(RunRecord),
+    OpenShot(RunRecord),
     CopyError(RunRecord),
 }
 
@@ -474,6 +475,24 @@ impl HistState {
                     });
                 }
             });
+            if let Some(shot) = &r.shot {
+                let full = std::path::Path::new(&shot.path);
+                let name = full.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| yard_core::paths::tilde(full));
+                let title = shot.id.map(|id| format!("lineside #{id}")).unwrap_or_else(|| "run shot".into());
+                let text = if full.is_file() { format!("{title} · {name}") } else { format!("{title} · {name} (missing)") };
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new(text).font(mono(11.5)).color(fg()))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::new(1.0, border()))
+                            .corner_radius(CornerRadius::same(7)),
+                    )
+                    .on_hover_text(yard_core::paths::tilde(full))
+                    .clicked()
+                {
+                    act = Some(Action::OpenShot(r.clone()));
+                }
+            }
             ui.horizontal(|ui| {
                 let btn = |ui: &mut egui::Ui, text: &str, primary: bool| {
                     ui.add(
@@ -492,6 +511,9 @@ impl HistState {
                 }
                 if r.log.is_some() && btn(ui, "l  open this run's log", false) {
                     act = Some(Action::OpenLog(r.clone()));
+                }
+                if r.shot.is_some() && btn(ui, "s  open shot", false) {
+                    act = Some(Action::OpenShot(r.clone()));
                 }
             });
         });

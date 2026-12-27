@@ -49,6 +49,7 @@ pub enum OpenWhat {
     Editor,
     Terminal,
     Log,
+    Shot,
     Tool,
     Man,
 }

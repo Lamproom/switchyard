@@ -760,7 +760,15 @@ bar per run, height for time, color for outcome, the middle half of passing
 runs shaded as "usual". The card for a run shows where its time went, peak
 memory, queue time (or "scheduled" for a run its schedule started), the
 commit (or the last green commit for a failure), and replays it with the same
-params or opens that run's own log.
+params or opens that run's own log. A task with `shot = "path.png"` (relative
+to its dir, supporting `{param}` substitution and `~`) sends that file to
+Lineside when a run ends `ok` or `failed` (never `stopped` or `missed`, and
+never by capturing the live screen): the daemon runs
+`lineside add FILE --app <task> --what <label> --from yard:<task>/<run> --json`
+off the event loop and stores `shot: {"path": "...", "id": 42}` on the run's
+`RunRecord`. History's run card links the picture (with a thumbnail on Linux
+when Lineside's cache has one or from the PNG itself), and `s` opens it via
+`OpenWhat::Shot`.
 
 ## Exec
 
@@ -1833,6 +1841,7 @@ catch_up = true                       # run a missed slot once the daemon is bac
 timeout = "2h"                        # kill the steps past this and fail; "90s", "20m", "1h30m"
 image = "node:22-alpine"              # run the steps in a container of this; see The runner
 target = "deck"                       # what this task delivers the repo to; see Targets
+shot = "work/frame.png"               # picture sent to Lineside when a run ends ok or failed
 
 [task.lanternfall.retry]              # retry a step that crashed
 step = 2                              # 1-based; omit for every step
@@ -1933,7 +1942,7 @@ pkill -USR1 -f wallpaper.sh
 ```
 
 Recognized keys: `id`, `label`, `desc`, `tags`, `alt` (adds a variant),
-`heavy`, `confirm`, `pin`, `shelf`, `schedule`, `catch_up`, `timeout`.
+`heavy`, `confirm`, `pin`, `shelf`, `schedule`, `catch_up`, `timeout`, `shot`.
 
 ## Error matchers
 
@@ -2096,7 +2105,7 @@ on any repo. The CLI has `yard inspect [repo] [--tag <tag>] [--json]
 | History | arrows or `j` `k`, Enter | move, expand the selected episode |
 | History | `o` or Right | open the selected task's runs |
 | Strip | Left, Right | step through runs |
-| Strip | `r`, `l`, `y` | replay the run, open its log, copy its error |
+| Strip | `r`, `l`, `s`, `y` | replay the run, open its log, open its shot, copy its error |
 | Shelf | arrows, Enter | move, run the selected task or tool |
 | Shelf | Shift+Enter | the selected tool's man page |
 | Shelf | any letter | filter, starting with it |

@@ -30,7 +30,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 use yard_core::config::{Config, TimerConfig, HERE};
 use yard_core::errors::{failing_section, find_first_error, ErrorHit};
-use yard_core::history::{GitRef, RunRecord, StepTime, Trigger};
+use yard_core::history::{GitRef, RunRecord, RunShot, StepTime, Trigger};
 use yard_core::inspect::{InspectionData, Signals, Status};
 use yard_core::manifest::{self, Confirm, LastGood, NotifyMode, Rerun, Step, TaskDef};
 use yard_core::model::*;
@@ -152,6 +152,8 @@ enum Msg {
     /// A hook ran (`on_finish`, `on_missed`): `None` when it passed, else
     /// why not.
     Hook(&'static str, Option<String>),
+    /// A run's picture was added to Lineside's shelf.
+    ShotAdded(u64, RunShot),
     /// A place was reached, or why not.
     PlaceChecked(String, Result<crate::remote::Probe, String>),
     /// A probe was checked: the milliseconds it took, or why it failed.
@@ -1094,6 +1096,12 @@ impl Daemon {
                     None => self.hook_problems.remove(name).is_some(),
                 };
                 self.dirty |= changed;
+            }
+            Msg::ShotAdded(run, shot) => {
+                if crate::runlog::set_shot(run, &shot) {
+                    self.history_rev += 1;
+                    self.dirty = true;
+                }
             }
             Msg::Timers(states) => {
                 self.timers_busy = false;
@@ -2990,6 +2998,7 @@ impl Daemon {
             trigger: if m.scheduled { Trigger::Schedule } else { Trigger::Manual },
             place: m.place.clone(),
             failed_tests,
+            shot: None,
         };
         if def.target.is_some() {
             self.delivered(id, outcome, rec.git.as_ref(), rec.message.as_ref(), t);
@@ -3003,6 +3012,7 @@ impl Daemon {
         crate::runlog::append(&rec);
         self.history_urgent = true;
         self.run_hook(&rec, &def.tags, &def.dir, None);
+        self.send_shot(&def, &rec);
         let end = RunEnd { outcome, code, message: rec.message, log: rec.log };
         self.end_run(rec.run, id, def.log.to_string_lossy().to_string(), end);
         self.history_rev += 1;
@@ -3050,6 +3060,7 @@ impl Daemon {
             trigger: Trigger::Mark,
             place: None,
             failed_tests: vec![],
+            shot: None,
         };
         crate::runlog::append(&rec);
         self.run_hook(&rec, &def.tags, &def.dir, None);
@@ -3131,6 +3142,92 @@ impl Daemon {
             let problem = run_hook_command(&hook);
             let _ = tx.send(Msg::Hook(name, problem));
             let _ = tx.send(Msg::Wake);
+        });
+    }
+
+    /// Sends the task's `shot` picture to Lineside when a run finishes ok or
+    /// failed and the file exists on disk. Never captures the live screen.
+    fn send_shot(&self, def: &TaskDef, rec: &RunRecord) {
+        if !matches!(rec.outcome, Outcome::Ok | Outcome::Failed) {
+            return;
+        }
+        let Some(raw) = &def.shot else { return };
+        let resolved = paths::expand_in(&substitute(raw, &rec.params), &def.dir);
+        if !resolved.is_file() {
+            return;
+        }
+        let prog = find_in_path("lineside", self.base_env.get("PATH").map(String::as_str));
+        let task = rec.task.clone();
+        let label = rec.label.clone();
+        let run = rec.run;
+        let from = format!("yard:{task}/{run}");
+        let env = self.base_env.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let mut cmd = Command::new(&prog);
+            cmd.arg("add")
+                .arg(&resolved)
+                .args(["--app", &task, "--what", &label, "--from", &from, "--json"])
+                .envs(&env)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(e) => {
+                    eprintln!("switchyard: lineside add for {task} failed: {e}");
+                    return;
+                }
+            };
+            let Some(mut stdout) = child.stdout.take() else { return };
+            let Some(mut stderr) = child.stderr.take() else { return };
+            let out_h = std::thread::spawn(move || {
+                let mut buf = String::new();
+                let _ = stdout.read_to_string(&mut buf);
+                buf
+            });
+            let err_h = std::thread::spawn(move || {
+                let mut buf = String::new();
+                let _ = stderr.read_to_string(&mut buf);
+                buf
+            });
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(s)) => break Some(s),
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                    Err(e) => {
+                        eprintln!("switchyard: lineside add for {task} failed: {e}");
+                        return;
+                    }
+                }
+            };
+            let stdout = out_h.join().unwrap_or_default();
+            let stderr = err_h.join().unwrap_or_default();
+            match status {
+                None => {
+                    eprintln!("switchyard: lineside add for {task} timed out after 30s");
+                }
+                Some(s) if !s.success() => {
+                    let why = stderr.trim();
+                    if why.is_empty() {
+                        eprintln!("switchyard: lineside add for {task} failed ({s})");
+                    } else {
+                        eprintln!("switchyard: lineside add for {task} failed ({s}): {why}");
+                    }
+                }
+                Some(_) => {
+                    let shot = parse_lineside_shot(&stdout, &resolved);
+                    let _ = tx.send(Msg::ShotAdded(run, shot));
+                    let _ = tx.send(Msg::Wake);
+                }
+            }
         });
     }
 
@@ -3376,6 +3473,7 @@ impl Daemon {
             trigger: Trigger::Schedule,
             place: None,
             failed_tests: vec![],
+            shot: None,
         };
         crate::runlog::append(&rec);
         if let Some(def) = self.def(id) {
@@ -3609,6 +3707,7 @@ impl Daemon {
             trigger: Trigger::Timer,
             place: None,
             failed_tests: vec![],
+            shot: None,
         };
         crate::runlog::append(&rec);
         self.run_hook(&rec, &w.tags, &paths::home(), None);
@@ -4310,6 +4409,19 @@ impl Daemon {
                 argv.push(path);
                 spawn(argv, &dir)
             }
+            OpenWhat::Shot => {
+                let Some(path) = file.filter(|f| !f.is_empty()) else {
+                    return Reply::err("no picture for this run");
+                };
+                let p = PathBuf::from(&path);
+                if !p.is_file() {
+                    return Reply::err(format!("picture is gone: {}", paths::tilde(&p)));
+                }
+                match sys::open_file(&p) {
+                    Ok(()) => Reply::ok(),
+                    Err(e) => Reply::err(format!("could not open {}: {e}", paths::tilde(&p))),
+                }
+            }
             OpenWhat::Tool | OpenWhat::Man => {
                 let Some(name) = tool else { return Reply::err("which tool?") };
                 let mut argv = term;
@@ -4751,6 +4863,42 @@ fn remove_containers(owner: &str, run: u64) {
     });
 }
 
+fn parse_lineside_shot(stdout: &str, fallback: &Path) -> RunShot {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+        if let Some(path) = v.get("path").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            return RunShot { path: path.to_string(), id: v.get("id").and_then(|x| x.as_u64()) };
+        }
+    }
+    if let Some(line) = stdout.lines().map(str::trim).find(|l| !l.is_empty()) {
+        return RunShot { path: line.to_string(), id: None };
+    }
+    RunShot { path: fallback.to_string_lossy().to_string(), id: None }
+}
+
+fn find_in_path(name: &str, path_var: Option<&str>) -> PathBuf {
+    let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    if let Some(pv) = path_var {
+        for dir in std::env::split_paths(pv) {
+            let cand = dir.join(&exe);
+            if cand.is_file() && is_executable_file(&cand) {
+                return cand;
+            }
+        }
+    }
+    PathBuf::from(exe)
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(_path: &Path) -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4860,5 +5008,16 @@ mod tests {
             naive.sort_by(|a, b| a.name.cmp(&b.name));
             assert_eq!(grouped.get(def.dir.as_path()).cloned().unwrap_or_default(), naive);
         }
+    }
+
+    #[test]
+    fn parses_lineside_add_output() {
+        let fb = Path::new("/fallback/frame.png");
+        assert_eq!(
+            parse_lineside_shot(r#"{"id":42,"path":"/shots/2026/12/cap.png"}"#, fb),
+            RunShot { path: "/shots/2026/12/cap.png".into(), id: Some(42) }
+        );
+        assert_eq!(parse_lineside_shot("/shots/2026/12/plain.png\n", fb), RunShot { path: "/shots/2026/12/plain.png".into(), id: None });
+        assert_eq!(parse_lineside_shot("  \n", fb), RunShot { path: "/fallback/frame.png".into(), id: None });
     }
 }

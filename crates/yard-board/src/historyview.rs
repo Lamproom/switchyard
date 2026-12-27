@@ -9,8 +9,9 @@ use gtk::{cairo, glib};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use yard_core::history::{Episode, Lamp, RunRecord, Trigger};
+use yard_core::history::{Episode, Lamp, RunRecord, RunShot, Trigger};
 use yard_core::model::{duration, Outcome};
 use yard_core::protocol::HistoryData;
 use yard_core::size::human;
@@ -21,6 +22,7 @@ pub enum Action {
     OpenStrip(String),
     Replay(RunRecord),
     OpenLog(RunRecord),
+    OpenShot(RunRecord),
     CopyError(RunRecord),
 }
 
@@ -770,6 +772,51 @@ impl HistoryView {
         }
         self.card.append(&facts);
 
+        if let Some(shot) = &r.shot {
+            let full = Path::new(&shot.path);
+            let exists = full.is_file();
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            if let Some(p) = shot_preview_path(shot) {
+                if let Ok(tex) = gtk::gdk::Texture::from_filename(&p) {
+                    let pic = gtk::Picture::for_paintable(&tex);
+                    pic.set_content_fit(gtk::ContentFit::Cover);
+                    pic.set_can_shrink(true);
+                    pic.set_size_request(112, 63);
+                    pic.add_css_class("hist-shot-thumb");
+                    row.append(&pic);
+                }
+            }
+            let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            text.set_hexpand(true);
+            text.set_valign(gtk::Align::Center);
+            let title_text = shot.id.map(|id| format!("lineside #{id}")).unwrap_or_else(|| "run shot".into());
+            let title = widgets::label(&title_text, &["b"]);
+            title.set_xalign(0.0);
+            let name = full.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| yard_core::paths::tilde(full));
+            let sub_text = if exists { name } else { format!("{name} (missing)") };
+            let sub = widgets::label(&sub_text, &["dim"]);
+            sub.set_xalign(0.0);
+            sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            text.append(&title);
+            text.append(&sub);
+            row.append(&text);
+            let btn = gtk::Button::new();
+            btn.set_child(Some(&row));
+            btn.set_focusable(false);
+            btn.set_cursor_from_name(Some("pointer"));
+            btn.add_css_class("hist-shot");
+            btn.set_tooltip_text(Some(&yard_core::paths::tilde(full)));
+            btn.update_property(&[gtk::accessible::Property::Label(&format!("open shot {title_text}"))]);
+            let w = Rc::downgrade(self);
+            let r = r.clone();
+            btn.connect_clicked(move |_| {
+                if let Some(v) = w.upgrade() {
+                    v.act(Action::OpenShot(r.clone()));
+                }
+            });
+            self.card.append(&btn);
+        }
+
         let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         btns.add_css_class("actions");
         let mk = |text: &str, primary: bool, a: fn(RunRecord) -> Action| {
@@ -796,11 +843,29 @@ impl HistoryView {
         if r.log.is_some() {
             btns.append(&mk("l  open this run's log", false, Action::OpenLog));
         }
+        if r.shot.is_some() {
+            btns.append(&mk("s  open shot", false, Action::OpenShot));
+        }
         if r.error.is_some() {
             btns.append(&mk("r  replay", false, Action::Replay));
         }
         self.card.append(&btns);
     }
+}
+
+fn shot_preview_path(shot: &RunShot) -> Option<PathBuf> {
+    if let Some(id) = shot.id {
+        let cache = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| yard_core::paths::home().join(".cache"));
+        let thumb = cache.join("lineside").join("thumbs").join(format!("{id}.png"));
+        if thumb.is_file() {
+            return Some(thumb);
+        }
+    }
+    let full = Path::new(&shot.path);
+    full.is_file().then(|| full.to_path_buf())
 }
 
 fn day_name(t: f64) -> String {

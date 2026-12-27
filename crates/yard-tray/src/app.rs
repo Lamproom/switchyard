@@ -711,6 +711,20 @@ impl App {
                     self.hide();
                 }
             }
+            Action::OpenShot(r) => {
+                if let Some(shot) = r.shot {
+                    if self.send(Request::Open {
+                        what: OpenWhat::Shot,
+                        id: Some(r.task.clone()),
+                        file: Some(shot.path),
+                        line: None,
+                        tool: None,
+                        dir: None,
+                    }) {
+                        self.hide();
+                    }
+                }
+            }
             Action::CopyError(r) => {
                 if let Some(e) = &r.error {
                     self.ctx.copy_text(e.text.clone());
@@ -1415,6 +1429,7 @@ impl App {
                     self.history_action(match c {
                         'r' => Action::Replay(r),
                         'l' => Action::OpenLog(r),
+                        's' => Action::OpenShot(r),
                         _ => Action::CopyError(r),
                     });
                 }

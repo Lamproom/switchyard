@@ -791,6 +791,20 @@ impl Board {
                     self.hide(Close::Asked);
                 }
             }
+            Action::OpenShot(r) => {
+                if let Some(shot) = r.shot {
+                    if self.send(Request::Open {
+                        what: OpenWhat::Shot,
+                        id: Some(r.task.clone()),
+                        file: Some(shot.path),
+                        line: None,
+                        tool: None,
+                        dir: None,
+                    }) {
+                        self.hide(Close::Asked);
+                    }
+                }
+            }
             Action::CopyError(r) => {
                 if let Some(e) = &r.error {
                     self.window.clipboard().set_text(&e.text);
@@ -2463,6 +2477,7 @@ impl Board {
                     self.history_action(match c {
                         'r' => Action::Replay(r),
                         'l' => Action::OpenLog(r),
+                        's' => Action::OpenShot(r),
                         _ => Action::CopyError(r),
                     });
                 }

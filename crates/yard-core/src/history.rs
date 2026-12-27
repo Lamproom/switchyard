@@ -27,6 +27,16 @@ pub struct GitRef {
     pub dirty: u32,
 }
 
+/// A picture produced by a run and added to Lineside's shelf.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunShot {
+    /// Path to the picture on Lineside's shelf.
+    pub path: String,
+    /// Lineside's shelf id, when `lineside add --json` returned one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RunRecord {
     pub run: u64,
@@ -79,6 +89,9 @@ pub struct RunRecord {
     /// failed run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_tests: Vec<String>,
+    /// Picture sent to Lineside when this run ended (from the task's `shot`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shot: Option<RunShot>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -624,6 +637,7 @@ mod tests {
             trigger: Trigger::Manual,
             place: None,
             failed_tests: vec![],
+            shot: None,
         }
     }
 

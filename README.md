@@ -323,6 +323,7 @@ A manifest holds one or more tasks. The common keys:
 | `timeout` | Kill the steps past this time and fail, saying so: `"90s"`, `"20m"`, `"2h"`. |
 | `image` | Run the steps in a Docker container of this image (`"node:22-alpine"`), the task's directory mounted where it is, as you, with only the task's `env`: for tools a machine lacks. Linux and macOS. |
 | `target` | Where the task puts the repo, in one word (`"web"`, `"deck"`): its last good run's commit is what that place has. See `yard where`. |
+| `shot` | Picture produced by the run (relative to the task dir, `{param}` and `~` supported): sent to Lineside via `lineside add` when a run ends `ok` or `failed`, and linked on its History card. |
 
 The full reference, with every key and the config file, is in
 [docs/design.md](docs/design.md#manifest-reference). Example manifests live in
@@ -384,7 +385,7 @@ Switchyard tasks to a repo.
 | <kbd>r</kbd> | | run again |
 | <kbd>a</kbd> | | acknowledge |
 | <kbd>o</kbd> (History) | open a task's runs | |
-| <kbd>←</kbd> <kbd>→</kbd> (a strip) | step through runs; <kbd>r</kbd> replay, <kbd>l</kbd> its log | |
+| <kbd>←</kbd> <kbd>→</kbd> (a strip) | step through runs; <kbd>r</kbd> replay, <kbd>l</kbd> its log, <kbd>s</kbd> its shot | |
 | letters, <kbd>Shift</kbd>+<kbd>Enter</kbd> (Shelf) | filter it; the selected tool's man page | |
 | <kbd>w</kbd> <kbd>b</kbd> (Inspection) | hold to clear an open repo's merged worktrees or branches | |
 | <kbd>t</kbd> <kbd>e</kbd> (Inspection) | a terminal or your editor in the selected repo | |

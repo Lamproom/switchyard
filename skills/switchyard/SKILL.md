@@ -44,6 +44,11 @@ that is not in the example below.
      on a task that deploys or installs the repo somewhere: its last good
      run's commit becomes what that place has. The word is all Switchyard
      learns; hosts and paths stay in the task's steps.
+   - `shot = "out/frame.png"` for a task that produces a picture (relative
+     to its dir, `{param}` and `~` supported): when a run finishes `ok` or
+     `failed` and the file exists, Switchyard runs `lineside add` with
+     `--from yard:<task>/<run>` and links the shot on its History card.
+     Switchyard never grabs the live screen.
    - `errors` names the matchers for the toolchain (`rust`, `typescript`,
      `go`, `csharp`, `gradle`, `godot`, `python`, `generic`) so the log opens
      on the first real error.

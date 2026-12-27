@@ -103,6 +103,30 @@ pub fn spawn_detached_keep_output(mut cmd: Command) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Opens a file with the desktop's default handler.
+#[cfg(target_os = "linux")]
+pub fn open_file(path: &Path) -> std::io::Result<()> {
+    let mut c = Command::new("xdg-open");
+    c.arg(path);
+    spawn_detached(c)
+}
+
+/// Opens a file with the desktop's default handler.
+#[cfg(target_os = "macos")]
+pub fn open_file(path: &Path) -> std::io::Result<()> {
+    let mut c = Command::new("open");
+    c.arg(path);
+    spawn_detached(c)
+}
+
+/// Opens a file with the desktop's default handler.
+#[cfg(windows)]
+pub fn open_file(path: &Path) -> std::io::Result<()> {
+    let mut c = Command::new("explorer");
+    c.arg(path);
+    spawn_detached(c)
+}
+
 #[cfg(target_os = "linux")]
 pub fn notify(title: &str, body: &str, urgency: &str) {
     let mut c = Command::new("notify-send");

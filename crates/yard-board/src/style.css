@@ -225,6 +225,18 @@ window.drawer .menu entry {
 }
 .hist-fact .b { font-size: 12.5px; }
 .hist-fact .dim { font-size: 11px; }
+button.hist-shot {
+  background: @ba_well;
+  border: 1px solid @ba_border;
+  border-radius: 8px;
+  padding: 6px 8px;
+  box-shadow: none;
+  color: @ba_fg;
+}
+button.hist-shot:hover { background: @ba_tile_hover; border-color: @ba_accent; }
+button.hist-shot .b { font-size: 12.5px; font-weight: bold; }
+button.hist-shot .dim { font-size: 11px; color: @ba_dim; }
+.hist-shot-thumb { border-radius: 5px; }
 
 /* ---- inspection ---- */
 .insp-tags { margin: 0 2px; }
@@ -254,12 +266,14 @@ window.drawer.scale-comfort .hist-err,
 window.drawer.scale-comfort button.insp-tag { font-size: 13px; }
 window.drawer.scale-comfort .depot-name,
 window.drawer.scale-comfort .job-what,
-window.drawer.scale-comfort .hist-fact .b { font-size: 14.5px; }
+window.drawer.scale-comfort .hist-fact .b,
+window.drawer.scale-comfort button.hist-shot .b { font-size: 14.5px; }
 window.drawer.scale-comfort .depot-word,
 window.drawer.scale-comfort .job-from,
 window.drawer.scale-comfort .depot-more,
 window.drawer.scale-comfort .depot-why2,
-window.drawer.scale-comfort .hist-fact .dim { font-size: 12.5px; }
+window.drawer.scale-comfort .hist-fact .dim,
+window.drawer.scale-comfort button.hist-shot .dim { font-size: 12.5px; }
 window.drawer.scale-comfort .depot-why,
 window.drawer.scale-comfort .platform,
 window.drawer.scale-comfort .chips button.chip { font-size: 14px; }
@@ -282,12 +296,14 @@ window.drawer.scale-large .hist-err,
 window.drawer.scale-large button.insp-tag { font-size: 14.5px; }
 window.drawer.scale-large .depot-name,
 window.drawer.scale-large .job-what,
-window.drawer.scale-large .hist-fact .b { font-size: 15.5px; }
+window.drawer.scale-large .hist-fact .b,
+window.drawer.scale-large button.hist-shot .b { font-size: 15.5px; }
 window.drawer.scale-large .depot-word,
 window.drawer.scale-large .job-from,
 window.drawer.scale-large .depot-more,
 window.drawer.scale-large .depot-why2,
-window.drawer.scale-large .hist-fact .dim { font-size: 13.5px; }
+window.drawer.scale-large .hist-fact .dim,
+window.drawer.scale-large button.hist-shot .dim { font-size: 13.5px; }
 window.drawer.scale-large .depot-why,
 window.drawer.scale-large .platform,
 window.drawer.scale-large .chips button.chip { font-size: 15px; }

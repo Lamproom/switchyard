@@ -190,6 +190,10 @@ pub struct TaskDef {
     /// last good run's commit is what that place has. Only a word; the task's
     /// own steps know where and how.
     pub target: Option<String>,
+    /// Picture produced by the run (relative to the task dir), sent to
+    /// Lineside's shelf when the run ends ok or failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shot: Option<String>,
     pub source: PathBuf,
     pub origin: Origin,
     /// What its durations and CPU use are kept under, when that is not its id:
@@ -365,6 +369,7 @@ impl TaskDef {
             timeout: None,
             image: None,
             target: None,
+            shot: None,
             source: dir.to_path_buf(),
             origin: Origin::Overlay,
             stats: None,
@@ -685,6 +690,7 @@ struct RawTask {
     timeout: Option<String>,
     image: Option<String>,
     target: Option<String>,
+    shot: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -775,6 +781,7 @@ fn merge(t: RawTask, d: &RawTask) -> RawTask {
         image: t.image.or_else(|| d.image.clone()),
         // One place per task, as with `schedule`.
         target: t.target,
+        shot: t.shot.or_else(|| d.shot.clone()),
     }
 }
 
@@ -911,6 +918,18 @@ fn resolve(id: &str, t: RawTask, ctx: &Ctx, problems: &mut Vec<Problem>) -> Opti
         }
         None => None,
     };
+    let shot = match t.shot {
+        Some(s) => {
+            let s = s.trim();
+            if s.is_empty() || s.chars().any(char::is_control) {
+                problem(problems, format!("task \"{id}\": shot should be a path to a PNG file"));
+                None
+            } else {
+                Some(s.to_string())
+            }
+        }
+        None => None,
+    };
     let retry = t.retry.map(|r| Retry { step: r.step, on: r.on.unwrap_or_default(), attempts: r.attempts.unwrap_or(3).max(1) });
     let log = match &t.log {
         Some(l) => paths::expand_in(l, ctx.base),
@@ -949,6 +968,7 @@ fn resolve(id: &str, t: RawTask, ctx: &Ctx, problems: &mut Vec<Problem>) -> Opti
         timeout,
         image,
         target,
+        shot,
         source: ctx.source.to_path_buf(),
         origin: ctx.origin,
         stats: None,
@@ -1042,6 +1062,7 @@ pub fn parse_script(text: &str, path: &Path, log_dir: &Path, problems: &mut Vec<
         schedule: get("schedule"),
         catch_up: get("catch_up").map(|v| v.is_empty() || v == "true"),
         timeout: get("timeout"),
+        shot: get("shot"),
         steps: Some(vec![RawStep::Named { name: Some(stem.clone()), cmd }]),
         variants: if variants.is_empty() { None } else { Some(variants) },
         notify: Some(NotifyMode::Failure),
@@ -1608,6 +1629,37 @@ mod tests {
         assert_eq!(t.schedule.unwrap().text(), "every 30m");
         assert!(t.catch_up);
         assert!(parse_script("#!/bin/sh\necho hi\n", Path::new("/x/y"), Path::new("/l"), &mut p).is_none());
+    }
+
+    #[test]
+    fn shot_field_inherits_overrides_and_validates() {
+        let (t, p) = parse(
+            r#"
+            [defaults]
+            shot = "out/default.png"
+            steps = ["make"]
+            [task.inh]
+            [task.ovr]
+            shot = "out/{scene}.png"
+            [task.bad_empty]
+            shot = "   "
+            [task.bad_ctrl]
+            shot = "out/a\nb.png"
+            "#,
+        );
+        let get = |id: &str| t.iter().find(|t| t.id == id).unwrap().shot.clone();
+        assert_eq!(get("inh").as_deref(), Some("out/default.png"));
+        assert_eq!(get("ovr").as_deref(), Some("out/{scene}.png"));
+        assert_eq!(get("bad_empty"), None);
+        assert_eq!(get("bad_ctrl"), None);
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert!(p.iter().all(|p| p.message.contains("shot should be a path")), "{p:?}");
+
+        let mut sp = vec![];
+        let s =
+            parse_script("#!/bin/bash\n# @yard.shot out/frame.png\necho hi\n", Path::new("/bin/cap"), Path::new("/logs"), &mut sp).unwrap();
+        assert!(sp.is_empty(), "{sp:?}");
+        assert_eq!(s.shot.as_deref(), Some("out/frame.png"));
     }
 
     #[test]

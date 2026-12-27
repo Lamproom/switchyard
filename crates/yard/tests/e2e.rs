@@ -3250,3 +3250,165 @@ fn peer_exposes_host_battery_in_peers_json() {
     assert!(n["summary"].get("health").is_none_or(Value::is_null), "{n}");
     assert!(n.get("health").is_none_or(Value::is_null), "{n}");
 }
+
+#[test]
+#[cfg(unix)]
+fn shot_sends_run_picture_to_lineside() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut sb = Sandbox::new("shot");
+    sb.stop_daemon();
+
+    let bin = sb.root.join("bin");
+    let shelf = sb.root.join("shelf");
+    let calls_log = sb.root.join("lineside-calls.log");
+    let work = sb.root.join("work");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&shelf).unwrap();
+
+    let fake_lineside = bin.join("lineside");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+[ "$1" = "add" ]
+file="$2"
+[ -f "$file" ]
+shift 2
+app=""
+what=""
+from=""
+json=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --app) app="$2"; shift 2 ;;
+    --what) what="$2"; shift 2 ;;
+    --from) from="$2"; shift 2 ;;
+    --json) json=1; shift ;;
+    *) echo "unexpected arg: $1" >&2; exit 2 ;;
+  esac
+done
+[ -n "$app" ] && [ -n "$what" ] && [ -n "$from" ] && [ "$json" = "1" ]
+count_file='{shelf}/count'
+n=$(cat "$count_file" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$count_file"
+dest="{shelf}/$n.png"
+cp "$file" "$dest"
+printf '%s|%s|%s|%s|%s\n' "$file" "$app" "$what" "$from" "$dest" >> '{calls}'
+printf '{{"id":%d,"path":"%s","from":"%s"}}\n' "$n" "$dest" "$from"
+"#,
+        shelf = shelf.display(),
+        calls = calls_log.display(),
+    );
+    std::fs::write(&fake_lineside, script).unwrap();
+    std::fs::set_permissions(&fake_lineside, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let work_toml = work.to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        sb.root.join("config/tasks.d/shot.toml"),
+        format!(
+            r#"
+[defaults]
+dir = "{work_toml}"
+notify = "never"
+
+[task.cap-ok]
+label = "Boss Frame"
+shot = "out/frame.png"
+steps = ["mkdir -p out && printf png > out/frame.png"]
+
+[task.cap-fail]
+label = "Fail Frame"
+shot = "out/fail.png"
+steps = ["mkdir -p out && printf png > out/fail.png && exit 3"]
+
+[task.cap-missing]
+shot = "out/missing.png"
+steps = ["echo no-file"]
+
+[task.cap-param]
+label = "Scene Frame"
+shot = "out/{{scene}}.png"
+steps = ["mkdir -p out && printf png > out/{{scene}}.png"]
+[task.cap-param.params.scene]
+default = "intro"
+
+[task.cap-stop]
+shot = "out/stop.png"
+run = "mkdir -p out && printf png > out/stop.png && sleep 60"
+"#
+        ),
+    )
+    .unwrap();
+
+    sb.path = Some(format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));
+    sb.start();
+
+    let latest_rec = |task: &str| -> Option<Value> {
+        let o = sb.cmd().args(["history", task, "--json"]).output().unwrap();
+        let v: Value = serde_json::from_slice(&o.stdout).ok()?;
+        v["records"].as_array()?.last().cloned()
+    };
+    let wait_rec = |task: &str, need_shot: bool| -> Value {
+        let start = Instant::now();
+        loop {
+            if let Some(r) = latest_rec(task) {
+                if !need_shot || r.get("shot").is_some_and(|s| !s.is_null()) {
+                    return r;
+                }
+            }
+            if start.elapsed() > limit(20) {
+                panic!("timed out waiting for {task} record (need_shot={need_shot}): {:?}", latest_rec(task));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    sb.run("cap-ok");
+    let r_ok = wait_rec("cap-ok", true);
+    let ok_run = r_ok["run"].as_u64().unwrap();
+    assert_eq!(r_ok["outcome"], "ok");
+    assert_eq!(r_ok["shot"], serde_json::json!({ "id": 1, "path": format!("{}/1.png", shelf.display()) }));
+
+    sb.run("cap-fail");
+    let r_fail = wait_rec("cap-fail", true);
+    let fail_run = r_fail["run"].as_u64().unwrap();
+    assert_eq!(r_fail["outcome"], "failed");
+    assert_eq!(r_fail["shot"], serde_json::json!({ "id": 2, "path": format!("{}/2.png", shelf.display()) }));
+
+    sb.run("cap-missing");
+    let r_miss = wait_rec("cap-missing", false);
+    assert_eq!(r_miss["outcome"], "ok");
+    assert!(r_miss.get("shot").is_none_or(Value::is_null), "{r_miss}");
+
+    let out = sb.cmd().args(["run", "cap-param", "-p", "scene=boss"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let r_param = wait_rec("cap-param", true);
+    let param_run = r_param["run"].as_u64().unwrap();
+    assert_eq!(r_param["outcome"], "ok");
+    assert_eq!(r_param["shot"], serde_json::json!({ "id": 3, "path": format!("{}/3.png", shelf.display()) }));
+
+    sb.run("cap-stop");
+    sb.wait_for("cap-stop", &["running"], 20);
+    let stop_file = work.join("out/stop.png");
+    let start = Instant::now();
+    while !stop_file.is_file() && start.elapsed() < limit(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(stop_file.is_file(), "cap-stop did not create out/stop.png");
+    let _ = sb.cmd().args(["stop", "cap-stop"]).output().unwrap();
+    let r_stop = wait_rec("cap-stop", false);
+    assert_eq!(r_stop["outcome"], "stopped");
+    std::thread::sleep(Duration::from_millis(500));
+    let r_stop_after = latest_rec("cap-stop").unwrap();
+    assert!(r_stop_after.get("shot").is_none_or(Value::is_null), "{r_stop_after}");
+
+    let lines: Vec<String> = std::fs::read_to_string(&calls_log).unwrap().lines().map(String::from).collect();
+    assert_eq!(
+        lines,
+        vec![
+            format!("{}/out/frame.png|cap-ok|Boss Frame|yard:cap-ok/{ok_run}|{}/1.png", work.display(), shelf.display()),
+            format!("{}/out/fail.png|cap-fail|Fail Frame|yard:cap-fail/{fail_run}|{}/2.png", work.display(), shelf.display()),
+            format!("{}/out/boss.png|cap-param|Scene Frame|yard:cap-param/{param_run}|{}/3.png", work.display(), shelf.display()),
+        ]
+    );
+}

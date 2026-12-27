@@ -461,6 +461,65 @@ pub fn find(run: u64) -> Option<RunRecord> {
     find_in(&file(), run)
 }
 
+/// Attaches a Lineside shot to the recorded run, rewriting the history file
+/// atomically. Returns true when a matching run was updated.
+pub fn set_shot(run: u64, shot: &yard_core::history::RunShot) -> bool {
+    let path = file();
+    let updated = set_shot_in(&path, run, shot);
+    if updated {
+        invalidate_cache(&path);
+    }
+    updated
+}
+
+fn set_shot_in(path: &Path, run: u64, shot: &yard_core::history::RunShot) -> bool {
+    let Ok(f) = std::fs::File::open(path) else { return false };
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let key = format!("\"run\":{run},");
+    let mut found = false;
+    let res = (|| -> std::io::Result<()> {
+        let mut reader = BufReader::new(f);
+        let mut out = std::fs::File::create(&tmp)?;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = reader.read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            if let Ok(s) = std::str::from_utf8(&line) {
+                if s.contains(&key) {
+                    if let Ok(mut r) = serde_json::from_str::<RunRecord>(s) {
+                        if r.run == run {
+                            r.shot = Some(shot.clone());
+                            let mut updated = serde_json::to_string(&r).map_err(std::io::Error::other)?;
+                            updated.push('\n');
+                            out.write_all(updated.as_bytes())?;
+                            found = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.write_all(&line)?;
+        }
+        out.sync_all()?;
+        Ok(())
+    })();
+    if res.is_err() || !found {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if std::fs::rename(&tmp, path).is_ok() {
+        true
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        false
+    }
+}
+
 fn find_in(path: &Path, run: u64) -> Option<RunRecord> {
     let key = format!("\"run\":{run},");
     let mut found = None;
@@ -797,5 +856,27 @@ mod tests {
 
         let _ = std::fs::remove_file(&f);
         let _ = std::fs::remove_file(&partial_path);
+    }
+
+    #[test]
+    fn set_shot_updates_only_matching_run_and_cleans_tmp() {
+        let f = std::env::temp_dir().join(format!("yard-set-shot-{}.jsonl", std::process::id()));
+        let text = format!("{}\n{}\n{}\n", line(10, 100.0), line(11, 200.0), line(12, 300.0));
+        std::fs::write(&f, &text).unwrap();
+        let shot = yard_core::history::RunShot { path: "/shots/2026/12/cap.png".into(), id: Some(42) };
+        let mut tmp = f.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+
+        assert!(!set_shot_in(&f, 99, &shot));
+        assert!(!tmp.exists());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), text);
+
+        assert!(set_shot_in(&f, 11, &shot));
+        assert!(!tmp.exists());
+        assert_eq!(find_in(&f, 10).unwrap().shot, None);
+        assert_eq!(find_in(&f, 11).unwrap().shot, Some(shot));
+        assert_eq!(find_in(&f, 12).unwrap().shot, None);
+        let _ = std::fs::remove_file(&f);
     }
 }
