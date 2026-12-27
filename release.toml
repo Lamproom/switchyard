@@ -6,7 +6,11 @@ windows_build_args = ["-p", "yard", "-p", "yard-tray"]
 windows_archive = "zip"
 musl_bins = ["yard"]
 musl_build_args = ["-p", "yard"]
+linux_include = ["packaging/*.service"]
 notes_file = "docs/releases/{version}.md"
+extra_version_checks = [
+  { file = "android/app/build.gradle.kts", regex = 'versionName = "([^"]+)"' },
+]
 post_release = '''
 sum() { grep " $1\$" "$DIST_DIR/SHA256SUMS" | cut -d' ' -f1; }
 src_sha="$(curl -fsSL "https://github.com/Lamproom/switchyard/archive/refs/tags/${TAG}.tar.gz" | sha256sum | cut -d' ' -f1)"
