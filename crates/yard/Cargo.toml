@@ -18,6 +18,7 @@ anyhow.workspace = true
 chrono.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 [target.'cfg(unix)'.dependencies]

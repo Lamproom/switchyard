@@ -5195,6 +5195,7 @@ dependencies = [
  "anyhow",
  "bar-anchor",
  "chrono",
+ "flate2",
  "libc",
  "notify-rust",
  "regex",
@@ -5225,11 +5226,13 @@ dependencies = [
 name = "yard-core"
 version = "0.16.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "bar-anchor",
  "chrono",
  "glob",
  "libc",
+ "memchr",
  "regex",
  "serde",
  "serde_json",
