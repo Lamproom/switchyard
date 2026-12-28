@@ -1,5 +1,6 @@
 package io.github.nathanielinman.switchyard
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -22,6 +23,7 @@ data class Hello(
     @SerialName("daemon_ok") val daemonOk: Boolean = true,
 )
 
+@Immutable
 @Serializable
 data class WirePalette(
     val panel: String = "#1e2024",
@@ -42,6 +44,7 @@ data class WirePalette(
     val blue: String = "#81a1c1",
 )
 
+@Immutable
 @Serializable
 data class LampLine(
     val state: String = "idle",
@@ -49,6 +52,7 @@ data class LampLine(
     val tooltip: String = "",
 )
 
+@Immutable
 @Serializable
 data class HeadlineLine(
     val active: Int = 0,
@@ -65,6 +69,7 @@ data class HeadlineLine(
     @SerialName("waiting_memory") val waitingMemory: Boolean = false,
 )
 
+@Immutable
 @Serializable
 data class DownLine(
     val reason: String = "",
@@ -73,6 +78,7 @@ data class DownLine(
     @SerialName("when") val whenText: String = "",
 )
 
+@Immutable
 @Serializable
 data class FailureLine(
     val id: String = "",
@@ -80,6 +86,7 @@ data class FailureLine(
     val detail: String = "",
 )
 
+@Immutable
 @Serializable
 data class DepotJobLine(
     val id: String = "",
@@ -99,6 +106,7 @@ data class DepotJobLine(
     val cores: Double? = null,
 )
 
+@Immutable
 @Serializable
 data class DepotLine(
     val name: String = "",
@@ -124,6 +132,7 @@ data class DepotLine(
     @SerialName("foot_bad") val footBad: Boolean = false,
 )
 
+@Immutable
 @Serializable
 data class CarLine(
     val id: String = "",
@@ -145,6 +154,7 @@ data class CarLine(
     @SerialName("mem_used") val memUsed: Long? = null,
 )
 
+@Immutable
 @Serializable
 data class StrandedLine(
     val id: String = "",
@@ -156,6 +166,7 @@ data class StrandedLine(
     val detail: String = "",
 )
 
+@Immutable
 @Serializable
 data class BarLine(
     val id: String = "",
@@ -171,6 +182,7 @@ data class BarLine(
     val detail: String = "",
 )
 
+@Immutable
 @Serializable
 data class TrackLine(
     val name: String = "",
@@ -184,12 +196,14 @@ data class TrackLine(
     @SerialName("down_note") val downNote: String = "",
 )
 
+@Immutable
 @Serializable
 data class TickLine(
     val at: Double = 0.0,
     val label: String = "",
 )
 
+@Immutable
 @Serializable
 data class LineRun(
     val task: String = "",
@@ -203,6 +217,7 @@ data class LineRun(
     val error: String? = null,
 )
 
+@Immutable
 @Serializable
 data class NeedLine(
     val id: String = "",
@@ -212,6 +227,7 @@ data class NeedLine(
     val why: String = "",
 )
 
+@Immutable
 @Serializable
 data class ComingLine(
     val id: String = "",
@@ -222,6 +238,7 @@ data class ComingLine(
     val schedule: String? = null,
 )
 
+@Immutable
 @Serializable
 data class ChipLine(
     val name: String = "",
@@ -232,6 +249,7 @@ data class ChipLine(
     val unreachable: Double? = null,
 )
 
+@Immutable
 @Serializable
 data class StepInfo(
     val index: Int = 0,
@@ -240,6 +258,7 @@ data class StepInfo(
     val attempt: Int = 1,
 )
 
+@Immutable
 @Serializable
 data class LastRun(
     val outcome: String = "ok",
@@ -248,6 +267,7 @@ data class LastRun(
     val message: String? = null,
 )
 
+@Immutable
 @Serializable
 data class TargetLine(
     val name: String = "",
@@ -260,6 +280,7 @@ data class TargetLine(
     val detail: String = "",
 )
 
+@Immutable
 @Serializable
 data class TaskLine(
     val id: String = "",
@@ -293,6 +314,7 @@ data class TaskLine(
     val active: Boolean = false,
 )
 
+@Immutable
 @Serializable
 data class ProbeLine(
     val id: String = "",
@@ -309,6 +331,7 @@ data class ProbeLine(
     @SerialName("fails_down") val failsDown: Int = 0,
 )
 
+@Immutable
 @Serializable
 data class MonitorGroupLine(
     val machine: String = "",
@@ -318,12 +341,14 @@ data class MonitorGroupLine(
     val probes: List<ProbeLine> = emptyList(),
 )
 
+@Immutable
 @Serializable
 data class HostBattery(
     val percent: Int = 0,
     val charging: Boolean = false,
 )
 
+@Immutable
 @Serializable
 data class MachineLine(
     val name: String = "",
@@ -344,12 +369,14 @@ data class MachineLine(
     val battery: HostBattery? = null,
 )
 
+@Immutable
 @Serializable
 data class ProblemLine(
     val file: String = "",
     val message: String = "",
 )
 
+@Immutable
 @Serializable
 data class Screen(
     val wire: Int = 1,
@@ -378,7 +405,11 @@ data class Screen(
     @SerialName("inspection_configured") val inspectionConfigured: Boolean = false,
     val palette: WirePalette = WirePalette(),
 ) {
-    fun task(id: String): TaskLine? = tasks.firstOrNull { it.id == id }
+    private val taskById: Map<String, TaskLine> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        tasks.associateBy { it.id }
+    }
+
+    fun task(id: String): TaskLine? = taskById[id]
     fun activeJobsCount(): Int = headline.active
 }
 
@@ -427,6 +458,7 @@ data class Glance(
     @SerialName("peers_down") val peersDown: List<GlancePeer> = emptyList(),
 )
 
+@Immutable
 @Serializable
 data class StepTime(
     val name: String = "",
@@ -434,6 +466,7 @@ data class StepTime(
     val attempts: Int = 1,
 )
 
+@Immutable
 @Serializable
 data class GitRef(
     val sha: String = "",
@@ -441,6 +474,7 @@ data class GitRef(
     val dirty: Int = 0,
 )
 
+@Immutable
 @Serializable
 data class ErrorHit(
     val index: Int = 0,
@@ -451,6 +485,7 @@ data class ErrorHit(
     val matcher: String = "",
 )
 
+@Immutable
 @Serializable
 data class RunRecord(
     val run: Long = 0,
@@ -479,6 +514,7 @@ data class RunRecord(
     @SerialName("failed_tests") val failedTests: List<String> = emptyList(),
 )
 
+@Immutable
 @Serializable
 data class Episode(
     val task: String = "",
@@ -494,29 +530,14 @@ data class Episode(
     val ended: Double = 0.0,
 )
 
+@Immutable
 @Serializable
 data class Day(
     val label: String = "",
     val episodes: List<Episode> = emptyList(),
 )
 
-@Serializable
-data class WeekStats(
-    @SerialName("building_secs") val buildingSecs: Double = 0.0,
-    @SerialName("waiting_secs") val waitingSecs: Double = 0.0,
-    val runs: Int = 0,
-    val failures: Int = 0,
-    val flakiest: PairStringInt? = null,
-    val slower: PairStringDouble? = null,
-)
-
-/** Rust tuple `[String, u32]` deserialized via custom handling when needed. */
-@Serializable
-data class PairStringInt(val first: String = "", val second: Int = 0)
-
-@Serializable
-data class PairStringDouble(val first: String = "", val second: Double = 0.0)
-
+@Immutable
 @Serializable
 data class HistoryData(
     val offset: Long = 0,
@@ -525,6 +546,7 @@ data class HistoryData(
     val week: HistoryWeekRaw = HistoryWeekRaw(),
 )
 
+@Immutable
 @Serializable
 data class HistoryWeekRaw(
     @SerialName("building_secs") val buildingSecs: Double = 0.0,
@@ -548,6 +570,7 @@ data class HistoryWeekRaw(
     }
 }
 
+@Immutable
 @Serializable
 data class LogReply(
     val id: String = "",

@@ -45,7 +45,12 @@ android {
             if (personal != null) signingConfig = personal
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             signingConfig = personal ?: signingConfigs.getByName("debug")
         }
     }

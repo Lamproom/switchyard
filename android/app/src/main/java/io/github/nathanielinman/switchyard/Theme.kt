@@ -1,5 +1,6 @@
 package io.github.nathanielinman.switchyard
 
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
@@ -9,6 +10,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /** Parses `#rrggbbaa` or `#rrggbb` into a Compose [Color]. */
@@ -110,14 +112,32 @@ val Mono = FontFamily(
 
 val LocalColors = staticCompositionLocalOf { Colors.default }
 
+object Shapes {
+    val r2 = RoundedCornerShape(2.dp)
+    val r3 = RoundedCornerShape(3.dp)
+    val r4 = RoundedCornerShape(4.dp)
+    val r6 = RoundedCornerShape(6.dp)
+    val r7 = RoundedCornerShape(7.dp)
+    val r8 = RoundedCornerShape(8.dp)
+    val r10 = RoundedCornerShape(10.dp)
+    val r12 = RoundedCornerShape(12.dp)
+    val r14 = RoundedCornerShape(14.dp)
+}
+
 object Type {
     val body = TextStyle(fontFamily = Mono, fontSize = 13.sp, lineHeight = 18.sp)
+    val bodyBold = body.copy(fontWeight = FontWeight.Bold)
     val small = TextStyle(fontFamily = Mono, fontSize = 11.sp, lineHeight = 15.sp)
+    val smallBold = small.copy(fontWeight = FontWeight.Bold)
     val tiny = TextStyle(fontFamily = Mono, fontSize = 10.sp, lineHeight = 13.sp, letterSpacing = 0.6.sp)
+    val tinyBold = tiny.copy(fontWeight = FontWeight.Bold)
+    val sectionLabel = tiny.copy(letterSpacing = 1.2.sp, fontWeight = FontWeight.Bold)
     val title = TextStyle(fontFamily = Mono, fontSize = 14.sp, lineHeight = 19.sp)
+    val titleBold = title.copy(fontWeight = FontWeight.Bold)
     val headline = TextStyle(fontFamily = Mono, fontSize = 19.sp, lineHeight = 25.sp, fontWeight = FontWeight.Bold)
     val big = TextStyle(fontFamily = Mono, fontSize = 24.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold)
     val code = TextStyle(fontFamily = Mono, fontSize = 11.sp, lineHeight = 15.sp)
+    val codeBold = code.copy(fontWeight = FontWeight.Bold)
 }
 
 @Composable

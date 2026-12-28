@@ -1,6 +1,8 @@
 package io.github.nathanielinman.switchyard
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.decodeFromStream
 import java.io.IOException
 import java.net.ConnectException
 import java.net.HttpURLConnection
@@ -44,40 +46,34 @@ data class PeerEndpoint(
     }
 }
 
+/** Result of a conditional `GET /v1/screen`. */
+sealed class ScreenResult {
+    data class Updated(val screen: Screen, val etag: String?) : ScreenResult()
+    data object NotModified : ScreenResult()
+}
+
 /** Read-only HTTP/HTTPS client for `yard serve`. Every call blocks; invoke off main thread. */
+@OptIn(ExperimentalSerializationApi::class)
 class Api(private val endpoint: PeerEndpoint) {
 
-    fun hello(): Hello = wireJson.decodeFromString(get("/v1/hello", readTimeoutMs = 8_000))
+    fun hello(): Hello = getStream("/v1/hello", readTimeoutMs = 8_000) { stream ->
+        wireJson.decodeFromStream(stream)
+    }
 
     fun screen(after: Long? = null, readTimeoutMs: Int = if (after == null) 12_000 else 35_000): Screen {
         val path = if (after == null) "/v1/screen" else "/v1/screen?after=$after"
-        return wireJson.decodeFromString(get(path, readTimeoutMs))
+        return getStream(path, readTimeoutMs) { stream -> wireJson.decodeFromStream(stream) }
     }
 
-    fun glance(): Glance = wireJson.decodeFromString(get("/v1/glance", readTimeoutMs = 10_000))
-
-    fun history(task: String? = null, limit: Int? = null): HistoryData {
-        val params = buildList {
-            if (!task.isNullOrBlank()) add("task=" + URLEncoder.encode(task, "UTF-8"))
-            if (limit != null) add("limit=$limit")
-        }
-        val path = if (params.isEmpty()) "/v1/history" else "/v1/history?" + params.joinToString("&")
-        return wireJson.decodeFromString(get(path, readTimeoutMs = 20_000))
-    }
-
-    fun log(id: String, run: Long? = null, from: Long? = null): LogReply {
-        val encoded = URLEncoder.encode(id, "UTF-8").replace("+", "%20")
-        val params = buildList {
-            if (run != null) add("run=$run")
-            if (from != null) add("from=$from")
-        }
-        val path = if (params.isEmpty()) "/v1/log/$encoded" else "/v1/log/$encoded?" + params.joinToString("&")
-        return wireJson.decodeFromString(get(path, readTimeoutMs = 15_000))
-    }
-
-    private fun get(path: String, readTimeoutMs: Int): String {
+    fun screenConditional(
+        after: Long? = null,
+        etag: String? = null,
+        readTimeoutMs: Int = if (after == null) 12_000 else 35_000,
+    ): ScreenResult {
+        val path = if (after == null) "/v1/screen" else "/v1/screen?after=$after"
         val url = URI(endpoint.url + path).toURL()
         val conn = url.openConnection() as HttpURLConnection
+        var okKeepAlive = false
         try {
             conn.requestMethod = "GET"
             conn.connectTimeout = 5_000
@@ -85,16 +81,26 @@ class Api(private val endpoint: PeerEndpoint) {
             conn.useCaches = false
             conn.setRequestProperty("Authorization", "Bearer ${endpoint.token}")
             conn.setRequestProperty("Accept", "application/json")
+            if (!etag.isNullOrBlank()) {
+                conn.setRequestProperty("If-None-Match", etag)
+            }
             val status = conn.responseCode
-            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.use { it.readBytes().decodeToString() }.orEmpty()
+            if (status == HttpURLConnection.HTTP_NOT_MODIFIED) {
+                runCatching { conn.inputStream?.close() }
+                okKeepAlive = true
+                return ScreenResult.NotModified
+            }
             if (status !in 200..299) {
+                val text = conn.errorStream?.use { it.readBytes().decodeToString() }.orEmpty()
                 val message = runCatching {
                     wireJson.decodeFromString<Map<String, String>>(text)["error"]
                 }.getOrNull()
                 throw ApiError(status, message ?: "${endpoint.displayName} answered $status.")
             }
-            return text
+            val nextTag = conn.getHeaderField("ETag")
+            val decoded = conn.inputStream.buffered().use { wireJson.decodeFromStream<Screen>(it) }
+            okKeepAlive = true
+            return ScreenResult.Updated(decoded, nextTag)
         } catch (e: UnknownHostException) {
             throw Unreachable("Can't find ${url.host}.", e)
         } catch (e: ConnectException) {
@@ -104,7 +110,65 @@ class Api(private val endpoint: PeerEndpoint) {
         } catch (e: SocketTimeoutException) {
             throw Unreachable("${endpoint.displayName} timed out.", e)
         } finally {
-            conn.disconnect()
+            if (!okKeepAlive) conn.disconnect()
+        }
+    }
+
+    fun glance(): Glance = getStream("/v1/glance", readTimeoutMs = 10_000) { stream ->
+        wireJson.decodeFromStream(stream)
+    }
+
+    fun history(task: String? = null, limit: Int? = null): HistoryData {
+        val params = buildList {
+            if (!task.isNullOrBlank()) add("task=" + URLEncoder.encode(task, "UTF-8"))
+            if (limit != null) add("limit=$limit")
+        }
+        val path = if (params.isEmpty()) "/v1/history" else "/v1/history?" + params.joinToString("&")
+        return getStream(path, readTimeoutMs = 20_000) { stream -> wireJson.decodeFromStream(stream) }
+    }
+
+    fun log(id: String, run: Long? = null, from: Long? = null): LogReply {
+        val encoded = URLEncoder.encode(id, "UTF-8").replace("+", "%20")
+        val params = buildList {
+            if (run != null) add("run=$run")
+            if (from != null) add("from=$from")
+        }
+        val path = if (params.isEmpty()) "/v1/log/$encoded" else "/v1/log/$encoded?" + params.joinToString("&")
+        return getStream(path, readTimeoutMs = 15_000) { stream -> wireJson.decodeFromStream(stream) }
+    }
+
+    private fun <T> getStream(path: String, readTimeoutMs: Int, decode: (java.io.InputStream) -> T): T {
+        val url = URI(endpoint.url + path).toURL()
+        val conn = url.openConnection() as HttpURLConnection
+        var okKeepAlive = false
+        try {
+            conn.requestMethod = "GET"
+            conn.connectTimeout = 5_000
+            conn.readTimeout = readTimeoutMs
+            conn.useCaches = false
+            conn.setRequestProperty("Authorization", "Bearer ${endpoint.token}")
+            conn.setRequestProperty("Accept", "application/json")
+            val status = conn.responseCode
+            if (status !in 200..299) {
+                val text = conn.errorStream?.use { it.readBytes().decodeToString() }.orEmpty()
+                val message = runCatching {
+                    wireJson.decodeFromString<Map<String, String>>(text)["error"]
+                }.getOrNull()
+                throw ApiError(status, message ?: "${endpoint.displayName} answered $status.")
+            }
+            val result = conn.inputStream.buffered().use(decode)
+            okKeepAlive = true
+            return result
+        } catch (e: UnknownHostException) {
+            throw Unreachable("Can't find ${url.host}.", e)
+        } catch (e: ConnectException) {
+            throw Unreachable("${endpoint.displayName} isn't answering.", e)
+        } catch (e: NoRouteToHostException) {
+            throw Unreachable("Can't reach ${endpoint.displayName}.", e)
+        } catch (e: SocketTimeoutException) {
+            throw Unreachable("${endpoint.displayName} timed out.", e)
+        } finally {
+            if (!okKeepAlive) conn.disconnect()
         }
     }
 }

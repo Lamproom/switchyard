@@ -24,6 +24,7 @@ data class LogSheetState(
     val run: Long? = null,
     val reply: LogReply? = null,
     val text: String = "",
+    val lines: List<String> = emptyList(),
     val follow: Boolean = true,
     val loading: Boolean = true,
     val error: String? = null,
@@ -76,62 +77,47 @@ class Model(app: Application) : AndroidViewModel(app) {
     )
     val state: StateFlow<UiState> = _state
 
+    private val _clockNow = MutableStateFlow(0.0)
+    val clockNow: StateFlow<Double> = _clockNow
+
     private var readAt = 0L
     private var serverNow = 0.0
     private var logPollJob: Job? = null
 
-    suspend fun follow() = coroutineScope {
+    suspend fun follow(): Unit = coroutineScope {
         launch { tick() }
-        _state.map { Triple(it.peers, it.preferredUrl, it.generation) }
-            .distinctUntilChanged()
-            .collectLatest { (peers, preferred, _) ->
-                if (peers.isNotEmpty()) {
-                    followFleet(orderedPeers(peers, preferred))
-                }
-            }
-    }
-
-    private suspend fun followFleet(ordered: List<PeerEndpoint>) {
-        var idx = 0
-        var lastVersion: Long? = null
-        var lastPreferredProbe = SystemClock.elapsedRealtime()
-        val offline = linkedSetOf<String>()
-
-        while (true) {
-            // While on a fallback hub, probe the primary hub periodically so we return when it wakes.
-            if (idx > 0 && SystemClock.elapsedRealtime() - lastPreferredProbe >= 30_000) {
-                lastPreferredProbe = SystemClock.elapsedRealtime()
-                val primary = ordered.first()
-                val ok = runCatching { withContext(Dispatchers.IO) { Api(primary).hello() } }.isSuccess
-                if (ok) {
-                    offline.remove(primary.displayName)
-                    idx = 0
-                    lastVersion = null
-                    continue
-                }
-            }
-            val endpoint = ordered[idx]
-            try {
-                val screen = withContext(Dispatchers.IO) { Api(endpoint).screen(after = lastVersion) }
-                if (screen.wire > WIRE) {
-                    _state.update {
-                        it.copy(problem = "${endpoint.displayName} speaks a newer wire version (${screen.wire}). Update this app.")
-                    }
-                    delay(10_000)
-                    continue
-                }
-                offline.remove(endpoint.displayName)
-                val changed = screen.version != lastVersion || _state.value.activePeer?.url != endpoint.url
-                lastVersion = screen.version
-                if (changed) {
-                    readAt = SystemClock.elapsedRealtime()
+        var lastAppliedVersion: Long? = null
+        var lastAppliedPeerUrl: String? = null
+        val lease = FleetFeed.retain(ctx)
+        try {
+            FleetFeed.updates.collect { snap ->
+                val screen = snap.screen
+                if (
+                    screen != null && (
+                        screen.version != lastAppliedVersion ||
+                            snap.activePeer?.url != lastAppliedPeerUrl ||
+                            _state.value.screen == null
+                        )
+                ) {
+                    lastAppliedVersion = screen.version
+                    lastAppliedPeerUrl = snap.activePeer?.url
+                    readAt = snap.receivedAtMs
                     serverNow = screen.now
+                    _clockNow.value = if (snap.receivedAtMs > 0L) {
+                        screen.now + (SystemClock.elapsedRealtime() - snap.receivedAtMs) / 1000.0
+                    } else {
+                        screen.now
+                    }
+                    val storedWatched = Store.watchedJobs(ctx)
+                    val storedWatchLine = Store.watchLine(ctx)
                     _state.update { st ->
                         st.copy(
-                            activePeer = endpoint,
-                            offlinePeers = offline.toList(),
+                            activePeer = snap.activePeer,
+                            offlinePeers = snap.offlinePeers,
                             screen = screen,
-                            problem = null,
+                            problem = snap.problem,
+                            watchedJobs = if (storedWatched != st.watchedJobs) storedWatched else st.watchedJobs,
+                            watchLine = if (storedWatchLine != st.watchLine) storedWatchLine else st.watchLine,
                         )
                     }
                     if (_state.value.tab == "history" && screen.historyRev != _state.value.historyRev) {
@@ -147,57 +133,39 @@ class Model(app: Application) : AndroidViewModel(app) {
                         _state.update { it.copy(watchedJobs = Store.watchedJobs(ctx)) }
                         RunWatchService.sync(ctx)
                     }
-                } else {
-                    _state.update { it.copy(activePeer = endpoint, offlinePeers = offline.toList(), problem = null) }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: ApiError) {
-                if (e.status == 401) {
-                    offline += "${endpoint.displayName} (re-pair)"
-                } else {
-                    offline += endpoint.displayName
-                }
-                if (ordered.size > 1) {
-                    idx = (idx + 1) % ordered.size
-                    lastVersion = null
-                    _state.update { it.copy(offlinePeers = offline.toList(), problem = e.message) }
-                    delay(1_000)
-                } else {
-                    _state.update { it.copy(offlinePeers = offline.toList(), problem = e.message ?: "Hub refused connection.") }
-                    delay(8_000)
-                }
-            } catch (e: Exception) {
-                offline += endpoint.displayName
-                if (ordered.size > 1) {
-                    idx = (idx + 1) % ordered.size
-                    lastVersion = null
-                    _state.update {
-                        it.copy(
-                            offlinePeers = offline.toList(),
-                            problem = if (_state.value.screen == null) "Trying next hub…" else null,
+                } else if (
+                    _state.value.activePeer?.url != snap.activePeer?.url ||
+                    _state.value.offlinePeers != snap.offlinePeers ||
+                    _state.value.problem != snap.problem ||
+                    (screen == null && _state.value.screen != null && _state.value.peers.isEmpty())
+                ) {
+                    _state.update { st ->
+                        st.copy(
+                            activePeer = snap.activePeer,
+                            offlinePeers = snap.offlinePeers,
+                            problem = snap.problem,
+                            screen = if (screen == null && st.peers.isEmpty()) null else st.screen,
                         )
                     }
-                    delay(1_000)
-                } else {
-                    _state.update { it.copy(offlinePeers = offline.toList(), problem = e.message ?: "Can't reach hub.") }
-                    delay(5_000)
                 }
             }
+        } finally {
+            lease.close()
         }
     }
 
     private suspend fun tick() {
-        while (true) {
-            val active = _state.value.screen?.let { it.headline.active > 0 || it.headline.queued > 0 } == true
-            delay(if (active) 1_000 else 30_000)
-            if (readAt == 0L) continue
-            val now = serverNow + (SystemClock.elapsedRealtime() - readAt) / 1000.0
-            _state.update { st ->
-                val s = st.screen ?: return@update st
-                st.copy(screen = s.copy(now = now))
+        _state
+            .map { it.screen?.let { s -> s.headline.active > 0 || s.headline.queued > 0 } == true }
+            .distinctUntilChanged()
+            .collectLatest { active ->
+                while (true) {
+                    if (readAt > 0L) {
+                        _clockNow.value = serverNow + (SystemClock.elapsedRealtime() - readAt) / 1000.0
+                    }
+                    delay(if (active) 1_000 else 30_000)
+                }
             }
-        }
     }
 
     fun tab(id: String) {
@@ -279,27 +247,93 @@ class Model(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private data class LogDelta(
+        val lines: List<String>?,
+        val drop: Int,
+        val reset: Boolean,
+        val base: Int,
+    )
+
     private fun startLogPolling(id: String, run: Long?) {
         logPollJob?.cancel()
         logPollJob = viewModelScope.launch {
             var offset: Long? = null
-            var buffer = ""
+            var lines = ArrayList<String>()
+            var trailing = ""
+            var errLine: Int? = null
+            var errText: String? = null
+            val maxLines = 4_000
             while (true) {
                 val sheet = _state.value.logSheet ?: return@launch
                 if (sheet.id != id || sheet.run != run) return@launch
                 val ep = _state.value.activePeer ?: return@launch
                 try {
                     val reply = withContext(Dispatchers.IO) { Api(ep).log(id, run, offset) }
-                    if (offset == null || reply.from != offset) {
-                        buffer = reply.text
-                    } else if (reply.text.isNotEmpty()) {
-                        buffer += reply.text
+                    val delta = withContext(Dispatchers.Default) {
+                        var changed = false
+                        var drop = 0
+                        var reset = false
+                        val prevBase = lines.size
+                        if (offset == null || reply.from != offset) {
+                            reset = true
+                            lines = ArrayList()
+                            trailing = ""
+                            if (reply.text.isNotEmpty()) {
+                                val parts = reply.text.trimEnd('\n').split('\n')
+                                drop = (parts.size - maxLines).coerceAtLeast(0)
+                                lines.addAll(if (drop > 0) parts.subList(drop, parts.size) else parts)
+                                trailing = if (reply.text.endsWith('\n')) "" else parts.lastOrNull().orEmpty()
+                                if (trailing.isNotEmpty() && lines.isNotEmpty()) {
+                                    lines.removeAt(lines.lastIndex)
+                                }
+                            }
+                            changed = true
+                        } else if (reply.text.isNotEmpty()) {
+                            val combined = trailing + reply.text
+                            val endsNl = combined.endsWith('\n')
+                            val parts = (if (endsNl) combined.dropLast(1) else combined).split('\n')
+                            if (endsNl) {
+                                lines.addAll(parts)
+                                trailing = ""
+                            } else if (parts.isNotEmpty()) {
+                                lines.addAll(parts.subList(0, parts.lastIndex))
+                                trailing = parts.last()
+                            }
+                            if (lines.size > maxLines) {
+                                drop = lines.size - maxLines
+                                lines.subList(0, drop).clear()
+                            }
+                            changed = true
+                        }
+                        val next = if (!changed) null else {
+                            if (trailing.isEmpty()) lines.toList() else ArrayList<String>(lines.size + 1).apply {
+                                addAll(lines)
+                                add(trailing)
+                            }
+                        }
+                        LogDelta(next, drop, reset, prevBase)
                     }
+                    if (delta.reset) {
+                        errLine = reply.errorLine?.let { (it - delta.drop).takeIf { i -> i >= 0 } }
+                        errText = reply.errorText
+                    } else if (delta.lines != null) {
+                        errLine = errLine?.let { (it - delta.drop).takeIf { i -> i >= 0 } }
+                        if (reply.errorLine != null) {
+                            errLine = (delta.base + reply.errorLine - delta.drop).takeIf { it >= 0 }
+                        }
+                        if (!reply.errorText.isNullOrBlank()) {
+                            errText = reply.errorText
+                        }
+                    } else if (!reply.errorText.isNullOrBlank()) {
+                        errText = reply.errorText
+                    }
+                    val adjustedReply = reply.copy(errorLine = errLine, errorText = errText)
                     offset = reply.end
                     _state.update { st ->
                         val cur = st.logSheet ?: return@update st
                         if (cur.id != id || cur.run != run) return@update st
-                        st.copy(logSheet = cur.copy(reply = reply, text = buffer, loading = false, error = null))
+                        val nextLines = delta.lines ?: cur.lines
+                        st.copy(logSheet = cur.copy(reply = adjustedReply, lines = nextLines, loading = false, error = null))
                     }
                     val keepFollowing = _state.value.logSheet?.follow == true && run == null && reply.active
                     if (!keepFollowing) {
@@ -327,7 +361,7 @@ class Model(app: Application) : AndroidViewModel(app) {
             current.remove(id)
         } else {
             val now = _state.value.screen?.now ?: (System.currentTimeMillis() / 1000.0)
-            current[id] = WatchedMeta(id = id, label = label, since = now)
+            current[id] = WatchedMeta(id = id, label = label, since = now, peerUrl = _state.value.activePeer?.url)
         }
         Store.setWatchedJobs(ctx, current)
         _state.update { it.copy(watchedJobs = current) }
@@ -346,6 +380,7 @@ class Model(app: Application) : AndroidViewModel(app) {
     fun setPreferredPeer(url: String?) {
         Store.setPreferredUrl(ctx, url)
         _state.update { it.copy(preferredUrl = url, generation = it.generation + 1) }
+        FleetFeed.restart(ctx)
     }
 
     fun removePeer(url: String) {
@@ -360,6 +395,7 @@ class Model(app: Application) : AndroidViewModel(app) {
                 generation = it.generation + 1,
             )
         }
+        FleetFeed.restart(ctx)
     }
 
     fun propose(link: String) {
@@ -398,6 +434,7 @@ class Model(app: Application) : AndroidViewModel(app) {
                 }
                 Watch.schedule(ctx)
                 Watch.now(ctx)
+                FleetFeed.restart(ctx)
                 done(null)
             }.onFailure { e ->
                 if (e is CancellationException) throw e

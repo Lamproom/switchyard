@@ -82,6 +82,7 @@ fun detectFinishedJobs(
 class RunWatchService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var running = false
+    @Volatile private var lastNotifKey: List<Any?>? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -99,7 +100,8 @@ class RunWatchService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val initial = buildProgressNotification(jobs, line, null)
+        val initial = buildProgressNotification(jobs, line, FleetFeed.updates.value.screen)
+        lastNotifKey = null
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(PROGRESS_ID, initial, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
@@ -119,30 +121,53 @@ class RunWatchService : Service() {
     }
 
     private suspend fun watchLoop() {
-        var activeIdx = 0
-        var lastVersion: Long? = null
         var sawLineBusy = false
-        while (true) {
-            val jobs = Store.watchedJobs(this)
-            val watchLine = Store.watchLine(this)
-            if (jobs.isEmpty() && !watchLine) {
-                stopSelf()
-                return
-            }
-            val peers = orderedPeers(Store.peers(this), Store.preferredUrl(this))
-            if (peers.isEmpty()) {
-                stopSelf()
-                return
-            }
-            val endpoint = peers[activeIdx % peers.size]
-            try {
-                val screen = Api(endpoint).screen(after = lastVersion, readTimeoutMs = 35_000)
-                lastVersion = screen.version
-                val watched = Store.watchedJobs(this)
-                val finished = detectFinishedJobs(watched, screen)
+        var lastPeerUrl: String? = null
+        val vanishedAt = HashMap<String, Double>()
+        val lease = FleetFeed.retain(this)
+        try {
+            FleetFeed.updates.collect { snap ->
+                val jobs = Store.watchedJobs(this)
+                val watchLine = Store.watchLine(this)
+                if (jobs.isEmpty() && !watchLine) {
+                    stopSelf()
+                    return@collect
+                }
+                if (Store.peers(this).isEmpty()) {
+                    stopSelf()
+                    return@collect
+                }
+                val screen = snap.screen ?: return@collect
+                val peerUrl = snap.activePeer?.url
+                val peerChanged = peerUrl != lastPeerUrl
+                if (peerChanged) {
+                    vanishedAt.clear()
+                    lastPeerUrl = peerUrl
+                }
+                val finished = detectFinishedJobs(jobs, screen)
                 for (ev in finished) {
                     if (Store.claimFinishedWatch(this, ev.id)) {
                         Notices.jobFinished(this, ev)
+                        vanishedAt.remove(ev.id)
+                    }
+                }
+                // Expire vanished ephemeral exec.* watches missing from both tasks and recent for > 30s
+                // only while connected cleanly to the same hub (never during failover).
+                if (snap.problem == null && !peerChanged) {
+                    val afterDone = Store.watchedJobs(this)
+                    for ((id, meta) in afterDone) {
+                        if (!id.startsWith("exec.")) continue
+                        if (meta.peerUrl != null && meta.peerUrl != peerUrl) continue
+                        val present = screen.task(id) != null || screen.recent.any { it.task == id }
+                        if (present) {
+                            vanishedAt.remove(id)
+                        } else {
+                            val firstSeen = vanishedAt.getOrPut(id) { screen.now }
+                            if (screen.now - firstSeen >= 30.0) {
+                                Store.claimFinishedWatch(this, id)
+                                vanishedAt.remove(id)
+                            }
+                        }
                     }
                 }
                 val remaining = Store.watchedJobs(this)
@@ -159,42 +184,31 @@ class RunWatchService : Service() {
                 }
                 if (remaining.isEmpty() && !lineStillOn) {
                     stopSelf()
-                    return
+                    return@collect
                 }
-                val nm = NotificationManagerCompat.from(this)
-                if (hasNotifyPermission()) {
-                    nm.notify(PROGRESS_ID, buildProgressNotification(remaining, lineStillOn, screen))
+                val (title, body, pct) = progressContent(remaining, lineStillOn, screen)
+                val notifKey = listOf(title, body, pct, lineStillOn, remaining.isEmpty())
+                if (notifKey != lastNotifKey) {
+                    lastNotifKey = notifKey
+                    val nm = NotificationManagerCompat.from(this)
+                    if (hasNotifyPermission()) {
+                        nm.notify(PROGRESS_ID, buildProgressNotification(title, body, pct, lineStillOn && remaining.isEmpty()))
+                    }
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                activeIdx = (activeIdx + 1) % peers.size
-                lastVersion = null
-                delay(4_000)
             }
+        } finally {
+            lease.close()
         }
     }
 
     private fun hasNotifyPermission(): Boolean =
         checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
-    private fun buildProgressNotification(
+    private fun progressContent(
         watched: Map<String, WatchedMeta>,
         watchLine: Boolean,
         screen: Screen?,
-    ): android.app.Notification {
-        val openApp = PendingIntent.getActivity(
-            this,
-            100,
-            Intent(this, MainActivity::class.java).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val stop = PendingIntent.getBroadcast(
-            this,
-            101,
-            Intent(this, WatchActionReceiver::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+    ): Triple<String, String, Int?> {
         val title: String
         val body: String
         var pct: Int? = null
@@ -216,8 +230,38 @@ class RunWatchService : Service() {
             val active = screen?.headline?.active ?: 0
             val queued = screen?.headline?.queued ?: 0
             title = if (active + queued > 0) "Watching main line ($active running)" else "Watching main line"
-            body = screen?.headline?.summary?.ifBlank { "Waiting for jobs to finish…" } ?: "Connecting to fleet…"
+            body = screen?.headline?.summary?.ifBlank { "Waiting for jobs to finish…" } ?: if (watchLine) "Connecting to fleet…" else ""
         }
+        return Triple(title, body, pct)
+    }
+
+    private fun buildProgressNotification(
+        watched: Map<String, WatchedMeta>,
+        watchLine: Boolean,
+        screen: Screen?,
+    ): android.app.Notification {
+        val (title, body, pct) = progressContent(watched, watchLine, screen)
+        return buildProgressNotification(title, body, pct, watchLine && watched.isEmpty())
+    }
+
+    private fun buildProgressNotification(
+        title: String,
+        body: String,
+        pct: Int?,
+        indeterminate: Boolean,
+    ): android.app.Notification {
+        val openApp = PendingIntent.getActivity(
+            this,
+            100,
+            Intent(this, MainActivity::class.java).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stop = PendingIntent.getBroadcast(
+            this,
+            101,
+            Intent(this, WatchActionReceiver::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         val b = NotificationCompat.Builder(this, Notices.WATCH)
             .setSmallIcon(R.drawable.ic_signal)
             .setColor(0xffebcb8b.toInt())
@@ -229,7 +273,7 @@ class RunWatchService : Service() {
             .addAction(0, "Stop watching", stop)
         if (pct != null) {
             b.setProgress(100, pct, false)
-        } else if (watchLine && watched.isEmpty()) {
+        } else if (indeterminate) {
             b.setProgress(100, 0, true)
         }
         return b.build()

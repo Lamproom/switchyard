@@ -236,7 +236,11 @@ fun LogSheet(log: LogSheetState, watching: Boolean, actions: ViewerActions) {
     val c = LocalColors.current
     val clipboard = LocalClipboardManager.current
     val listState = rememberLazyListState()
-    val lines = remember(log.text) { if (log.text.isEmpty()) emptyList() else log.text.trimEnd('\n').split('\n') }
+    val lines = remember(log.lines, log.text) {
+        if (log.lines.isNotEmpty()) log.lines
+        else if (log.text.isEmpty()) emptyList()
+        else log.text.trimEnd('\n').split('\n')
+    }
     val errIdx = log.reply?.errorLine
     val errText = log.reply?.errorText
 
@@ -299,7 +303,7 @@ fun LogSheet(log: LogSheetState, watching: Boolean, actions: ViewerActions) {
                     state = listState,
                     modifier = Modifier.fillMaxSize().horizontalScroll(rememberScrollState()).padding(10.dp),
                 ) {
-                    itemsIndexed(lines) { idx, line ->
+                    itemsIndexed(lines, contentType = { _, _ -> "line" }) { idx, line ->
                         val isErr = idx == errIdx
                         val isStep = line.startsWith("=====")
                         val bg = if (isErr) c.bad.copy(alpha = 0.25f) else androidx.compose.ui.graphics.Color.Transparent

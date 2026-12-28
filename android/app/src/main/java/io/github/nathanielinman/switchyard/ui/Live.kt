@@ -20,26 +20,60 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.nathanielinman.switchyard.CarLine
 import io.github.nathanielinman.switchyard.DepotLine
 import io.github.nathanielinman.switchyard.LocalColors
 import io.github.nathanielinman.switchyard.NeedLine
 import io.github.nathanielinman.switchyard.Screen
+import io.github.nathanielinman.switchyard.Shapes
 import io.github.nathanielinman.switchyard.Type
 import io.github.nathanielinman.switchyard.WatchedMeta
 import io.github.nathanielinman.switchyard.approx
 import io.github.nathanielinman.switchyard.clock
 import io.github.nathanielinman.switchyard.humanBytes
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.max
+import kotlin.math.roundToLong
+
+private val DASH_STROKE = Stroke(width = 2f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 4f)))
+
+private fun fmtTenths(v: Double): String {
+    val t = (v * 10.0).roundToLong()
+    val sign = if (t < 0) "-" else ""
+    val abs = kotlin.math.abs(t)
+    return "$sign${abs / 10}.${abs % 10}"
+}
+
+@Composable
+private fun ElapsedText(
+    since: Double,
+    baseNow: Double,
+    clockNow: StateFlow<Double>?,
+    style: TextStyle,
+    color: Color,
+    bold: Boolean,
+) {
+    val now = if (clockNow != null) {
+        val v by clockNow.collectAsStateWithLifecycle()
+        if (v > 0.0) v else baseNow
+    } else {
+        baseNow
+    }
+    T(clock(now - since), style, color, bold = bold)
+}
 
 @Composable
 fun LiveView(
@@ -47,6 +81,7 @@ fun LiveView(
     watchedJobs: Map<String, WatchedMeta>,
     watchLine: Boolean,
     actions: ViewerActions,
+    clockNow: StateFlow<Double>? = null,
 ) {
     val c = LocalColors.current
     LazyColumn(
@@ -97,21 +132,21 @@ fun LiveView(
 
         // Depots (when places are configured) or simple cars
         if (screen.depots.isNotEmpty()) {
-            item { SectionHead("Places & lanes", "${screen.depots.size} active") }
-            items(screen.depots, key = { "depot-${it.name}" }) { depot ->
-                DepotCard(depot, screen.now, watchedJobs, actions)
+            item(contentType = "section") { SectionHead("Places & lanes", "${screen.depots.size} active") }
+            items(screen.depots, key = { "depot-${it.name}" }, contentType = { "depot" }) { depot ->
+                DepotCard(depot, screen.now, watchedJobs, actions, clockNow)
             }
         } else if (screen.cars.isNotEmpty()) {
-            item { SectionHead("Main line queue", "${screen.cars.size} jobs") }
-            items(screen.cars, key = { "car-${it.id}" }) { car ->
-                CarCard(car, screen.now, watchedJobs, actions)
+            item(contentType = "section") { SectionHead("Main line queue", "${screen.cars.size} jobs") }
+            items(screen.cars, key = { "car-${it.id}" }, contentType = { "car" }) { car ->
+                CarCard(car, screen.now, watchedJobs.containsKey(car.id), actions, clockNow)
             }
         }
 
         // Stranded jobs waiting for down places
         if (screen.stranded.isNotEmpty()) {
-            item { SectionHead("Waiting for a place", "${screen.stranded.size}", c.bad) }
-            items(screen.stranded, key = { "strand-${it.id}" }) { st ->
+            item(contentType = "section") { SectionHead("Waiting for a place", "${screen.stranded.size}", c.bad) }
+            items(screen.stranded, key = { "strand-${it.id}" }, contentType = { "stranded" }) { st ->
                 CardBox(borderColor = c.bad.copy(alpha = 0.7f), onClick = { actions.onOpenLog(st.id, st.what) }) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         T(st.what, Type.body, c.bright, bold = true, modifier = Modifier.weight(1f), lines = 1)
@@ -133,8 +168,8 @@ fun LiveView(
 
         // Needs you
         if (screen.needs.isNotEmpty()) {
-            item { SectionHead("Needs you", "${screen.needs.size}", c.bad) }
-            items(screen.needs, key = { "need-${it.id}-${it.kind}" }) { need ->
+            item(contentType = "section") { SectionHead("Needs you", "${screen.needs.size}", c.bad) }
+            items(screen.needs, key = { "need-${it.id}-${it.kind}" }, contentType = { "need" }) { need ->
                 NeedCard(need, actions)
             }
         }
@@ -173,6 +208,7 @@ private fun DepotCard(
     now: Double,
     watchedJobs: Map<String, WatchedMeta>,
     actions: ViewerActions,
+    clockNow: StateFlow<Double>?,
 ) {
     val c = LocalColors.current
     val lampColor = c.lamp(depot.lamp)
@@ -192,7 +228,7 @@ private fun DepotCard(
             val capText = buildList {
                 val running = depot.jobs.count { !it.waiting }
                 if (depot.maxJobs > 0) add("$running/${depot.maxJobs} jobs")
-                if (depot.cores != null && depot.cores > 0) add("%.1f/%.0fc".format(depot.coresUsed, depot.cores))
+                if (depot.cores != null && depot.cores > 0) add("${fmtTenths(depot.coresUsed)}/${depot.cores.roundToLong()}c")
             }.joinToString(" · ")
             if (capText.isNotBlank()) T(capText, Type.tiny, c.dim)
         }
@@ -206,7 +242,7 @@ private fun DepotCard(
                 val watching = watchedJobs.containsKey(job.id)
                 Column(
                     Modifier.fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(Shapes.r8)
                         .background(c.well)
                         .clickable { actions.onOpenLog(job.id, job.what) }
                         .padding(horizontal = 10.dp, vertical = 8.dp),
@@ -221,12 +257,11 @@ private fun DepotCard(
                             }.joinToString(" · ")
                             if (sub.isNotBlank()) T(sub, Type.tiny, if (job.long) c.bad else c.dim, lines = 1)
                         }
-                        val rightText = if (!job.waiting && job.since != null) {
-                            clock(now - job.since)
+                        if (!job.waiting && job.since != null) {
+                            ElapsedText(job.since, now, clockNow, Type.small, c.warn, bold = true)
                         } else {
-                            job.right
+                            T(job.right, Type.small, if (job.waiting) c.dim else c.warn, bold = !job.waiting)
                         }
-                        T(rightText, Type.small, if (job.waiting) c.dim else c.warn, bold = !job.waiting)
                     }
                     if (!job.waiting) {
                         job.progress?.let { p -> ProgressBar(p.toFloat(), c.warn, height = 3.dp) }
@@ -239,7 +274,7 @@ private fun DepotCard(
                             } else if (job.memUsed != null) {
                                 add(humanBytes(job.memUsed))
                             }
-                            if (job.cores != null && job.cores > 0.05) add("%.1fc".format(job.cores))
+                            if (job.cores != null && job.cores > 0.05) add("${fmtTenths(job.cores)}c")
                         }.joinToString(" · ")
                         T(metrics.ifBlank { "tap for log" }, Type.tiny, c.dim, lines = 1)
                         WatchButton(watching, onClick = { actions.onToggleWatchJob(job.id, job.what) })
@@ -257,7 +292,7 @@ private fun DepotCard(
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 depot.ticks.forEach { t ->
                     Box(
-                        Modifier.width(5.dp).height(10.dp).clip(RoundedCornerShape(2.dp))
+                        Modifier.width(5.dp).height(10.dp).clip(Shapes.r2)
                             .background(if (t == "ok") c.ok else if (t == "failed") c.bad else c.dim),
                     )
                 }
@@ -274,11 +309,11 @@ private fun DepotCard(
 private fun CarCard(
     car: CarLine,
     now: Double,
-    watchedJobs: Map<String, WatchedMeta>,
+    watching: Boolean,
     actions: ViewerActions,
+    clockNow: StateFlow<Double>?,
 ) {
     val c = LocalColors.current
-    val watching = watchedJobs.containsKey(car.id)
     CardBox(
         borderColor = if (car.longWait) c.bad else if (car.running != null) c.warn.copy(alpha = 0.5f) else c.border,
         onClick = { actions.onOpenLog(car.id, car.what) },
@@ -288,8 +323,11 @@ private fun CarCard(
                 T(car.what, Type.body, c.bright, bold = true, lines = 1)
                 if (car.subtitle.isNotBlank()) T(car.subtitle, Type.tiny, c.dim, lines = 1)
             }
-            val elapsed = if (car.running != null && car.since != null) clock(now - car.since) else car.left
-            T(elapsed, Type.small, if (car.longWait) c.bad else c.warn, bold = car.running != null)
+            if (car.running != null && car.since != null) {
+                ElapsedText(car.since, now, clockNow, Type.small, if (car.longWait) c.bad else c.warn, bold = true)
+            } else {
+                T(car.left, Type.small, if (car.longWait) c.bad else c.warn, bold = car.running != null)
+            }
         }
         car.progress?.let { ProgressBar(it.toFloat(), c.warn, height = 3.dp) }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
@@ -319,7 +357,7 @@ private fun TimelineCard(screen: Screen) {
                 }
                 Canvas(
                     Modifier.weight(1f).height(trackHeight)
-                        .clip(RoundedCornerShape(4.dp))
+                        .clip(Shapes.r4)
                         .background(c.well),
                 ) {
                     val w = size.width
@@ -357,7 +395,7 @@ private fun TimelineCard(screen: Screen) {
                                         Offset(xNow, y),
                                         Size(x2 - xNow, bh),
                                         CornerRadius(3f, 3f),
-                                        style = Stroke(width = 2f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 4f))),
+                                        style = DASH_STROKE,
                                     )
                                 }
                             }
@@ -366,7 +404,7 @@ private fun TimelineCard(screen: Screen) {
                                 Offset(x1, y),
                                 Size(x2 - x1, bh),
                                 CornerRadius(3f, 3f),
-                                style = Stroke(width = 2f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 4f))),
+                                style = DASH_STROKE,
                             )
                         }
                     }

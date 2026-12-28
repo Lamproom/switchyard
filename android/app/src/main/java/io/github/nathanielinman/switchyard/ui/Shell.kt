@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -23,10 +25,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.nathanielinman.switchyard.LocalColors
 import io.github.nathanielinman.switchyard.Screen
+import io.github.nathanielinman.switchyard.Shapes
 import io.github.nathanielinman.switchyard.Type
 import io.github.nathanielinman.switchyard.UiState
 import io.github.nathanielinman.switchyard.approx
+import kotlinx.coroutines.flow.StateFlow
 
+@Stable
 interface ViewerActions {
     fun onTab(id: String)
     fun onOpenTask(id: String?)
@@ -72,15 +77,20 @@ private val TABS = listOf(
     TabDef("fleet", "Fleet"),
 )
 
+private val BRAND_STYLE = Type.small.copy(letterSpacing = 2.4.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+
 @Composable
 fun Shell(
     state: UiState,
     screen: Screen,
     actions: ViewerActions,
+    clockNow: StateFlow<Double>? = null,
 ) {
     val c = LocalColors.current
-    val failedCount = screen.needs.count { it.kind == "failed" }
-    val downProbes = screen.monitors.filter { it.unreachable == null }.flatMap { it.probes }.count { it.status == "down" }
+    val failedCount = remember(screen.needs) { screen.needs.count { it.kind == "failed" } }
+    val downProbes = remember(screen.monitors) {
+        screen.monitors.sumOf { g -> if (g.unreachable == null) g.probes.count { it.status == "down" } else 0 }
+    }
 
     Box(Modifier.fillMaxSize().background(c.panel)) {
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
@@ -88,15 +98,15 @@ fun Shell(
             Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 6.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     SignalLamp(screen.lamp.state)
-                    T("SWITCHYARD", Type.small.copy(letterSpacing = 2.4.sp), c.bright, bold = true)
+                    T("SWITCHYARD", BRAND_STYLE, c.bright, bold = true)
                     Spacer(Modifier.weight(1f))
                     if (screen.readOnly) {
                         Chip("demo", c.violet)
                     }
                     val hubName = state.activePeer?.displayName ?: screen.machine
                     Box(
-                        Modifier.clip(RoundedCornerShape(8.dp)).background(c.well)
-                            .border(1.dp, c.border, RoundedCornerShape(8.dp))
+                        Modifier.clip(Shapes.r8).background(c.well)
+                            .border(1.dp, c.border, Shapes.r8)
                             .clickable { actions.onShowPeers(true) }
                             .padding(horizontal = 8.dp, vertical = 3.dp),
                     ) {
@@ -131,11 +141,11 @@ fun Shell(
             // Main content
             Box(Modifier.weight(1f)) {
                 when (state.tab) {
-                    "live" -> LiveView(screen, state.watchedJobs, state.watchLine, actions)
+                    "live" -> LiveView(screen, state.watchedJobs, state.watchLine, actions, clockNow)
                     "tasks" -> TasksView(screen, state.watchedJobs, actions)
                     "history" -> HistoryView(state.history, state.historyLoading, state.historyError, actions)
                     "fleet" -> FleetView(state, screen, actions)
-                    else -> LiveView(screen, state.watchedJobs, state.watchLine, actions)
+                    else -> LiveView(screen, state.watchedJobs, state.watchLine, actions, clockNow)
                 }
             }
 
@@ -152,7 +162,7 @@ fun Shell(
                         else -> 0
                     }
                     Row(
-                        Modifier.clip(RoundedCornerShape(14.dp))
+                        Modifier.clip(Shapes.r14)
                             .background(if (on) c.accent else c.well)
                             .clickable { actions.onTab(t.id) }
                             .padding(horizontal = 12.dp, vertical = 7.dp),

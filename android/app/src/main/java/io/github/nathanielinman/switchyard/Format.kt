@@ -8,7 +8,15 @@ fun clock(secs: Double): String {
     val h = s / 3600
     val m = (s / 60) % 60
     val sec = s % 60
-    return if (h > 0) "%d:%02d:%02d".format(h, m, sec) else "%d:%02d".format(m, sec)
+    return buildString(8) {
+        if (h > 0) {
+            append(h).append(':')
+            if (m < 10) append('0')
+        }
+        append(m).append(':')
+        if (sec < 10) append('0')
+        append(sec)
+    }
 }
 
 fun approx(secs: Double): String {
@@ -16,7 +24,11 @@ fun approx(secs: Double): String {
     return when {
         s < 60 -> "${s}s"
         s < 3600 -> "${(s / 60.0).roundToLong()}m"
-        else -> "%dh%02d".format(s / 3600, (s / 60) % 60)
+        else -> {
+            val h = s / 3600
+            val m = (s / 60) % 60
+            if (m < 10) "${h}h0${m}" else "${h}h${m}"
+        }
     }
 }
 
@@ -42,13 +54,16 @@ fun ago(secs: Double): String {
 
 fun humanBytes(bytes: Long): String {
     if (bytes <= 0) return "0 B"
-    val gb = 1_073_741_824.0
-    val mb = 1_048_576.0
-    val kb = 1024.0
+    val gb = 1_073_741_824L
+    val mb = 1_048_576L
+    val kb = 1024L
     return when {
-        bytes >= gb -> "%.1f GB".format(bytes / gb)
-        bytes >= mb -> "%.0f MB".format(bytes / mb)
-        bytes >= kb -> "%.0f KB".format(bytes / kb)
+        bytes >= gb -> {
+            val tenths = ((bytes.toDouble() / gb) * 10.0).roundToLong()
+            "${tenths / 10}.${tenths % 10} GB"
+        }
+        bytes >= mb -> "${(bytes.toDouble() / mb).roundToLong()} MB"
+        bytes >= kb -> "${(bytes.toDouble() / kb).roundToLong()} KB"
         else -> "$bytes B"
     }
 }

@@ -87,7 +87,10 @@ class MainActivity : ComponentActivity() {
             val screen = st.screen
             val proposed = st.proposed
             val actions = remember { viewerActions() }
-            SwitchyardTheme(if (screen != null) Colors.from(screen.palette) else Colors.default) {
+            val colors = remember(screen?.palette) {
+                if (screen != null) Colors.from(screen.palette) else Colors.default
+            }
+            SwitchyardTheme(colors) {
                 when {
                     proposed != null -> ConfirmPair(
                         proposed = proposed,
@@ -102,7 +105,7 @@ class MainActivity : ComponentActivity() {
                         PeersSheet(st, actions)
                     }
                     screen == null -> Waiting(st.problem, st.peers.size) { model.showPeers(true) }
-                    else -> Shell(state = st, screen = screen, actions = actions)
+                    else -> Shell(state = st, screen = screen, clockNow = model.clockNow, actions = actions)
                 }
             }
         }
@@ -116,7 +119,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         model.refreshStateFromPrefs()
-        if (Store.peers(this).isNotEmpty()) Watch.now(this)
+        FleetFeed.nudge(this)
         if (Store.peers(this).isNotEmpty() && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }

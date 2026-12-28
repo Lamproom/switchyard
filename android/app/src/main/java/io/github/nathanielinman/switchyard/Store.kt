@@ -14,6 +14,7 @@ data class WatchedMeta(
     val id: String,
     val label: String,
     val since: Double,
+    val peerUrl: String? = null,
 )
 
 /** Private app preferences (no cloud backup; tokens belong to this install only). */
@@ -24,14 +25,25 @@ object Store {
     private const val WATCHED_JOBS = "watched_jobs"
     private const val WATCH_LINE = "watch_line"
 
+    private val peersSerializer = ListSerializer(PeerEndpoint.serializer())
+    private val watchedSerializer = MapSerializer(String.serializer(), WatchedMeta.serializer())
+
+    private class Cached<T>(val raw: String, val value: T)
+
+    @Volatile private var cachedPeers: Cached<List<PeerEndpoint>>? = null
+    @Volatile private var cachedGlance: Cached<Glance?>? = null
+    @Volatile private var cachedWatched: Cached<Map<String, WatchedMeta>>? = null
+
     private fun prefs(ctx: Context): SharedPreferences =
         ctx.applicationContext.getSharedPreferences("switchyard", Context.MODE_PRIVATE)
 
     fun peers(ctx: Context): List<PeerEndpoint> {
         val raw = prefs(ctx).getString(PEERS, null) ?: return emptyList()
-        return runCatching {
-            wireJson.decodeFromString(ListSerializer(PeerEndpoint.serializer()), raw)
-        }.getOrDefault(emptyList())
+        val c = cachedPeers
+        if (c != null && c.raw == raw) return c.value
+        val decoded = runCatching { wireJson.decodeFromString(peersSerializer, raw) }.getOrDefault(emptyList())
+        cachedPeers = Cached(raw, decoded)
+        return decoded
     }
 
     fun upsertPeer(ctx: Context, peer: PeerEndpoint): List<PeerEndpoint> {
@@ -49,8 +61,11 @@ object Store {
         return current
     }
 
-    private fun savePeers(ctx: Context, list: List<PeerEndpoint>) = prefs(ctx).edit {
-        putString(PEERS, wireJson.encodeToString(ListSerializer(PeerEndpoint.serializer()), list))
+    private fun savePeers(ctx: Context, list: List<PeerEndpoint>) {
+        val copy = list.toList()
+        val raw = wireJson.encodeToString(peersSerializer, copy)
+        cachedPeers = Cached(raw, copy)
+        prefs(ctx).edit { putString(PEERS, raw) }
     }
 
     fun preferredUrl(ctx: Context): String? = prefs(ctx).getString(PREFERRED_URL, null)
@@ -59,22 +74,35 @@ object Store {
         if (url.isNullOrBlank()) remove(PREFERRED_URL) else putString(PREFERRED_URL, url)
     }
 
-    fun glance(ctx: Context): Glance? =
-        prefs(ctx).getString(GLANCE, null)?.let { runCatching { wireJson.decodeFromString<Glance>(it) }.getOrNull() }
+    fun glance(ctx: Context): Glance? {
+        val raw = prefs(ctx).getString(GLANCE, null) ?: return null
+        val c = cachedGlance
+        if (c != null && c.raw == raw) return c.value
+        val decoded = runCatching { wireJson.decodeFromString<Glance>(raw) }.getOrNull()
+        cachedGlance = Cached(raw, decoded)
+        return decoded
+    }
 
-    fun setGlance(ctx: Context, g: Glance) = prefs(ctx).edit {
-        putString(GLANCE, wireJson.encodeToString(Glance.serializer(), g))
+    fun setGlance(ctx: Context, g: Glance) {
+        val raw = wireJson.encodeToString(Glance.serializer(), g)
+        cachedGlance = Cached(raw, g)
+        prefs(ctx).edit { putString(GLANCE, raw) }
     }
 
     fun watchedJobs(ctx: Context): Map<String, WatchedMeta> {
         val raw = prefs(ctx).getString(WATCHED_JOBS, null) ?: return emptyMap()
-        return runCatching {
-            wireJson.decodeFromString(MapSerializer(String.serializer(), WatchedMeta.serializer()), raw)
-        }.getOrDefault(emptyMap())
+        val c = cachedWatched
+        if (c != null && c.raw == raw) return c.value
+        val decoded = runCatching { wireJson.decodeFromString(watchedSerializer, raw) }.getOrDefault(emptyMap())
+        cachedWatched = Cached(raw, decoded)
+        return decoded
     }
 
-    fun setWatchedJobs(ctx: Context, map: Map<String, WatchedMeta>) = prefs(ctx).edit {
-        putString(WATCHED_JOBS, wireJson.encodeToString(MapSerializer(String.serializer(), WatchedMeta.serializer()), map))
+    fun setWatchedJobs(ctx: Context, map: Map<String, WatchedMeta>) {
+        val copy = map.toMap()
+        val raw = wireJson.encodeToString(watchedSerializer, copy)
+        cachedWatched = Cached(raw, copy)
+        prefs(ctx).edit { putString(WATCHED_JOBS, raw) }
     }
 
     /** Atomically removes [id] from watched jobs; returns true only for the caller that claimed it. */

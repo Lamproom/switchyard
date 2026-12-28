@@ -31,6 +31,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.unit.dp
 import io.github.nathanielinman.switchyard.LocalColors
 import io.github.nathanielinman.switchyard.Screen
+import io.github.nathanielinman.switchyard.Shapes
 import io.github.nathanielinman.switchyard.TaskLine
 import io.github.nathanielinman.switchyard.Type
 import io.github.nathanielinman.switchyard.WatchedMeta
@@ -46,16 +47,18 @@ fun TasksView(
     var query by remember { mutableStateOf("") }
 
     val taskChips = remember(screen.chips) { screen.chips.filter { it.kind != "monitors" } }
+    val allCount = remember(screen.tasks) { screen.tasks.count { !it.shelf } }
+    val allFailed = remember(screen.needs) { screen.needs.count { it.kind == "failed" } }
     val filtered = remember(screen.tasks, selectedChip, query) {
-        val q = query.trim().lowercase()
+        val q = query.trim()
         screen.tasks.filter { t ->
             if (t.shelf && q.isEmpty()) return@filter false
             if (selectedChip != null && selectedChip !in t.chips) return@filter false
             if (q.isEmpty()) true else {
-                t.label.lowercase().contains(q) ||
-                    t.id.lowercase().contains(q) ||
-                    t.description.lowercase().contains(q) ||
-                    t.tags.any { it.lowercase().contains(q) }
+                t.label.contains(q, ignoreCase = true) ||
+                    t.id.contains(q, ignoreCase = true) ||
+                    t.description.contains(q, ignoreCase = true) ||
+                    t.tags.any { it.contains(q, ignoreCase = true) }
             }
         }
     }
@@ -66,7 +69,7 @@ fun TasksView(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            FilterChip("All", screen.tasks.count { !it.shelf }, screen.needs.count { it.kind == "failed" }, selectedChip == null, dim = false) {
+            FilterChip("All", allCount, allFailed, selectedChip == null, dim = false) {
                 selectedChip = null
             }
             taskChips.forEach { chip ->
@@ -85,9 +88,9 @@ fun TasksView(
         // Filter field
         Box(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp)
-                .clip(RoundedCornerShape(10.dp))
+                .clip(Shapes.r10)
                 .background(c.tile)
-                .border(1.dp, if (query.isEmpty()) c.border else c.accent, RoundedCornerShape(10.dp))
+                .border(1.dp, if (query.isEmpty()) c.border else c.accent, Shapes.r10)
                 .padding(horizontal = 12.dp, vertical = 9.dp),
         ) {
             if (query.isEmpty()) T("filter tasks…", Type.body, c.dim, lines = 1)
@@ -106,7 +109,7 @@ fun TasksView(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            items(filtered, key = { it.id }) { task ->
+            items(filtered, key = { it.id }, contentType = { "task" }) { task ->
                 TaskCard(task, watchedJobs.containsKey(task.id), actions)
             }
             if (filtered.isEmpty()) {
@@ -134,9 +137,9 @@ private fun FilterChip(
     val bg = if (on) c.accent else c.tile
     val fg = if (on) c.well else if (dim) c.dim else c.fg
     Row(
-        Modifier.clip(RoundedCornerShape(14.dp))
+        Modifier.clip(Shapes.r14)
             .background(bg)
-            .border(1.dp, if (on) c.accent else c.border, RoundedCornerShape(14.dp))
+            .border(1.dp, if (on) c.accent else c.border, Shapes.r14)
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,

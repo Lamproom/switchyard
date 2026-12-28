@@ -12,7 +12,8 @@ import android.widget.RemoteViews
 /** Home screen widget fed by the latest cached [Glance]. */
 class WidgetProvider : AppWidgetProvider() {
     override fun onUpdate(ctx: Context, manager: AppWidgetManager, ids: IntArray) {
-        ids.forEach { manager.updateAppWidget(it, views(ctx)) }
+        val rv = views(ctx)
+        ids.forEach { manager.updateAppWidget(it, rv) }
         Watch.now(ctx)
     }
 
@@ -22,7 +23,10 @@ class WidgetProvider : AppWidgetProvider() {
         fun update(ctx: Context) {
             val manager = AppWidgetManager.getInstance(ctx)
             val ids = manager.getAppWidgetIds(ComponentName(ctx, WidgetProvider::class.java))
-            if (ids.isNotEmpty()) ids.forEach { manager.updateAppWidget(it, views(ctx)) }
+            if (ids.isNotEmpty()) {
+                val rv = views(ctx)
+                ids.forEach { manager.updateAppWidget(it, rv) }
+            }
         }
 
         private fun views(ctx: Context): RemoteViews {

@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import io.github.nathanielinman.switchyard.Episode
 import io.github.nathanielinman.switchyard.HistoryData
 import io.github.nathanielinman.switchyard.LocalColors
+import io.github.nathanielinman.switchyard.Shapes
 import io.github.nathanielinman.switchyard.Type
 import io.github.nathanielinman.switchyard.approx
 
@@ -86,10 +87,10 @@ fun HistoryView(
 
         // Day-grouped episodes
         history.days.forEach { day ->
-            item(key = "day-${day.label}") {
+            item(key = "day-${day.label}", contentType = "day") {
                 SectionHead(day.label, "${day.episodes.size}")
             }
-            items(day.episodes, key = { "${day.label}-${it.task}-${it.ended}-${it.runs.firstOrNull() ?: 0}" }) { ep ->
+            items(day.episodes, key = { "${day.label}-${it.task}-${it.ended}-${it.runs.firstOrNull() ?: 0}" }, contentType = { "episode" }) { ep ->
                 EpisodeCard(ep, actions)
             }
         }
@@ -101,7 +102,7 @@ fun HistoryView(
 private fun StatTile(label: String, value: String, color: androidx.compose.ui.graphics.Color, modifier: Modifier = Modifier) {
     val c = LocalColors.current
     Column(
-        modifier.clip(RoundedCornerShape(10.dp)).background(c.tile).padding(10.dp),
+        modifier.clip(Shapes.r10).background(c.tile).padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         T(label.uppercase(), Type.tiny, c.dim, lines = 1)
@@ -141,7 +142,7 @@ private fun EpisodeCard(ep: Episode, actions: ViewerActions) {
                     "missed" -> c.violet
                     else -> c.ok
                 }
-                Box(Modifier.width(5.dp).height(9.dp).clip(RoundedCornerShape(2.dp)).background(mc))
+                Box(Modifier.width(5.dp).height(9.dp).clip(Shapes.r2).background(mc))
             }
             Spacer(Modifier.weight(1f))
             ep.chip?.takeIf { it.size >= 2 }?.let { ch ->

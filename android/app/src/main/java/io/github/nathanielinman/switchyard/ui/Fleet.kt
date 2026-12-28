@@ -26,8 +26,10 @@ import io.github.nathanielinman.switchyard.LocalColors
 import io.github.nathanielinman.switchyard.MachineLine
 import io.github.nathanielinman.switchyard.MonitorGroupLine
 import io.github.nathanielinman.switchyard.Screen
+import io.github.nathanielinman.switchyard.Shapes
 import io.github.nathanielinman.switchyard.Type
 import io.github.nathanielinman.switchyard.UiState
+import kotlin.math.roundToLong
 
 @Composable
 fun FleetView(
@@ -47,10 +49,10 @@ fun FleetView(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                T("MACHINES (${screen.machines.size})", Type.tiny.copy(letterSpacing = 1.2.sp), c.dim, bold = true, lines = 1)
+                T("MACHINES (${screen.machines.size})", Type.sectionLabel, c.dim, bold = true, lines = 1)
                 Box(
-                    Modifier.clip(RoundedCornerShape(8.dp)).background(c.tile)
-                        .border(1.dp, c.border, RoundedCornerShape(8.dp))
+                    Modifier.clip(Shapes.r8).background(c.tile)
+                        .border(1.dp, c.border, Shapes.r8)
                         .clickable { actions.onShowPeers(true) }
                         .padding(horizontal = 10.dp, vertical = 5.dp),
                 ) {
@@ -58,13 +60,13 @@ fun FleetView(
                 }
             }
         }
-        items(screen.machines, key = { "m-${it.name}" }) { m ->
+        items(screen.machines, key = { "m-${it.name}" }, contentType = { "machine" }) { m ->
             MachineCard(m)
         }
 
         if (screen.monitors.isNotEmpty()) {
-            item { SectionHead("Monitors", "${screen.monitors.sumOf { it.probes.size }} probes") }
-            items(screen.monitors, key = { "mon-${it.machine}" }) { group ->
+            item(contentType = "section") { SectionHead("Monitors", "${screen.monitors.sumOf { it.probes.size }} probes") }
+            items(screen.monitors, key = { "mon-${it.machine}" }, contentType = { "monitor" }) { group ->
                 MonitorGroupCard(group)
             }
         }
@@ -133,7 +135,7 @@ private fun MonitorGroupCard(group: MonitorGroupLine) {
                     T(p.line, Type.tiny, if (p.status == "down" && !down) c.bad else c.dim, lines = 1)
                 }
                 p.ms?.let { ms ->
-                    T("%.0fms".format(ms), Type.tiny, c.dim)
+                    T("${ms.roundToLong()}ms", Type.tiny, c.dim)
                 }
             }
             if (idx < group.probes.lastIndex) {
