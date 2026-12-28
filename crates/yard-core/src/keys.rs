@@ -373,7 +373,18 @@ pub fn footer(page: Page, line: bool) -> String {
 
 /// Keys and what they do as one line: `key what   key what`.
 pub fn hint_line(hints: &[(&str, &str)]) -> String {
-    hints.iter().map(|(k, what)| if k.is_empty() { what.to_string() } else { format!("{k} {what}") }).collect::<Vec<_>>().join("   ")
+    let mut out = String::with_capacity(hints.len() * 14);
+    for (i, (k, what)) in hints.iter().enumerate() {
+        if i > 0 {
+            out.push_str("   ");
+        }
+        if !k.is_empty() {
+            out.push_str(k);
+            out.push(' ');
+        }
+        out.push_str(what);
+    }
+    out
 }
 
 /// What a menu offers, for its footer.

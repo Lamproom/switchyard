@@ -629,9 +629,9 @@ impl Config {
         let mut out = vec![];
         for pat in &self.scan {
             let p = paths::expand(pat);
-            let s = p.to_string_lossy().to_string();
+            let s = p.to_string_lossy();
             if s.contains(['*', '?', '[']) {
-                if let Ok(entries) = glob::glob(&s) {
+                if let Ok(entries) = glob::glob(s.as_ref()) {
                     for e in entries.flatten() {
                         if e.is_dir() && !linked_worktree(&e) {
                             out.push(e);

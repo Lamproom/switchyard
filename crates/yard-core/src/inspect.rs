@@ -438,13 +438,25 @@ impl InspectionData {
     }
 }
 
+fn contains_ignore_ascii_case(hay: &str, needle: &str) -> bool {
+    let hb = hay.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
 /// True when a repo matches a filter: words match the name, `#tag` terms
 /// must all be among its tags.
 pub fn matches(repo: &Repo, filter: &str) -> bool {
     filter.split_whitespace().all(|term| match term.strip_prefix('#') {
         Some(t) if !t.is_empty() => repo.tags.iter().any(|g| g.eq_ignore_ascii_case(t)),
         Some(_) => true,
-        None => repo.name.to_ascii_lowercase().contains(&term.to_ascii_lowercase()),
+        None => contains_ignore_ascii_case(&repo.name, term),
     })
 }
 
@@ -586,63 +598,60 @@ pub fn is_fix(subject: &str, conventional_repo: bool) -> bool {
         let head = subject.split(':').next().unwrap_or("");
         return is_conventional(subject) && head.split('(').next().unwrap_or("").trim_end_matches('!') == "fix";
     }
-    let s = subject.to_ascii_lowercase();
-    s.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| matches!(w, "fix" | "fixes" | "fixed" | "bug" | "bugfix" | "broken"))
+    subject.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+        w.eq_ignore_ascii_case("fix")
+            || w.eq_ignore_ascii_case("fixes")
+            || w.eq_ignore_ascii_case("fixed")
+            || w.eq_ignore_ascii_case("bug")
+            || w.eq_ignore_ascii_case("bugfix")
+            || w.eq_ignore_ascii_case("broken")
+    })
 }
 
 pub fn is_firefight(subject: &str) -> bool {
-    let s = subject.to_ascii_lowercase();
-    ["revert", "hotfix", "emergency", "rollback"].iter().any(|w| s.contains(w))
+    contains_ignore_ascii_case(subject, "revert")
+        || contains_ignore_ascii_case(subject, "hotfix")
+        || contains_ignore_ascii_case(subject, "emergency")
+        || contains_ignore_ascii_case(subject, "rollback")
 }
 
 /// `github-actions[bot]`, `dependabot[bot]`, `semantic-release-bot`.
 pub fn is_bot(name: &str, email: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    n.ends_with("[bot]") || n.ends_with("-bot") || n == "bot" || email.to_ascii_lowercase().contains("[bot]@")
+    let n = name.as_bytes();
+    let ends_bot = (n.len() >= 5 && n[n.len() - 5..].eq_ignore_ascii_case(b"[bot]"))
+        || (n.len() >= 4 && n[n.len() - 4..].eq_ignore_ascii_case(b"-bot"));
+    ends_bot || name.eq_ignore_ascii_case("bot") || contains_ignore_ascii_case(email, "[bot]@")
 }
 
-fn ignored(path: &str, patterns: &[glob::Pattern]) -> bool {
+fn ignored(path: &str, base_patterns: &[glob::Pattern], path_patterns: &[glob::Pattern]) -> bool {
     let base = path.rsplit('/').next().unwrap_or(path);
-    patterns.iter().any(|p| if p.as_str().contains('/') { p.matches(path) } else { p.matches(base) })
+    base_patterns.iter().any(|p| p.matches(base)) || path_patterns.iter().any(|p| p.matches(path))
 }
 
-/// Turns a window of commits and the all-time author lines into signals.
-pub fn signals(head: &str, window: &[Commit], people: &[(f64, String, String)], cfg: &InspectionConfig, now: f64) -> Signals {
-    let since = now - cfg.window_secs();
-    let in_window: Vec<&Commit> = window.iter().filter(|c| c.time >= since).collect();
-    let conv = if in_window.is_empty() {
-        0.0
-    } else {
-        in_window.iter().filter(|c| is_conventional(&c.subject)).count() as f64 / in_window.len() as f64
-    };
-    let conventional_repo = conv >= 0.5;
-    let patterns: Vec<glob::Pattern> = cfg.ignore.iter().filter_map(|p| glob::Pattern::new(p).ok()).collect();
-    let mut files: HashMap<&str, (u32, u32)> = HashMap::new();
-    let mut firefights = vec![];
-    for c in &in_window {
-        let fix = is_fix(&c.subject, conventional_repo);
-        for f in &c.files {
-            if ignored(f, &patterns) {
-                continue;
+fn split_ignore_patterns(ignore: &[String]) -> (Vec<glob::Pattern>, Vec<glob::Pattern>) {
+    let mut base = Vec::new();
+    let mut full = Vec::new();
+    for p in ignore {
+        if let Ok(pat) = glob::Pattern::new(p) {
+            if p.contains('/') {
+                full.push(pat);
+            } else {
+                base.push(pat);
             }
-            let e = files.entry(f.as_str()).or_default();
-            e.0 += 1;
-            if fix {
-                e.1 += 1;
-            }
-        }
-        if is_firefight(&c.subject) {
-            firefights.push((c.time, c.subject.clone()));
         }
     }
-    firefights.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    let mut hotspots: Vec<Hotspot> = files.into_iter().map(|(f, (c, x))| Hotspot { file: f.to_string(), changes: c, fixes: x }).collect();
-    hotspots.sort_by(|a, b| b.changes.cmp(&a.changes).then(b.fixes.cmp(&a.fixes)).then(a.file.cmp(&b.file)));
-    hotspots.truncate(8);
+    (base, full)
+}
 
-    // Fourteen local months ending with this one.
-    let (mut y, mut m) = crate::history::year_month(now);
-    let mut labels = vec![];
+/// Turns raw `git log` and `git people` outputs into `Signals` without
+/// allocating per-commit owned `String`s for transient parsing.
+pub fn signals_from_git(head: &str, log_text: &str, people_text: &str, cfg: &InspectionConfig, now: f64) -> Signals {
+    let since = now - cfg.window_secs();
+    let mut parsed: Vec<(f64, &str, Vec<&str>)> = Vec::new();
+    let mut counts = [0u32; 14];
+    let (cur_y, cur_m) = crate::history::year_month(now);
+    let mut labels = Vec::with_capacity(14);
+    let (mut y, mut m) = (cur_y, cur_m);
     for _ in 0..14 {
         labels.push(format!("{y}-{m:02}"));
         if m == 1 {
@@ -653,44 +662,236 @@ pub fn signals(head: &str, window: &[Commit], people: &[(f64, String, String)], 
         }
     }
     labels.reverse();
-    let mut counts: HashMap<String, u32> = HashMap::new();
-    for c in window {
-        let (y, m) = crate::history::year_month(c.time);
-        *counts.entry(format!("{y}-{m:02}")).or_default() += 1;
-    }
-    let months = labels.into_iter().map(|l| Month { commits: counts.get(&l).copied().unwrap_or(0), label: l }).collect();
 
-    let mut by: BTreeMap<String, Author> = BTreeMap::new();
-    for (t, name, email) in people {
-        let me = cfg.is_me(name, email);
-        let key = if me { "\u{0}me".to_string() } else { name.clone() };
-        let a = by.entry(key).or_insert_with(|| Author { name: name.clone(), bot: is_bot(name, email), me, ..Default::default() });
-        a.commits += 1;
-        if *t >= now - 182.0 * DAY {
-            a.recent += 1;
+    let mut conv_count = 0usize;
+    for rec in log_text.split('\x1e') {
+        let mut lines = rec.lines();
+        let Some(h) = lines.next() else { continue };
+        let mut f = h.splitn(4, '\t');
+        let Some(Ok(time)) = f.next().map(|s| s.trim().parse::<f64>()) else { continue };
+        let Some(_) = f.next() else { continue };
+        let _email = f.next();
+        let subject = f.next().unwrap_or("");
+        let (cy, cm) = crate::history::year_month(time);
+        let diff = (cur_y - cy) * 12 + (cur_m as i64 - cm as i64);
+        if (0..14).contains(&diff) {
+            counts[13 - diff as usize] += 1;
         }
-        if *t >= now - 30.0 * DAY {
-            a.month += 1;
+        if time >= since {
+            if is_conventional(subject) {
+                conv_count += 1;
+            }
+            let files: Vec<&str> = lines.map(str::trim).filter(|l| !l.is_empty()).collect();
+            parsed.push((time, subject, files));
         }
-        if *t > a.last {
-            a.last = *t;
-            if me {
-                a.name = name.clone();
+    }
+    let conv = if parsed.is_empty() { 0.0 } else { conv_count as f64 / parsed.len() as f64 };
+    let conventional_repo = conv >= 0.5;
+    let (base_pats, full_pats) = split_ignore_patterns(&cfg.ignore);
+    let mut files: HashMap<&str, (u32, u32)> = HashMap::new();
+    let mut firefights = vec![];
+    for &(time, subject, ref fs) in &parsed {
+        let fix = is_fix(subject, conventional_repo);
+        for &f in fs {
+            if ignored(f, &base_pats, &full_pats) {
+                continue;
+            }
+            let e = files.entry(f).or_default();
+            e.0 += 1;
+            if fix {
+                e.1 += 1;
+            }
+        }
+        if is_firefight(subject) {
+            firefights.push((time, subject));
+        }
+    }
+    firefights.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut hotspots: Vec<Hotspot> = files.into_iter().map(|(f, (c, x))| Hotspot { file: f.to_string(), changes: c, fixes: x }).collect();
+    hotspots.sort_by(|a, b| b.changes.cmp(&a.changes).then(b.fixes.cmp(&a.fixes)).then(a.file.cmp(&b.file)));
+    hotspots.truncate(8);
+
+    let months = labels.into_iter().enumerate().map(|(i, label)| Month { label, commits: counts[i] }).collect();
+
+    let mut me_author: Option<Author> = None;
+    let mut by: HashMap<&str, Author> = HashMap::new();
+    let r_cut = now - 182.0 * DAY;
+    let m_cut = now - 30.0 * DAY;
+    for l in people_text.lines() {
+        let mut f = l.splitn(3, '\t');
+        let Some(Ok(t)) = f.next().map(|s| s.trim().parse::<f64>()) else { continue };
+        let Some(name) = f.next() else { continue };
+        let email = f.next().unwrap_or("");
+        if cfg.is_me(name, email) {
+            let a = me_author.get_or_insert_with(|| Author {
+                name: name.to_string(),
+                bot: is_bot(name, email),
+                me: true,
+                ..Default::default()
+            });
+            a.commits += 1;
+            if t >= r_cut {
+                a.recent += 1;
+            }
+            if t >= m_cut {
+                a.month += 1;
+            }
+            if t > a.last {
+                a.last = t;
+                if a.name != name {
+                    a.name.clear();
+                    a.name.push_str(name);
+                }
+            }
+        } else {
+            let a = by.entry(name).or_insert_with(|| Author {
+                name: name.to_string(),
+                bot: is_bot(name, email),
+                me: false,
+                ..Default::default()
+            });
+            a.commits += 1;
+            if t >= r_cut {
+                a.recent += 1;
+            }
+            if t >= m_cut {
+                a.month += 1;
+            }
+            if t > a.last {
+                a.last = t;
             }
         }
     }
-    let mut authors: Vec<Author> = by.into_values().collect();
+    let mut authors: Vec<Author> = by.into_values().chain(me_author).collect();
     authors.sort_by(|a, b| b.commits.cmp(&a.commits).then(a.name.cmp(&b.name)));
 
     Signals {
         head: head.to_string(),
         computed_at: now,
-        commits: in_window.len() as u32,
+        commits: parsed.len() as u32,
         conventional: conv,
         hotspots,
         months,
         authors,
-        firefights: firefights.into_iter().map(|(_, s)| s).take(20).collect(),
+        firefights: firefights.into_iter().take(20).map(|(_, s)| s.to_string()).collect(),
+        output: vec![],
+    }
+}
+
+/// Turns a window of commits and the all-time author lines into signals.
+pub fn signals(head: &str, window: &[Commit], people: &[(f64, String, String)], cfg: &InspectionConfig, now: f64) -> Signals {
+    let since = now - cfg.window_secs();
+    let mut conv_count = 0usize;
+    let mut in_window_count = 0usize;
+    let (cur_y, cur_m) = crate::history::year_month(now);
+    let mut counts = [0u32; 14];
+    for c in window {
+        let (cy, cm) = crate::history::year_month(c.time);
+        let diff = (cur_y - cy) * 12 + (cur_m as i64 - cm as i64);
+        if (0..14).contains(&diff) {
+            counts[13 - diff as usize] += 1;
+        }
+        if c.time >= since {
+            in_window_count += 1;
+            if is_conventional(&c.subject) {
+                conv_count += 1;
+            }
+        }
+    }
+    let conv = if in_window_count == 0 { 0.0 } else { conv_count as f64 / in_window_count as f64 };
+    let conventional_repo = conv >= 0.5;
+    let (base_pats, full_pats) = split_ignore_patterns(&cfg.ignore);
+    let mut files: HashMap<&str, (u32, u32)> = HashMap::new();
+    let mut firefights = vec![];
+    for c in window.iter().filter(|c| c.time >= since) {
+        let fix = is_fix(&c.subject, conventional_repo);
+        for f in &c.files {
+            if ignored(f, &base_pats, &full_pats) {
+                continue;
+            }
+            let e = files.entry(f.as_str()).or_default();
+            e.0 += 1;
+            if fix {
+                e.1 += 1;
+            }
+        }
+        if is_firefight(&c.subject) {
+            firefights.push((c.time, c.subject.as_str()));
+        }
+    }
+    firefights.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut hotspots: Vec<Hotspot> = files.into_iter().map(|(f, (c, x))| Hotspot { file: f.to_string(), changes: c, fixes: x }).collect();
+    hotspots.sort_by(|a, b| b.changes.cmp(&a.changes).then(b.fixes.cmp(&a.fixes)).then(a.file.cmp(&b.file)));
+    hotspots.truncate(8);
+
+    // Fourteen local months ending with this one.
+    let (mut y, mut m) = (cur_y, cur_m);
+    let mut labels = Vec::with_capacity(14);
+    for _ in 0..14 {
+        labels.push(format!("{y}-{m:02}"));
+        if m == 1 {
+            y -= 1;
+            m = 12;
+        } else {
+            m -= 1;
+        }
+    }
+    labels.reverse();
+    let months = labels.into_iter().enumerate().map(|(i, label)| Month { label, commits: counts[i] }).collect();
+
+    let mut me_author: Option<Author> = None;
+    let mut by: HashMap<&str, Author> = HashMap::new();
+    let r_cut = now - 182.0 * DAY;
+    let m_cut = now - 30.0 * DAY;
+    for (t, name, email) in people {
+        if cfg.is_me(name, email) {
+            let a =
+                me_author.get_or_insert_with(|| Author { name: name.clone(), bot: is_bot(name, email), me: true, ..Default::default() });
+            a.commits += 1;
+            if *t >= r_cut {
+                a.recent += 1;
+            }
+            if *t >= m_cut {
+                a.month += 1;
+            }
+            if *t > a.last {
+                a.last = *t;
+                if a.name != *name {
+                    a.name.clear();
+                    a.name.push_str(name);
+                }
+            }
+        } else {
+            let a = by.entry(name.as_str()).or_insert_with(|| Author {
+                name: name.clone(),
+                bot: is_bot(name, email),
+                me: false,
+                ..Default::default()
+            });
+            a.commits += 1;
+            if *t >= r_cut {
+                a.recent += 1;
+            }
+            if *t >= m_cut {
+                a.month += 1;
+            }
+            if *t > a.last {
+                a.last = *t;
+            }
+        }
+    }
+    let mut authors: Vec<Author> = by.into_values().chain(me_author).collect();
+    authors.sort_by(|a, b| b.commits.cmp(&a.commits).then(a.name.cmp(&b.name)));
+
+    Signals {
+        head: head.to_string(),
+        computed_at: now,
+        commits: in_window_count as u32,
+        conventional: conv,
+        hotspots,
+        months,
+        authors,
+        firefights: firefights.into_iter().take(20).map(|(_, s)| s.to_string()).collect(),
         output: vec![],
     }
 }
@@ -934,21 +1135,24 @@ pub fn assemble(mut repos: Vec<Repo>, scanning: bool, scanned_at: f64) -> Inspec
         } else {
             1
         };
-        let e = rank.entry(r.group.clone()).or_insert(k);
-        *e = (*e).min(k);
-    }
-    repos.sort_by(|a, b| {
-        let ga = (rank.get(&a.group).copied().unwrap_or(1), a.group.as_str());
-        let gb = (rank.get(&b.group).copied().unwrap_or(1), b.group.as_str());
-        ga.cmp(&gb).then(a.lamp.cmp(&b.lamp)).then(a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-    });
-    let mut tags: BTreeMap<String, usize> = BTreeMap::new();
-    for r in &repos {
-        for t in &r.tags {
-            *tags.entry(t.clone()).or_default() += 1;
+        if let Some(e) = rank.get_mut(r.group.as_str()) {
+            *e = (*e).min(k);
+        } else {
+            rank.insert(r.group.clone(), k);
         }
     }
-    let mut tags: Vec<(String, usize)> = tags.into_iter().collect();
+    repos.sort_by(|a, b| {
+        let ga = (rank.get(a.group.as_str()).copied().unwrap_or(1), a.group.as_str());
+        let gb = (rank.get(b.group.as_str()).copied().unwrap_or(1), b.group.as_str());
+        ga.cmp(&gb).then(a.lamp.cmp(&b.lamp)).then_with(|| crate::grid::cmp_ignore_case(&a.name, &b.name))
+    });
+    let mut tags: HashMap<&str, usize> = HashMap::new();
+    for r in &repos {
+        for t in &r.tags {
+            *tags.entry(t.as_str()).or_default() += 1;
+        }
+    }
+    let mut tags: Vec<(String, usize)> = tags.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     tags.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     InspectionData { repos, tags, scanning, scanned_at }
 }

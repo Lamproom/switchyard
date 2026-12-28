@@ -8,15 +8,19 @@ pub fn parse_size(s: &str) -> Option<u64> {
     let split = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
     let (num, unit) = s.split_at(split);
     let n: f64 = num.parse().ok()?;
-    let unit = unit.trim().to_ascii_lowercase();
-    let unit = unit.trim_end_matches('b').trim_end_matches('i');
-    let mult: f64 = match unit {
-        "" => 1.0,
-        "k" => 1024.0,
-        "m" => 1024.0 * 1024.0,
-        "g" => 1024.0 * 1024.0 * 1024.0,
-        "t" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
-        _ => return None,
+    let unit = unit.trim().trim_end_matches(['b', 'B']).trim_end_matches(['i', 'I']);
+    let mult: f64 = if unit.is_empty() {
+        1.0
+    } else if unit.eq_ignore_ascii_case("k") {
+        1024.0
+    } else if unit.eq_ignore_ascii_case("m") {
+        1024.0 * 1024.0
+    } else if unit.eq_ignore_ascii_case("g") {
+        1024.0 * 1024.0 * 1024.0
+    } else if unit.eq_ignore_ascii_case("t") {
+        1024.0 * 1024.0 * 1024.0 * 1024.0
+    } else {
+        return None;
     };
     if n < 0.0 {
         return None;

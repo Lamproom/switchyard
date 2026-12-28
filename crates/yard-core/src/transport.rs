@@ -190,7 +190,7 @@ fn random_token() -> String {
 
 /// Reads lines from a stream; on Windows the client already sent its token.
 pub fn lines(s: Stream) -> std::io::Lines<BufReader<Stream>> {
-    BufReader::new(s).lines()
+    BufReader::with_capacity(64 * 1024, s).lines()
 }
 
 #[allow(dead_code)]

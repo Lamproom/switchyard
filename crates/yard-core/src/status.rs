@@ -11,23 +11,25 @@ pub fn status_line(v: &TaskView, now: f64) -> String {
     if let Some(at) = v.unreachable {
         return format!("unreachable since {}", crate::schedule::next_label(at, now));
     }
+    let mut out = String::new();
     let elapsed = now - v.since;
     match v.phase {
         Phase::Building => {
-            let step = v
-                .step
-                .as_ref()
-                .filter(|s| s.total > 0)
-                .map(|s| {
-                    let attempt = if s.attempt > 1 { format!(" (try {})", s.attempt) } else { String::new() };
-                    if s.total > 1 {
-                        format!("{} {}/{}{attempt}", s.name, s.index, s.total)
-                    } else {
-                        format!("{}{attempt}", s.name)
-                    }
-                })
-                .unwrap_or_else(|| "starting".into());
-            format!("{step} · {}", clock(elapsed))
+            use std::fmt::Write;
+            if let Some(s) = v.step.as_ref().filter(|s| s.total > 0) {
+                out.push_str(&s.name);
+                if s.total > 1 {
+                    let _ = write!(out, " {}/{}", s.index, s.total);
+                }
+                if s.attempt > 1 {
+                    let _ = write!(out, " (try {})", s.attempt);
+                }
+            } else {
+                out.push_str("starting");
+            }
+            out.push_str(" · ");
+            out.push_str(&clock(elapsed));
+            out
         }
         Phase::Running => match v.mem {
             Some(m) => format!("running {} · {}", clock(elapsed), human(m)),
@@ -40,13 +42,17 @@ pub fn status_line(v: &TaskView, now: f64) -> String {
             _ => "ok".into(),
         },
         Phase::Failed => {
-            let what = v.error.as_ref().and_then(|e| error_code(&e.text)).or_else(|| v.message.clone()).unwrap_or_else(|| "failed".into());
-            format!("failed {} · {what}", ago(now - v.since).replace(" ago", ""))
+            let what = v.error.as_ref().and_then(|e| error_code_str(&e.text)).or(v.message.as_deref()).unwrap_or("failed");
+            let a = ago(now - v.since);
+            format!("failed {} · {what}", a.strip_suffix(" ago").unwrap_or(&a))
         }
         Phase::Idle if v.approval.is_some() => "schedule needs approval".into(),
         Phase::Idle if v.overdue.is_some() => {
-            let next = v.next_label.as_ref().map(|n| format!(" · next {n}")).unwrap_or_default();
-            format!("{}{next}", v.overdue.as_ref().map(missed).unwrap_or_default())
+            let m = v.overdue.as_ref().map(missed).unwrap_or_default();
+            match &v.next_label {
+                Some(n) => format!("{m} · next {n}"),
+                None => m,
+            }
         }
         Phase::Idle => match &v.last {
             Some(l) => {
@@ -134,7 +140,10 @@ pub fn spoken(v: &TaskView, now: f64) -> String {
 pub fn probe_line(p: &crate::model::ProbeView, now: f64) -> String {
     use crate::probe::Status;
     match p.status {
-        Status::Up if p.since > 0.0 => format!("up {}", ago(now - p.since).replace(" ago", "")),
+        Status::Up if p.since > 0.0 => {
+            let a = ago(now - p.since);
+            format!("up {}", a.strip_suffix(" ago").unwrap_or(&a))
+        }
         Status::Up => "up".into(),
         Status::Down if p.reason.is_empty() => format!("down since {}", crate::schedule::next_label(p.since, now)),
         Status::Down => format!("down since {} · {}", crate::schedule::next_label(p.since, now), p.reason),
@@ -177,11 +186,15 @@ pub fn confirm_for(v: &TaskView, run: &RunArgs) -> Confirm {
 }
 
 /// "CS0103", "TS2304", "E0425": the short code a build tool gives an error.
-pub fn error_code(text: &str) -> Option<String> {
+pub fn error_code_str(text: &str) -> Option<&str> {
     use std::sync::OnceLock;
     static RE: OnceLock<regex::Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r"\b((?:CS|CA|TS|MSB|NU|E|F)\d{3,5})\b").unwrap());
-    re.captures(text).map(|c| c[1].to_string())
+    let re = RE.get_or_init(|| regex::Regex::new(r"\b(?:CS|CA|TS|MSB|NU|E|F)\d{3,5}\b").unwrap());
+    re.find(text).map(|m| m.as_str())
+}
+
+pub fn error_code(text: &str) -> Option<String> {
+    error_code_str(text).map(String::from)
 }
 
 #[cfg(test)]

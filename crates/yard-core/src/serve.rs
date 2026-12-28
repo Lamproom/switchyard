@@ -63,7 +63,11 @@ pub enum LinkVerb {
 
 impl LinkVerb {
     pub fn decode(line: &str) -> Option<LinkVerb> {
-        line.starts_with("{\"cmd\":\"serve_").then(|| serde_json::from_str(line).ok()).flatten()
+        let rest = line.strip_prefix("{\"cmd\":\"serve_")?;
+        if rest.starts_with("exec") || rest.starts_with("poll") {
+            return None;
+        }
+        serde_json::from_str(line).ok()
     }
 }
 
@@ -163,49 +167,85 @@ pub fn rel_ok(p: &str) -> bool {
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-pub fn b64(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for c in data.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        for i in 0..4 {
-            if i <= c.len() {
-                out.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
+const DEC: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0;
+    while i < 64 {
+        t[B64[i] as usize] = i as u8;
+        i += 1;
     }
-    out
+    t
+};
+
+pub fn b64(data: &[u8]) -> String {
+    let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4);
+    let (chunks, rem) = data.as_chunks::<3>();
+    for c in chunks {
+        let n = ((c[0] as usize) << 16) | ((c[1] as usize) << 8) | (c[2] as usize);
+        out.extend_from_slice(&[B64[(n >> 18) & 63], B64[(n >> 12) & 63], B64[(n >> 6) & 63], B64[n & 63]]);
+    }
+    match rem {
+        [a] => {
+            let n = (*a as usize) << 16;
+            out.extend_from_slice(&[B64[(n >> 18) & 63], B64[(n >> 12) & 63], b'=', b'=']);
+        }
+        [a, b] => {
+            let n = ((*a as usize) << 16) | ((*b as usize) << 8);
+            out.extend_from_slice(&[B64[(n >> 18) & 63], B64[(n >> 12) & 63], B64[(n >> 6) & 63], b'=']);
+        }
+        _ => {}
+    }
+    String::from_utf8(out).expect("base64 table is ASCII")
 }
 
 pub fn unb64(text: &str) -> Option<Vec<u8>> {
-    let val = |b: u8| -> Option<u32> {
-        Some(match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        } as u32)
-    };
     let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
     if !bytes.len().is_multiple_of(4) {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for q in bytes.chunks(4) {
-        let pad = q.iter().rev().take_while(|b| **b == b'=').count();
-        if pad > 2 {
+    let (body, last) = bytes.split_at(bytes.len() - 4);
+    for q in body.as_chunks::<4>().0 {
+        let a = DEC[q[0] as usize];
+        let b = DEC[q[1] as usize];
+        let c = DEC[q[2] as usize];
+        let d = DEC[q[3] as usize];
+        if (a | b | c | d) & 0x80 != 0 {
             return None;
         }
-        let mut n = 0u32;
-        for (i, b) in q.iter().enumerate() {
-            let v = if i >= 4 - pad { 0 } else { val(*b)? };
-            n |= v << (18 - 6 * i);
+        let n = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
+        out.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8, n as u8]);
+    }
+    let a = DEC[last[0] as usize];
+    let b = DEC[last[1] as usize];
+    if (a | b) & 0x80 != 0 {
+        return None;
+    }
+    match (last[2], last[3]) {
+        (b'=', b'=') => {
+            let n = ((a as u32) << 18) | ((b as u32) << 12);
+            out.push((n >> 16) as u8);
         }
-        let got = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
-        out.extend_from_slice(&got[..3 - pad]);
+        (c_byte, b'=') => {
+            let c = DEC[c_byte as usize];
+            if c & 0x80 != 0 {
+                return None;
+            }
+            let n = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6);
+            out.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8]);
+        }
+        (c_byte, d_byte) => {
+            let c = DEC[c_byte as usize];
+            let d = DEC[d_byte as usize];
+            if (c | d) & 0x80 != 0 {
+                return None;
+            }
+            let n = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
+            out.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8, n as u8]);
+        }
     }
     Some(out)
 }

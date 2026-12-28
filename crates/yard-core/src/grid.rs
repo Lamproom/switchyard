@@ -3,7 +3,6 @@
 
 use crate::model::{Phase, ProbeView, Snapshot, TaskView};
 use crate::probe::Status as ProbeStatus;
-use crate::search::{floor, score};
 use std::cmp::Ordering;
 
 /// Tile letters in grid order.
@@ -51,7 +50,7 @@ impl Chip {
     pub fn has(&self, t: &TaskView) -> bool {
         match self.kind {
             ChipKind::Tags => !t.shelf && t.machine.is_none() && t.tags.iter().any(|g| self.tags.contains(g)),
-            ChipKind::Machine => t.machine.as_deref() == Some(self.name.as_str()),
+            ChipKind::Machine => !t.shelf && t.machine.as_deref() == Some(self.name.as_str()),
             ChipKind::Monitors => false,
         }
     }
@@ -96,9 +95,25 @@ pub fn link_words(p: &crate::model::PeerView, now: f64) -> String {
 /// peer's (`<peer>.<id>`), in the config's order. Everything else is this
 /// machine's.
 pub fn swarm(mut s: Snapshot) -> Snapshot {
-    let theirs: Vec<TaskView> = s.peers.iter().flat_map(|p| p.tasks.iter().cloned()).collect();
-    s.tasks.extend(theirs);
+    let extra: usize = s.peers.iter().map(|p| p.tasks.len()).sum();
+    s.tasks.reserve(extra);
+    for p in &s.peers {
+        s.tasks.extend(p.tasks.iter().cloned());
+    }
     s
+}
+
+pub(crate) fn cmp_ignore_case(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (x, y) in a.bytes().zip(b.bytes()) {
+            let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        return a.len().cmp(&b.len());
+    }
+    a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase))
 }
 
 /// The Tasks tab's chips: each `[[tab]]` with tags, in the order written,
@@ -108,37 +123,121 @@ pub fn swarm(mut s: Snapshot) -> Snapshot {
 /// chip covers. A `[[tab]]` without tags is everything, which the "All" chip
 /// already is.
 pub fn chips(s: &Snapshot) -> Vec<Chip> {
+    let tasks: Vec<&TaskView> = s.tasks.iter().collect();
+    chips_for(s, &tasks)
+}
+
+pub fn chips_for(s: &Snapshot, tasks: &[&TaskView]) -> Vec<Chip> {
+    use std::collections::{HashMap, HashSet};
     let mut v: Vec<Chip> = s
         .tabs
         .iter()
         .filter(|t| !t.tags.is_empty())
         .map(|t| Chip { name: t.name.clone(), tags: t.tags.clone(), configured: true, ..Default::default() })
         .collect();
-    let covered = |v: &[Chip], g: &String| v.iter().any(|c| c.tags.contains(g));
-    let mut loose: Vec<&String> = s
-        .tasks
-        .iter()
-        .filter(|t| !t.shelf && !is_exec(t) && t.machine.is_none())
-        .flat_map(|t| &t.tags)
-        .filter(|g| !covered(&v, g))
-        .collect();
-    loose.sort();
-    loose.dedup();
-    for p in s.peers.iter().filter(|p| s.tasks.iter().any(|t| t.machine.as_deref() == Some(p.name.as_str()))) {
+    let mut covered: HashSet<&str> = HashSet::new();
+    for c in &v {
+        for g in &c.tags {
+            covered.insert(g.as_str());
+        }
+    }
+    let mut peer_has_task: HashSet<&str> = HashSet::new();
+    let mut loose: HashSet<&str> = HashSet::new();
+    for &t in tasks {
+        if let Some(m) = t.machine.as_deref() {
+            peer_has_task.insert(m);
+        } else if !t.shelf && !is_exec(t) {
+            for g in &t.tags {
+                if !covered.contains(g.as_str()) {
+                    loose.insert(g.as_str());
+                }
+            }
+        }
+    }
+    let mut loose: Vec<&str> = loose.into_iter().collect();
+    loose.sort_unstable();
+    for p in s.peers.iter().filter(|p| peer_has_task.contains(p.name.as_str())) {
         let unreachable = (p.state == "down").then_some(p.since);
         v.push(Chip { name: p.name.clone(), configured: true, kind: ChipKind::Machine, unreachable, ..Default::default() });
     }
-    let groups = monitors(s);
-    if groups.iter().any(|g| !g.probes.is_empty()) {
-        let count = groups.iter().map(|g| g.probes.len()).sum();
-        let failed =
-            groups.iter().filter(|g| g.unreachable.is_none()).flat_map(|g| &g.probes).filter(|p| p.status == ProbeStatus::Down).count();
-        v.push(Chip { name: MONITORS.into(), configured: true, kind: ChipKind::Monitors, count, failed, ..Default::default() });
+    // Count probes directly without allocating/sorting Monitor groups.
+    let mut probe_total = s.probes.len();
+    let mut probe_down = s.probes.iter().filter(|p| p.status == ProbeStatus::Down).count();
+    for p in &s.peers {
+        if !p.probes.is_empty() {
+            probe_total += p.probes.len();
+            if p.state != "down" {
+                probe_down += p.probes.iter().filter(|pr| pr.status == ProbeStatus::Down).count();
+            }
+        }
     }
-    v.extend(loose.into_iter().map(|g| Chip { name: g.clone(), tags: vec![g.clone()], ..Default::default() }));
-    for c in v.iter_mut().filter(|c| c.kind != ChipKind::Monitors) {
-        c.count = s.tasks.iter().filter(|t| c.has(t)).count();
-        c.failed = failed(s.tasks.iter().filter(|t| c.has(t)));
+    if probe_total > 0 {
+        v.push(Chip {
+            name: MONITORS.into(),
+            configured: true,
+            kind: ChipKind::Monitors,
+            count: probe_total,
+            failed: probe_down,
+            ..Default::default()
+        });
+    }
+    v.extend(loose.into_iter().map(|g| Chip { name: g.to_string(), tags: vec![g.to_string()], ..Default::default() }));
+    // Index tag chips and machine chips so counting is O(Tasks * TaskTags).
+    let mut tag_to_chips: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut machine_to_chip: HashMap<&str, usize> = HashMap::new();
+    for (ci, c) in v.iter().enumerate() {
+        match c.kind {
+            ChipKind::Tags => {
+                for g in &c.tags {
+                    tag_to_chips.entry(g.as_str()).or_default().push(ci);
+                }
+            }
+            ChipKind::Machine => {
+                machine_to_chip.insert(c.name.as_str(), ci);
+            }
+            ChipKind::Monitors => {}
+        }
+    }
+    let mut counts = vec![(0usize, 0usize); v.len()];
+    let mut seen_gen = vec![0u32; v.len()];
+    let mut cur_gen = 0u32;
+    for &t in tasks {
+        if t.shelf {
+            continue;
+        }
+        cur_gen = cur_gen.wrapping_add(1);
+        if cur_gen == 0 {
+            seen_gen.fill(0);
+            cur_gen = 1;
+        }
+        let is_fail = t.phase == Phase::Failed && t.unreachable.is_none();
+        if let Some(m) = t.machine.as_deref() {
+            if let Some(&ci) = machine_to_chip.get(m) {
+                counts[ci].0 += 1;
+                if is_fail {
+                    counts[ci].1 += 1;
+                }
+            }
+        } else if !is_exec(t) {
+            for g in &t.tags {
+                if let Some(cis) = tag_to_chips.get(g.as_str()) {
+                    for &ci in cis {
+                        if seen_gen[ci] != cur_gen {
+                            seen_gen[ci] = cur_gen;
+                            counts[ci].0 += 1;
+                            if is_fail {
+                                counts[ci].1 += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    drop((tag_to_chips, machine_to_chip));
+    for (chip, (count, failed)) in v.iter_mut().zip(counts) {
+        chip.count += count;
+        chip.failed += failed;
     }
     v
 }
@@ -181,13 +280,27 @@ pub fn monitors_picked(picked: &[String]) -> bool {
 /// them all so they take no other tile's letter. A name no chip has any
 /// more counts as none.
 pub fn chip_order<'a>(s: &'a Snapshot, chips: &[Chip], picked: &[String]) -> Vec<&'a TaskView> {
+    let tasks: Vec<&'a TaskView> = s.tasks.iter().collect();
+    chip_order_for(s, &tasks, chips, picked)
+}
+
+pub fn chip_order_for<'a>(s: &'a Snapshot, tasks: &[&'a TaskView], chips: &[Chip], picked: &[String]) -> Vec<&'a TaskView> {
     let on: Vec<&Chip> = chips.iter().filter(|c| picked.contains(&c.name)).collect();
-    let mut list: Vec<&TaskView> = s.tasks.iter().filter(|t| !t.shelf && (on.is_empty() || on.iter().any(|c| c.has(t)))).collect();
+    let mut list: Vec<&'a TaskView> =
+        tasks.iter().copied().filter(|t| !t.shelf && (on.is_empty() || on.iter().any(|c| c.has(t)))).collect();
     let rank = |t: &TaskView| match &t.machine {
         None => 0,
         Some(m) => 1 + s.peers.iter().position(|p| &p.name == m).unwrap_or(s.peers.len()),
     };
-    list.sort_by_cached_key(|t| (is_exec(t), rank(t), t.pin.is_none(), t.pin.unwrap_or(0), t.label.to_lowercase(), t.id.clone()));
+    list.sort_by(|a, b| {
+        is_exec(a)
+            .cmp(&is_exec(b))
+            .then_with(|| rank(a).cmp(&rank(b)))
+            .then_with(|| a.pin.is_none().cmp(&b.pin.is_none()))
+            .then_with(|| a.pin.unwrap_or(0).cmp(&b.pin.unwrap_or(0)))
+            .then_with(|| cmp_ignore_case(&a.label, &b.label))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     list
 }
 
@@ -217,7 +330,7 @@ pub fn monitors(s: &Snapshot) -> Vec<Monitors<'_>> {
     };
     fn sorted(v: &[ProbeView], order: impl Fn(&ProbeView) -> u8) -> Vec<&ProbeView> {
         let mut v: Vec<&ProbeView> = v.iter().collect();
-        v.sort_by_cached_key(|p| (order(p), p.label.to_lowercase(), p.id.clone()));
+        v.sort_by(|a, b| order(a).cmp(&order(b)).then_with(|| cmp_ignore_case(&a.label, &b.label)).then_with(|| a.id.cmp(&b.id)));
         v
     }
     let mut out = vec![];
@@ -248,11 +361,31 @@ pub fn step_chip(chips: &[Chip], picked: &[String], by: i32) -> Option<String> {
 /// The tiles a filter leaves, across tabs, best match first. Equal matches
 /// go by use; execs come last here too.
 pub fn search_order<'a>(s: &'a Snapshot, q: &str) -> Vec<&'a TaskView> {
-    let hays: Vec<(String, &TaskView)> =
-        s.tasks.iter().map(|t| (format!("{} {} {} {}", t.label, t.id, t.tags.join(" "), t.description), t)).collect();
-    let min = floor(hays.iter().map(|h| &h.0), q);
-    let mut scored: Vec<(i64, &TaskView)> =
-        hays.iter().filter_map(|(hay, t)| score(hay, q).filter(|sc| *sc >= min).map(|sc| (sc, *t))).collect();
+    let mut query = crate::search::Query::new(q);
+    let mut buf = String::with_capacity(128);
+    let mut scored: Vec<(i64, &TaskView)> = Vec::new();
+    let mut has_run = false;
+    for t in &s.tasks {
+        buf.clear();
+        buf.push_str(&t.label);
+        buf.push(' ');
+        buf.push_str(&t.id);
+        for g in &t.tags {
+            buf.push(' ');
+            buf.push_str(g);
+        }
+        buf.push(' ');
+        buf.push_str(&t.description);
+        if let Some(sc) = query.score(&buf) {
+            if sc >= crate::search::RUN {
+                has_run = true;
+            }
+            scored.push((sc, t));
+        }
+    }
+    if has_run {
+        scored.retain(|&(sc, _)| sc >= crate::search::RUN);
+    }
     scored.sort_by(|a, b| {
         is_exec(a.1)
             .cmp(&is_exec(b.1))
@@ -304,19 +437,37 @@ impl TabLabel {
 /// Shelf (`tools`: how many tools it lists besides its tasks). Overview
 /// counts what needs you, its failures in red; Tasks every task off the
 /// Shelf.
-pub fn tab_labels(s: &Snapshot, tools: usize, now: f64) -> Vec<TabLabel> {
-    let needs = crate::overview::needs(s, now);
-    let red = needs.iter().filter(|n| n.kind == crate::overview::NeedKind::Failed).count();
-    let mut v = vec![TabLabel { name: "Overview".into(), count: needs.len(), failed: red }];
-    let board = || s.tasks.iter().filter(|t| !t.shelf);
-    v.push(TabLabel { name: "Tasks".into(), count: board().count(), failed: failed(board()) });
+pub fn tab_labels(s: &Snapshot, tools: usize, _now: f64) -> Vec<TabLabel> {
+    let (needs_len, red) = crate::overview::need_counts(s);
+    let mut board_count = 0usize;
+    let mut board_failed = 0usize;
+    let mut shelf_count = tools;
+    let mut shelf_failed = 0usize;
+    for t in &s.tasks {
+        let is_fail = t.phase == Phase::Failed && t.unreachable.is_none();
+        if t.shelf {
+            shelf_count += 1;
+            if is_fail {
+                shelf_failed += 1;
+            }
+        } else {
+            board_count += 1;
+            if is_fail {
+                board_failed += 1;
+            }
+            if t.stale {
+                shelf_count += 1;
+            }
+        }
+    }
+    let mut v = Vec::with_capacity(5);
+    v.push(TabLabel { name: "Overview".into(), count: needs_len, failed: red });
+    v.push(TabLabel { name: "Tasks".into(), count: board_count, failed: board_failed });
     v.push(TabLabel { name: "History".into(), count: 0, failed: 0 });
     if let Some(i) = &s.inspection {
         v.push(TabLabel { name: "Inspection".into(), count: i.act, failed: 0 });
     }
-    // A stale task is on its own tab too, which counts its failure.
-    let shelf = s.tasks.iter().filter(|t| t.shelf || t.stale).count() + tools;
-    v.push(TabLabel { name: "Shelf".into(), count: shelf, failed: failed(s.tasks.iter().filter(|t| t.shelf)) });
+    v.push(TabLabel { name: "Shelf".into(), count: shelf_count, failed: shelf_failed });
     v
 }
 

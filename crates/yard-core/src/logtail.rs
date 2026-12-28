@@ -2,13 +2,15 @@
 //! open, and the line its error is on. Both boards show `lines` and nothing
 //! else, so an index into it is an index into what is on screen.
 
-use crate::errors::strip_ansi;
+use crate::errors::strip_ansi_cow;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// How much of a long log's end is read.
 pub const MAX_BYTES: u64 = 768 * 1024;
+/// Extra headroom before streaming head lines are trimmed back to [`MAX_BYTES`].
+const TRIM_SLACK: usize = 128 * 1024;
 
 /// What a poll found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,20 +40,29 @@ pub struct LogChunk {
 /// than `from` started over: then it is read from the start. `None` when
 /// there is no file.
 pub fn chunk(path: &Path, from: Option<u64>) -> Option<LogChunk> {
-    let len = std::fs::metadata(path).ok()?.len();
-    let (bytes, end) = read(path, from.filter(|f| *f <= len).unwrap_or(0))?;
-    Some(LogChunk { from: end - bytes.len() as u64, end, text: String::from_utf8_lossy(&bytes).into_owned() })
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let req_from = from.filter(|&fr| fr <= len).unwrap_or(0);
+    let (bytes, end) = read_file(&mut f, len, req_from)?;
+    let from_pos = end - bytes.len() as u64;
+    let text = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
+    Some(LogChunk { from: from_pos, end, text })
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct LogTail {
     path: PathBuf,
     lines: Vec<String>,
+    total_bytes: usize,
     offset: u64,
     /// The last line has no newline yet.
     open_line: bool,
     error: Option<usize>,
     error_text: Option<String>,
+    error_needle: Option<String>,
     /// Fed by [`LogTail::feed`], not read from `path`.
     fed: bool,
     /// A chunk was fed.
@@ -79,13 +90,16 @@ impl LogTail {
     }
 
     fn reload(&mut self) -> bool {
-        let Some((bytes, end)) = read(&self.path, 0) else { return false };
-        self.lines = split(&bytes);
-        self.open_line = !bytes.is_empty() && !bytes.ends_with(b"\n");
+        let Some((bytes, skip, end)) = read_raw(&self.path, 0) else { return false };
+        let slice = &bytes[skip..];
+        self.lines.clear();
+        self.total_bytes = 0;
+        split_into(slice, &mut self.lines, &mut self.total_bytes, false);
+        self.open_line = !slice.is_empty() && !slice.ends_with(b"\n");
         self.offset = end;
         // The old line number means nothing in the new lines.
         self.error = None;
-        self.find_error();
+        self.find_error(0);
         true
     }
 
@@ -96,17 +110,42 @@ impl LogTail {
         if self.error_text == text {
             return false;
         }
+        self.error_needle = text.as_deref().filter(|t| !t.is_empty()).map(|t| clean(t).trim_end().to_string());
         self.error_text = text;
         self.error = None;
-        self.find_error();
+        self.find_error(0);
         true
     }
 
-    fn find_error(&mut self) {
-        if let Some(t) = self.error_text.as_deref().filter(|t| !t.is_empty()) {
-            let t = clean(t);
-            self.error = self.lines.iter().rposition(|l| l.trim_end() == t.trim_end());
+    fn find_error(&mut self, from: usize) {
+        if let Some(needle) = self.error_needle.as_deref() {
+            if from < self.lines.len() {
+                self.error = self.lines[from..].iter().rposition(|l| l.trim_end() == needle).map(|i| from + i);
+            }
         }
+    }
+
+    fn trim_head(&mut self) -> bool {
+        let cap = MAX_BYTES as usize;
+        if self.total_bytes <= cap + TRIM_SLACK {
+            return false;
+        }
+        let mut drop_n = 0usize;
+        let mut bytes = self.total_bytes;
+        while drop_n < self.lines.len().saturating_sub(1) && bytes > cap {
+            bytes = bytes.saturating_sub(self.lines[drop_n].len() + 1);
+            drop_n += 1;
+        }
+        if drop_n == 0 {
+            return false;
+        }
+        self.lines.drain(..drop_n);
+        self.total_bytes = bytes;
+        self.error = self.error.and_then(|e| e.checked_sub(drop_n));
+        if self.error.is_none() {
+            self.find_error(0);
+        }
+        true
     }
 
     /// The line the error is on, when it is among the lines read.
@@ -161,28 +200,26 @@ impl LogTail {
             if c.end <= self.offset {
                 return Change::None;
             }
-            let mut new = split(c.text.as_bytes());
             let mut from = self.lines.len();
-            if self.open_line && !new.is_empty() {
-                if let Some(last) = self.lines.last_mut() {
-                    last.push_str(&new.remove(0));
-                    from -= 1;
-                }
+            if self.open_line {
+                from = from.saturating_sub(1);
             }
+            split_into(c.text.as_bytes(), &mut self.lines, &mut self.total_bytes, self.open_line);
             self.open_line = !c.text.ends_with('\n');
             self.offset = c.end;
-            self.lines.extend(new);
             if self.error.is_none() {
-                self.find_error();
+                self.find_error(from);
             }
-            return Change::Added(from);
+            return if self.trim_head() { Change::Restarted } else { Change::Added(from) };
         }
         self.got = true;
-        self.lines = split(c.text.as_bytes());
+        self.lines.clear();
+        self.total_bytes = 0;
+        split_into(c.text.as_bytes(), &mut self.lines, &mut self.total_bytes, false);
         self.open_line = !c.text.is_empty() && !c.text.ends_with('\n');
         self.offset = c.end;
         self.error = None;
-        self.find_error();
+        self.find_error(0);
         Change::Restarted
     }
 
@@ -191,68 +228,141 @@ impl LogTail {
         if self.fed {
             return Change::None;
         }
-        let len = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        let mut f = match std::fs::File::open(&self.path) {
+            Ok(f) => f,
+            Err(_) => return Change::None,
+        };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
         if len == self.offset {
             return Change::None;
         }
         if len < self.offset || self.offset == 0 {
             return if self.reload() { Change::Restarted } else { Change::None };
         }
-        let Some((bytes, end)) = read(&self.path, self.offset) else { return Change::None };
+        let Some((bytes, skip, end)) = read_file_raw(&mut f, len, self.offset) else { return Change::None };
+        let slice = &bytes[skip..];
         // Only whole lines; the rest comes with the next poll.
-        let Some(cut) = bytes.iter().rposition(|b| *b == b'\n') else { return Change::None };
-        self.offset = end - (bytes.len() - cut - 1) as u64;
-        let mut new = split(&bytes[..=cut]);
+        let Some(cut) = memchr::memrchr(b'\n', slice) else { return Change::None };
+        self.offset = end - (slice.len() - cut - 1) as u64;
         let mut from = self.lines.len();
-        if self.open_line && !new.is_empty() {
-            if let Some(last) = self.lines.last_mut() {
-                last.push_str(&new.remove(0));
-                from -= 1;
-            }
+        if self.open_line {
+            from = from.saturating_sub(1);
         }
+        split_into(&slice[..=cut], &mut self.lines, &mut self.total_bytes, self.open_line);
         self.open_line = false;
-        self.lines.extend(new);
         if self.error.is_none() {
-            self.find_error();
+            self.find_error(from);
         }
-        Change::Added(from)
+        if self.trim_head() {
+            Change::Restarted
+        } else {
+            Change::Added(from)
+        }
     }
 }
 
 /// The last `n` lines of a log's text, as shown.
 pub fn last_lines(text: &str, n: usize) -> Vec<String> {
-    let lines: Vec<&str> = text.split_terminator('\n').collect();
-    lines[lines.len().saturating_sub(n)..].iter().map(|l| clean(l)).collect()
+    if n == 0 {
+        return vec![];
+    }
+    let trimmed = text.strip_suffix('\n').unwrap_or(text);
+    if trimmed.is_empty() {
+        return vec![];
+    }
+    let mut out: Vec<String> = trimmed.rsplit('\n').take(n).map(clean).collect();
+    out.reverse();
+    out
 }
 
 /// One line as shown: no color codes, and nothing a text view would take for
 /// another line break.
 pub fn clean(line: &str) -> String {
-    let l = strip_ansi(line.trim_end_matches('\r'));
+    let trimmed = line.trim_end_matches('\r');
+    let l = strip_ansi_cow(trimmed);
     if l.contains(['\r', '\u{2029}']) {
         l.replace(['\r', '\u{2029}'], " ")
     } else {
-        l
+        l.into_owned()
     }
 }
 
-fn split(bytes: &[u8]) -> Vec<String> {
-    String::from_utf8_lossy(bytes).split_terminator('\n').map(clean).collect()
+fn split_into(bytes: &[u8], out: &mut Vec<String>, total_bytes: &mut usize, mut join_first: bool) {
+    if bytes.is_empty() {
+        return;
+    }
+    if memchr::memchr2(0x1b, b'\r', bytes).is_none() && memchr::memmem::find(bytes, b"\xe2\x80\xa9").is_none() {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            out.reserve(bytes.len() / 64);
+            let mut s = 0;
+            for n in memchr::memchr_iter(b'\n', bytes) {
+                let seg = &text[s..n];
+                if join_first {
+                    join_first = false;
+                    if let Some(last) = out.last_mut() {
+                        *total_bytes += seg.len();
+                        last.push_str(seg);
+                        s = n + 1;
+                        continue;
+                    }
+                }
+                *total_bytes += seg.len() + 1;
+                out.push(seg.to_owned());
+                s = n + 1;
+            }
+            if s < bytes.len() {
+                let seg = &text[s..];
+                if join_first {
+                    if let Some(last) = out.last_mut() {
+                        *total_bytes += seg.len();
+                        last.push_str(seg);
+                        return;
+                    }
+                }
+                *total_bytes += seg.len() + 1;
+                out.push(seg.to_owned());
+            }
+            return;
+        }
+    }
+    let text = String::from_utf8_lossy(bytes);
+    for raw in text.split_terminator('\n') {
+        let seg = clean(raw);
+        if join_first {
+            join_first = false;
+            if let Some(last) = out.last_mut() {
+                *total_bytes += seg.len();
+                last.push_str(&seg);
+                continue;
+            }
+        }
+        *total_bytes += seg.len() + 1;
+        out.push(seg);
+    }
 }
 
-/// The file from `from`, or its last `MAX_BYTES` from the first whole line.
-fn read(path: &Path, from: u64) -> Option<(Vec<u8>, u64)> {
+/// The file from `from`, or its last `MAX_BYTES` from the first whole line,
+/// returning `(buf, skip_offset, end)` so callers avoid memmoving 768 KB.
+fn read_raw(path: &Path, from: u64) -> Option<(Vec<u8>, usize, u64)> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
+    read_file_raw(&mut f, len, from)
+}
+
+fn read_file_raw(f: &mut std::fs::File, len: u64, from: u64) -> Option<(Vec<u8>, usize, u64)> {
     let start = if len.saturating_sub(from) > MAX_BYTES { len - MAX_BYTES } else { from };
     f.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity((len.saturating_sub(start)) as usize);
     f.read_to_end(&mut buf).ok()?;
     let end = start + buf.len() as u64;
-    if start > from {
-        if let Some(p) = buf.iter().position(|b| *b == b'\n') {
-            buf.drain(..=p);
-        }
+    let skip = if start > from { memchr::memchr(b'\n', &buf).map_or(0, |p| p + 1) } else { 0 };
+    Some((buf, skip, end))
+}
+
+fn read_file(f: &mut std::fs::File, len: u64, from: u64) -> Option<(Vec<u8>, u64)> {
+    let (mut buf, skip, end) = read_file_raw(f, len, from)?;
+    if skip > 0 {
+        buf.drain(..skip);
     }
     Some((buf, end))
 }

@@ -6,7 +6,6 @@
 use crate::manifest::{parse_span, valid_id};
 use crate::{paths, Problem};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// How often a probe is checked when it does not say.
@@ -169,29 +168,32 @@ pub fn resolve(id: &str, raw: RawProbe, source: &Path, problems: &mut Vec<Proble
 /// Drops `after` links to probes that do not exist or that lead round in a
 /// circle, saying so.
 pub fn check_after(probes: &mut [ProbeDef], problems: &mut Vec<Problem>) {
-    let known: BTreeMap<String, Option<String>> = probes.iter().map(|p| (p.id.clone(), p.after.clone())).collect();
-    for p in probes.iter_mut() {
-        let Some(first) = p.after.clone() else { continue };
-        let file = paths::tilde(&p.source);
-        if !known.contains_key(&first) {
-            problems.push(Problem { file, message: format!("probe \"{}\": after \"{first}\" names no probe", p.id) });
-            p.after = None;
+    let idx: std::collections::HashMap<String, usize> = probes.iter().enumerate().map(|(i, p)| (p.id.clone(), i)).collect();
+    let afters: Vec<Option<usize>> = probes.iter().map(|p| p.after.as_deref().and_then(|a| idx.get(a).copied())).collect();
+    for i in 0..probes.len() {
+        let Some(first_name) = probes[i].after.as_deref() else { continue };
+        let file = paths::tilde(&probes[i].source);
+        let Some(first) = afters[i] else {
+            problems.push(Problem { file, message: format!("probe \"{}\": after \"{first_name}\" names no probe", probes[i].id) });
+            probes[i].after = None;
             continue;
-        }
-        let mut seen = vec![p.id.clone()];
+        };
+        let mut seen = vec![false; probes.len()];
+        seen[i] = true;
         let mut at = Some(first);
         while let Some(a) = at {
-            if a == p.id {
-                problems.push(Problem { file: file.clone(), message: format!("probe \"{}\": after leads round in a circle", p.id) });
-                p.after = None;
+            if a == i {
+                problems
+                    .push(Problem { file: file.clone(), message: format!("probe \"{}\": after leads round in a circle", probes[i].id) });
+                probes[i].after = None;
                 break;
             }
             // A circle further on is its members' problem, not this one's.
-            if seen.contains(&a) {
+            if seen[a] {
                 break;
             }
-            seen.push(a.clone());
-            at = known.get(&a).cloned().flatten();
+            seen[a] = true;
+            at = afters[a];
         }
     }
 }

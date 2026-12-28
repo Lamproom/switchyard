@@ -521,8 +521,8 @@ fn error_loc(v: &TaskView) -> Option<String> {
     })
 }
 
-fn need_lines(swarm: &Snapshot, now: f64) -> Vec<NeedLine> {
-    overview::needs(swarm, now)
+fn need_lines(tasks: &[&TaskView], now: f64) -> Vec<NeedLine> {
+    overview::needs_for(tasks, now)
         .into_iter()
         .map(|n| NeedLine {
             id: n.id,
@@ -569,12 +569,29 @@ fn job_mem_and_cores(place: Option<&PlaceView>, id: &str) -> (Option<u64>, Optio
     (used, peak, cap, cores)
 }
 
+/// Builds both `Screen` and `Glance` in one pass, sharing the borrowed task
+/// list, mainline plan, task index, monitor groups, and need lines.
+pub fn build_screen_and_glance(snap: &Snapshot, version: u64, read_only: bool, palette: WirePalette) -> (Screen, Glance) {
+    build_screen_inner(snap, version, read_only, palette, true)
+}
+
 pub fn build_screen(snap: &Snapshot, version: u64, read_only: bool, palette: WirePalette) -> Screen {
+    build_screen_inner(snap, version, read_only, palette, false).0
+}
+
+fn build_screen_inner(snap: &Snapshot, version: u64, read_only: bool, palette: WirePalette, want_glance: bool) -> (Screen, Glance) {
+    use std::collections::HashMap;
     let now = snap.now;
     let machine = machine_name_of(snap);
     let plan = line::plan(&snap.mainline, &snap.tasks, &snap.places, now);
-    let swarm = grid::swarm(snap.clone());
-    let task_by_id = |id: &str| snap.tasks.iter().find(|t| t.id == id);
+    let extra: usize = snap.peers.iter().map(|p| p.tasks.len()).sum();
+    let mut all_tasks: Vec<&TaskView> = Vec::with_capacity(snap.tasks.len() + extra);
+    all_tasks.extend(snap.tasks.iter());
+    for p in &snap.peers {
+        all_tasks.extend(p.tasks.iter());
+    }
+    let task_map: HashMap<&str, &TaskView> = snap.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let task_by_id = |id: &str| task_map.get(id).copied();
 
     let active_jobs = snap.mainline.current.iter().chain(snap.mainline.beside.iter()).count();
     let headline = HeadlineLine {
@@ -738,8 +755,8 @@ pub fn build_screen(snap: &Snapshot, version: u64, read_only: bool, palette: Wir
     let (span_a, span_b) = plan.span();
     let ticks = plan.ticks().into_iter().map(|(at, label)| TickLine { at, label }).collect();
 
-    let needs = need_lines(&swarm, now);
-    let coming = overview::coming(&swarm)
+    let needs = need_lines(&all_tasks, now);
+    let coming = overview::coming_for(&all_tasks)
         .into_iter()
         .filter_map(|t| {
             Some(ComingLine {
@@ -753,7 +770,7 @@ pub fn build_screen(snap: &Snapshot, version: u64, read_only: bool, palette: Wir
         })
         .collect();
 
-    let raw_chips = grid::chips(&swarm);
+    let raw_chips = grid::chips_for(snap, &all_tasks);
     let chips = raw_chips
         .iter()
         .map(|c| ChipLine {
@@ -771,12 +788,59 @@ pub fn build_screen(snap: &Snapshot, version: u64, read_only: bool, palette: Wir
         })
         .collect();
 
-    let ordered = grid::chip_order(&swarm, &raw_chips, &[]);
+    let mut tag_to_chips: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut machine_to_chip: HashMap<&str, &str> = HashMap::new();
+    for c in &raw_chips {
+        match c.kind {
+            ChipKind::Tags => {
+                for g in &c.tags {
+                    tag_to_chips.entry(g.as_str()).or_default().push(c.name.as_str());
+                }
+            }
+            ChipKind::Machine => {
+                machine_to_chip.insert(c.name.as_str(), c.name.as_str());
+            }
+            ChipKind::Monitors => {}
+        }
+    }
+    let chip_order_map: HashMap<&str, usize> = raw_chips.iter().enumerate().map(|(i, c)| (c.name.as_str(), i)).collect();
+
+    let ordered = grid::chip_order_for(snap, &all_tasks, &raw_chips, &[]);
+    let mut seen_chip_idx = vec![0u32; raw_chips.len()];
+    let mut chip_gen = 0u32;
     let tasks = ordered
         .into_iter()
-        .chain(swarm.tasks.iter().filter(|t| t.shelf))
+        .chain(all_tasks.iter().copied().filter(|t| t.shelf))
         .map(|t| {
-            let matching_chips = raw_chips.iter().filter(|c| c.has(t)).map(|c| c.name.clone()).collect();
+            let mut matching_chips: Vec<String> = Vec::new();
+            if !t.shelf {
+                if let Some(m) = t.machine.as_deref() {
+                    if let Some(&name) = machine_to_chip.get(m) {
+                        matching_chips.push(name.to_string());
+                    }
+                } else if !grid::is_exec(t) {
+                    chip_gen = chip_gen.wrapping_add(1);
+                    if chip_gen == 0 {
+                        seen_chip_idx.fill(0);
+                        chip_gen = 1;
+                    }
+                    let mut picked: Vec<usize> = Vec::new();
+                    for g in &t.tags {
+                        if let Some(names) = tag_to_chips.get(g.as_str()) {
+                            for &name in names {
+                                if let Some(&ci) = chip_order_map.get(name) {
+                                    if seen_chip_idx[ci] != chip_gen {
+                                        seen_chip_idx[ci] = chip_gen;
+                                        picked.push(ci);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    picked.sort_unstable();
+                    matching_chips.extend(picked.into_iter().map(|ci| raw_chips[ci].name.clone()));
+                }
+            }
             TaskLine {
                 id: t.id.clone(),
                 label: t.label.clone(),
@@ -820,36 +884,87 @@ pub fn build_screen(snap: &Snapshot, version: u64, read_only: bool, palette: Wir
         })
         .collect();
 
-    let monitors = grid::monitors(&swarm)
+    let raw_monitors = grid::monitors(snap);
+    let mut glance_probes_down = Vec::new();
+    let monitors: Vec<MonitorGroupLine> = raw_monitors
         .into_iter()
-        .map(|g| MonitorGroupLine {
-            machine: if g.machine.is_empty() { machine.clone() } else { g.machine },
-            peer: g.peer,
-            unreachable: g.unreachable,
-            link_words: g.link.map(|p| grid::link_words(p, now)).unwrap_or_default(),
-            probes: g
+        .map(|g| {
+            let mname = if g.machine.is_empty() { machine.clone() } else { g.machine };
+            let probes = g
                 .probes
                 .into_iter()
-                .map(|p| ProbeLine {
-                    id: p.id.clone(),
-                    label: p.label.clone(),
-                    kind: p.kind.clone(),
-                    target: crate::summary::shown_target(&p.kind, &p.target),
-                    status: crate::summary::status_name(p.status).into(),
-                    since: p.since,
-                    line: status::probe_line(p, now),
-                    reason: p.reason.clone(),
-                    ms: p.ms,
-                    after: p.after.clone(),
-                    fails: p.fails,
-                    fails_down: p.fails_down,
+                .map(|p| {
+                    let st_name = crate::summary::status_name(p.status);
+                    if want_glance && g.unreachable.is_none() && matches!(p.status, ProbeStatus::Down | ProbeStatus::Held) {
+                        glance_probes_down.push(GlanceProbe {
+                            machine: mname.clone(),
+                            id: p.id.clone(),
+                            label: p.label.clone(),
+                            status: st_name.into(),
+                            reason: p.reason.clone(),
+                        });
+                    }
+                    ProbeLine {
+                        id: p.id.clone(),
+                        label: p.label.clone(),
+                        kind: p.kind.clone(),
+                        target: crate::summary::shown_target(&p.kind, &p.target),
+                        status: st_name.into(),
+                        since: p.since,
+                        line: status::probe_line(p, now),
+                        reason: p.reason.clone(),
+                        ms: p.ms,
+                        after: p.after.clone(),
+                        fails: p.fails,
+                        fails_down: p.fails_down,
+                    }
                 })
-                .collect(),
+                .collect();
+            MonitorGroupLine {
+                machine: mname,
+                peer: g.peer,
+                unreachable: g.unreachable,
+                link_words: g.link.map(|p| grid::link_words(p, now)).unwrap_or_default(),
+                probes,
+            }
         })
         .collect();
 
+    // Zero-allocation local machine counts matching MachineSummary::of.
+    let local_tasks = snap.tasks.len();
+    let mut local_failing = 0usize;
+    let mut local_overdue = 0usize;
+    let mut local_running = 0usize;
+    for t in &snap.tasks {
+        match t.phase {
+            Phase::Failed => local_failing += 1,
+            Phase::Building | Phase::Running => local_running += 1,
+            _ => {}
+        }
+        if status::overdue(t).is_some() {
+            local_overdue += 1;
+        }
+    }
+    let mut probes_up = 0usize;
+    let mut probes_down = 0usize;
+    let mut probes_held = 0usize;
+    for p in &snap.probes {
+        match p.status {
+            ProbeStatus::Up => probes_up += 1,
+            ProbeStatus::Down => probes_down += 1,
+            ProbeStatus::Held => probes_held += 1,
+            ProbeStatus::Unknown => {}
+        }
+    }
+    let local_lamp = if local_failing > 0 || probes_down > 0 {
+        "red"
+    } else if local_overdue > 0 || probes_held > 0 || !snap.problems.is_empty() {
+        "amber"
+    } else {
+        "green"
+    };
+
     let mut machines = Vec::with_capacity(1 + snap.peers.len());
-    let local_sum = crate::summary::MachineSummary::of(snap, &machine);
     let (health_level, health_reasons) = extract_health(snap.health.as_ref());
     machines.push(MachineLine {
         name: machine.clone(),
@@ -858,13 +973,13 @@ pub fn build_screen(snap: &Snapshot, version: u64, read_only: bool, palette: Wir
         since: now,
         link_words: "this hub".into(),
         reason: String::new(),
-        lamp: local_sum.lamp,
-        tasks_count: local_sum.tasks,
-        failing_count: local_sum.failing.len(),
-        running_count: local_sum.running.len(),
-        probes_up: local_sum.probes.up,
-        probes_down: local_sum.probes.down,
-        probes_held: local_sum.probes.held,
+        lamp: local_lamp.into(),
+        tasks_count: local_tasks,
+        failing_count: local_failing,
+        running_count: local_running,
+        probes_up,
+        probes_down,
+        probes_held,
         health_level,
         health_reasons,
         battery: snap.battery,
@@ -894,13 +1009,65 @@ pub fn build_screen(snap: &Snapshot, version: u64, read_only: bool, palette: Wir
         });
     }
 
-    Screen {
+    let lamp = lamp_line(snap);
+    let glance = if want_glance {
+        let active: Vec<GlanceJob> = snap
+            .mainline
+            .current
+            .iter()
+            .chain(snap.mainline.beside.iter())
+            .map(|id| {
+                let tv = task_by_id(id);
+                let label = tv.map(|t| t.label.as_str()).unwrap_or(id.as_str());
+                let (what, from) = line::split_label(label);
+                let car = plan.cars.iter().find(|c| &c.id == id);
+                GlanceJob {
+                    id: id.clone(),
+                    label: what,
+                    from,
+                    place: tv.and_then(|t| t.place.clone()),
+                    step: tv.and_then(step_label),
+                    since: tv.map(|t| t.since),
+                    usual: tv.and_then(|t| t.typical),
+                    progress: car.and_then(line::Car::progress),
+                }
+            })
+            .collect();
+        let peers_down = snap
+            .peers
+            .iter()
+            .filter(|p| p.state == "down")
+            .map(|p| GlancePeer { name: p.name.clone(), since: p.since, reason: p.reason.clone() })
+            .collect();
+        let active_count = active.len();
+        let queued_count = snap.mainline.queue.len();
+        let summary = if active_count == 0 && queued_count == 0 { headline.idle_summary.clone() } else { headline.summary.clone() };
+        Glance {
+            wire: VERSION,
+            version,
+            now,
+            machine: machine.clone(),
+            lamp: lamp.clone(),
+            active_count,
+            queued_count,
+            clears_in: plan.clears_in,
+            summary,
+            active,
+            needs: needs.clone(),
+            probes_down: glance_probes_down,
+            peers_down,
+        }
+    } else {
+        Glance::default()
+    };
+
+    let screen = Screen {
         wire: VERSION,
         version,
         read_only,
         now,
         machine,
-        lamp: lamp_line(snap),
+        lamp,
         headline,
         depots,
         cars,
@@ -920,14 +1087,20 @@ pub fn build_screen(snap: &Snapshot, version: u64, read_only: bool, palette: Wir
         history_rev: snap.history_rev,
         inspection_configured: snap.inspection.is_some(),
         palette,
-    }
+    };
+    (screen, glance)
 }
 
 pub fn build_glance(snap: &Snapshot, version: u64) -> Glance {
     let now = snap.now;
     let machine = machine_name_of(snap);
     let plan = line::plan(&snap.mainline, &snap.tasks, &snap.places, now);
-    let swarm = grid::swarm(snap.clone());
+    let extra: usize = snap.peers.iter().map(|p| p.tasks.len()).sum();
+    let mut all_tasks: Vec<&TaskView> = Vec::with_capacity(snap.tasks.len() + extra);
+    all_tasks.extend(snap.tasks.iter());
+    for p in &snap.peers {
+        all_tasks.extend(p.tasks.iter());
+    }
     let task_by_id = |id: &str| snap.tasks.iter().find(|t| t.id == id);
 
     let active: Vec<GlanceJob> = snap
@@ -954,7 +1127,7 @@ pub fn build_glance(snap: &Snapshot, version: u64) -> Glance {
         .collect();
 
     let mut probes_down = vec![];
-    for g in grid::monitors(&swarm).into_iter().filter(|g| g.unreachable.is_none()) {
+    for g in grid::monitors(snap).into_iter().filter(|g| g.unreachable.is_none()) {
         let m = if g.machine.is_empty() { machine.clone() } else { g.machine };
         for p in g.probes.into_iter().filter(|p| matches!(p.status, ProbeStatus::Down | ProbeStatus::Held)) {
             probes_down.push(GlanceProbe {
@@ -989,7 +1162,7 @@ pub fn build_glance(snap: &Snapshot, version: u64) -> Glance {
         clears_in: plan.clears_in,
         summary,
         active,
-        needs: need_lines(&swarm, now),
+        needs: need_lines(&all_tasks, now),
         probes_down,
         peers_down,
     }
@@ -998,16 +1171,34 @@ pub fn build_glance(snap: &Snapshot, version: u64) -> Glance {
 /// Builds a `LogReply` from a daemon `LogChunk`, cleaning ANSI escapes and
 /// locating the task's `error_text` line when present.
 pub fn build_log_reply(id: &str, run: Option<u64>, chunk: LogChunk, phase: Phase, error_text: Option<&str>) -> LogReply {
-    let lines: Vec<String> = chunk.text.lines().map(logtail::clean).collect();
-    let error_line = error_text
-        .map(str::trim_end)
-        .filter(|t| !t.is_empty())
-        .map(logtail::clean)
-        .and_then(|needle| lines.iter().rposition(|l| l.trim_end().contains(needle.trim_end())));
-    let mut text = lines.join("\n");
-    if chunk.text.ends_with('\n') && !text.is_empty() {
-        text.push('\n');
-    }
+    let needle = error_text.map(str::trim_end).filter(|t| !t.is_empty()).map(logtail::clean);
+    let needle_trimmed = needle.as_deref().map(str::trim_end);
+    let needs_clean = chunk.text.as_bytes().iter().any(|&b| b == 0x1b || b == b'\r') || chunk.text.contains('\u{2029}');
+    let (text, error_line) = if !needs_clean {
+        let error_line = needle_trimmed
+            .and_then(|n| chunk.text.lines().enumerate().fold(None, |acc, (i, l)| if l.trim_end().contains(n) { Some(i) } else { acc }));
+        (chunk.text, error_line)
+    } else {
+        let mut text = String::with_capacity(chunk.text.len());
+        let mut error_line = None;
+        for (idx, raw) in chunk.text.lines().enumerate() {
+            if idx > 0 {
+                text.push('\n');
+            }
+            let start = text.len();
+            let cleaned = logtail::clean(raw);
+            text.push_str(&cleaned);
+            if let Some(n) = needle_trimmed {
+                if text[start..].trim_end().contains(n) {
+                    error_line = Some(idx);
+                }
+            }
+        }
+        if chunk.text.ends_with('\n') && !text.is_empty() {
+            text.push('\n');
+        }
+        (text, error_line)
+    };
     LogReply {
         id: id.into(),
         run,

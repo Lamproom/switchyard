@@ -15,19 +15,112 @@ use crate::model::ShelfItem;
 /// - a match that starts early.
 ///
 /// An empty needle matches everything with score 0. Case is ignored.
+/// Pre-lowercased query with reusable DP scratch buffers so filtering a large
+/// list (e.g. 1,000+ Shelf items) scores each item once with zero per-item
+/// vector allocations on the ASCII path.
+pub struct Query {
+    empty: bool,
+    ascii: Option<Vec<u8>>,
+    chars: Vec<char>,
+    hay_chars: Vec<char>,
+    best: Vec<i64>,
+    next: Vec<i64>,
+}
+
+impl Query {
+    pub fn new(needle: &str) -> Self {
+        if needle.is_empty() {
+            return Self { empty: true, ascii: None, chars: vec![], hay_chars: vec![], best: vec![], next: vec![] };
+        }
+        if needle.is_ascii() {
+            let ascii: Vec<u8> = needle.bytes().map(|b| b.to_ascii_lowercase()).collect();
+            Self { empty: false, ascii: Some(ascii), chars: vec![], hay_chars: vec![], best: vec![], next: vec![] }
+        } else {
+            let chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+            Self { empty: false, ascii: None, chars, hay_chars: vec![], best: vec![], next: vec![] }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.empty
+    }
+
+    pub fn score(&mut self, hay: &str) -> Option<i64> {
+        if self.empty {
+            return Some(0);
+        }
+        if let (Some(needle), true) = (&self.ascii, hay.is_ascii()) {
+            let hb = hay.as_bytes();
+            let nb = needle.as_slice();
+            // O(|H|) greedy subsequence rejection before allocating or running DP.
+            let mut ni = 0usize;
+            for &b in hb {
+                if b.to_ascii_lowercase() == nb[ni] {
+                    ni += 1;
+                    if ni == nb.len() {
+                        break;
+                    }
+                }
+            }
+            if ni < nb.len() {
+                return None;
+            }
+            let fuzzy = subsequence_ascii(hb, nb, &mut self.best, &mut self.next)?;
+            let run = best_run_ascii(hb, nb);
+            return Some(run + fuzzy);
+        }
+        self.hay_chars.clear();
+        self.hay_chars.extend(hay.chars().flat_map(char::to_lowercase));
+        if let Some(nb) = &self.ascii {
+            self.chars.clear();
+            self.chars.extend(nb.iter().map(|&b| b as char));
+        }
+        let hc = &self.hay_chars;
+        let nc = &self.chars;
+        // Greedy rejection before DP.
+        let mut ni = 0usize;
+        for &c in hc {
+            if c == nc[ni] {
+                ni += 1;
+                if ni == nc.len() {
+                    break;
+                }
+            }
+        }
+        if ni < nc.len() {
+            return None;
+        }
+        let fuzzy = subsequence_chars(hc, nc, &mut self.best, &mut self.next)?;
+        let run = best_run_chars(hc, nc);
+        Some(run + fuzzy)
+    }
+
+    /// Scores every item once, keeping only items at or above [`RUN`] if any
+    /// matched as a contiguous run (else all matches), sorted best-first stably.
+    pub fn rank<'a, T>(&mut self, items: &'a [T], mut hay: impl FnMut(&T) -> &str) -> Vec<&'a T> {
+        let mut hits: Vec<(i64, &T)> = Vec::new();
+        let mut has_run = false;
+        for t in items {
+            if let Some(s) = self.score(hay(t)) {
+                if s >= RUN {
+                    has_run = true;
+                }
+                hits.push((s, t));
+            }
+        }
+        if has_run {
+            hits.retain(|h| h.0 >= RUN);
+        }
+        hits.sort_by_key(|h| std::cmp::Reverse(h.0));
+        hits.into_iter().map(|(_, t)| t).collect()
+    }
+}
+
 pub fn score(hay: &str, needle: &str) -> Option<i64> {
     if needle.is_empty() {
         return Some(0);
     }
-    let hay: Vec<char> = hay.chars().flat_map(char::to_lowercase).collect();
-    let needle: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
-    let fuzzy = subsequence(&hay, &needle)?;
-    let run = (0..hay.len().saturating_sub(needle.len() - 1))
-        .filter(|&i| hay[i..i + needle.len()] == needle[..])
-        .map(|i| if word_start(&hay, i) { 2000 } else { 1000 })
-        .max()
-        .unwrap_or(0);
-    Some(run + fuzzy)
+    Query::new(needle).score(hay)
 }
 
 /// Scores from here up hold the query as one run of text.
@@ -39,7 +132,11 @@ pub const RUN: i64 = 1000;
 /// with a c, l, i and p in order. Then the floor is [`RUN`]; when nothing
 /// holds it, it's 0 and every scattered match counts.
 pub fn floor<S: AsRef<str>>(hays: impl IntoIterator<Item = S>, q: &str) -> i64 {
-    if hays.into_iter().any(|h| score(h.as_ref(), q).is_some_and(|s| s >= RUN)) {
+    if q.is_empty() {
+        return 0;
+    }
+    let mut query = Query::new(q);
+    if hays.into_iter().any(|h| query.score(h.as_ref()).is_some_and(|s| s >= RUN)) {
         RUN
     } else {
         0
@@ -56,11 +153,40 @@ pub fn ranked<'a>(items: &'a [ShelfItem], q: &str, min: i64) -> Vec<&'a ShelfIte
     rank(items, q, min, shelf_hay)
 }
 
+/// Single-pass Shelf ranking: scores each item once with the automatic [`RUN`] floor.
+pub fn ranked_auto<'a>(items: &'a [ShelfItem], q: &str) -> Vec<&'a ShelfItem> {
+    if q.is_empty() {
+        return items.iter().collect();
+    }
+    let mut query = Query::new(q);
+    let mut buf = String::with_capacity(128);
+    let mut hits: Vec<(i64, &ShelfItem)> = Vec::new();
+    let mut has_run = false;
+    for item in items {
+        buf.clear();
+        buf.push_str(&item.name);
+        buf.push(' ');
+        buf.push_str(&item.desc);
+        if let Some(s) = query.score(&buf) {
+            if s >= RUN {
+                has_run = true;
+            }
+            hits.push((s, item));
+        }
+    }
+    if has_run {
+        hits.retain(|h| h.0 >= RUN);
+    }
+    hits.sort_by_key(|h| std::cmp::Reverse(h.0));
+    hits.into_iter().map(|(_, t)| t).collect()
+}
+
 /// `items` matching `q` with at least score `min` on the text `hay` gives
 /// for each, best first. The sort is stable, so ties keep their order and
 /// an empty query lists everything as given.
 pub fn rank<'a, T>(items: &'a [T], q: &str, min: i64, hay: impl Fn(&T) -> String) -> Vec<&'a T> {
-    let mut hits: Vec<(i64, &T)> = items.iter().filter_map(|t| Some((score(&hay(t), q)?, t))).filter(|h| h.0 >= min).collect();
+    let mut query = Query::new(q);
+    let mut hits: Vec<(i64, &T)> = items.iter().filter_map(|t| Some((query.score(&hay(t))?, t))).filter(|h| h.0 >= min).collect();
     hits.sort_by_key(|h| std::cmp::Reverse(h.0));
     hits.into_iter().map(|(_, t)| t).collect()
 }
@@ -75,23 +201,113 @@ pub fn split_tags(desc: &str) -> (&str, &str) {
     }
 }
 
-fn word_start(hay: &[char], i: usize) -> bool {
+#[inline]
+fn word_start_ascii(hay: &[u8], i: usize) -> bool {
+    i == 0 || !hay[i - 1].is_ascii_alphanumeric()
+}
+
+#[inline]
+fn word_start_chars(hay: &[char], i: usize) -> bool {
     i == 0 || !hay[i - 1].is_alphanumeric()
 }
 
-/// The best way to pick `needle`'s letters out of `hay` in order. Picking
-/// the first letter found misses better matches later on ("ws" would take
-/// the w in "show"), so this tries them all: best[i] is the top score with
-/// the current needle letter at hay[i].
-fn subsequence(hay: &[char], needle: &[char]) -> Option<i64> {
+fn best_run_ascii(hay: &[u8], needle: &[u8]) -> i64 {
+    if hay.len() < needle.len() {
+        return 0;
+    }
+    let mut best = 0;
+    let first = needle[0];
+    let limit = hay.len() - needle.len() + 1;
+    for i in 0..limit {
+        if hay[i].to_ascii_lowercase() == first
+            && hay[i + 1..i + needle.len()].iter().zip(&needle[1..]).all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            if word_start_ascii(hay, i) {
+                return 2000;
+            }
+            best = 1000;
+        }
+    }
+    best
+}
+
+fn best_run_chars(hay: &[char], needle: &[char]) -> i64 {
+    if hay.len() < needle.len() {
+        return 0;
+    }
+    let mut best = 0;
+    let limit = hay.len() - needle.len() + 1;
+    for i in 0..limit {
+        if hay[i..i + needle.len()] == needle[..] {
+            if word_start_chars(hay, i) {
+                return 2000;
+            }
+            best = 1000;
+        }
+    }
+    best
+}
+
+/// The best way to pick `needle`'s bytes out of `hay` in order (ASCII).
+fn subsequence_ascii(hay: &[u8], needle: &[u8], best: &mut Vec<i64>, next: &mut Vec<i64>) -> Option<i64> {
     const NONE: i64 = i64::MIN / 2;
-    let letter = |i: usize| 1 + if word_start(hay, i) { 10 } else { 0 };
-    let mut best: Vec<i64> = (0..hay.len()).map(|i| if hay[i] == needle[0] { letter(i) + 9 - (i as i64).min(9) } else { NONE }).collect();
+    let hlen = hay.len();
+    best.clear();
+    best.resize(hlen, NONE);
+    next.clear();
+    next.resize(hlen, NONE);
+    let letter = |i: usize| 1 + if word_start_ascii(hay, i) { 10 } else { 0 };
+    let n0 = needle[0];
+    for i in 0..hlen {
+        if hay[i].to_ascii_lowercase() == n0 {
+            best[i] = letter(i) + 9 - (i as i64).min(9);
+        }
+    }
     for &n in &needle[1..] {
-        let mut next = vec![NONE; hay.len()];
-        // The best score with the previous letter anywhere before i - 1.
+        next.fill(NONE);
         let mut before = NONE;
-        for i in 1..hay.len() {
+        let mut any = false;
+        for i in 1..hlen {
+            if i >= 2 {
+                before = before.max(best[i - 2]);
+            }
+            if hay[i].to_ascii_lowercase() == n {
+                let adjacent = if best[i - 1] > NONE { best[i - 1] + 8 } else { NONE };
+                let from = before.max(adjacent);
+                if from > NONE {
+                    next[i] = from + letter(i);
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            return None;
+        }
+        std::mem::swap(best, next);
+    }
+    best.iter().copied().filter(|&s| s > NONE).max()
+}
+
+/// The best way to pick `needle`'s letters out of `hay` in order (Unicode).
+fn subsequence_chars(hay: &[char], needle: &[char], best: &mut Vec<i64>, next: &mut Vec<i64>) -> Option<i64> {
+    const NONE: i64 = i64::MIN / 2;
+    let hlen = hay.len();
+    best.clear();
+    best.resize(hlen, NONE);
+    next.clear();
+    next.resize(hlen, NONE);
+    let letter = |i: usize| 1 + if word_start_chars(hay, i) { 10 } else { 0 };
+    let n0 = needle[0];
+    for i in 0..hlen {
+        if hay[i] == n0 {
+            best[i] = letter(i) + 9 - (i as i64).min(9);
+        }
+    }
+    for &n in &needle[1..] {
+        next.fill(NONE);
+        let mut before = NONE;
+        let mut any = false;
+        for i in 1..hlen {
             if i >= 2 {
                 before = before.max(best[i - 2]);
             }
@@ -100,12 +316,16 @@ fn subsequence(hay: &[char], needle: &[char]) -> Option<i64> {
                 let from = before.max(adjacent);
                 if from > NONE {
                     next[i] = from + letter(i);
+                    any = true;
                 }
             }
         }
-        best = next;
+        if !any {
+            return None;
+        }
+        std::mem::swap(best, next);
     }
-    best.into_iter().filter(|s| *s > NONE).max()
+    best.iter().copied().filter(|&s| s > NONE).max()
 }
 
 #[cfg(test)]

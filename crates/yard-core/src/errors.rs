@@ -1,7 +1,9 @@
 //! Finds the first real error in a log.
 
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 pub const MATCHERS: &[&str] = &["csharp", "rust", "go", "typescript", "gradle", "godot", "python", "generic"];
@@ -25,44 +27,103 @@ struct Matcher {
     location: Option<Regex>,
 }
 
-fn matchers() -> &'static [Matcher] {
-    static M: OnceLock<Vec<Matcher>> = OnceLock::new();
+struct Matchers {
+    set: RegexSet,
+    items: Vec<Matcher>,
+    prefilter: Option<aho_corasick::packed::Searcher>,
+}
+
+#[inline]
+fn starts_ci(bytes: &[u8], prefix: &[u8]) -> bool {
+    bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+#[inline]
+fn ends_ci(bytes: &[u8], suffix: &[u8]) -> bool {
+    bytes.len() >= suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+#[inline]
+fn is_error_candidate(line: &str, prefilter: Option<&aho_corasick::packed::Searcher>) -> bool {
+    let b = line.as_bytes();
+    let trimmed = if b.first().is_some_and(|&c| c >= 0x80) { line.trim_start().as_bytes() } else { line.trim_ascii_start().as_bytes() };
+    if starts_ci(trimmed, b"error")
+        || starts_ci(trimmed, b"fatal")
+        || starts_ci(trimmed, b"npm ")
+        || starts_ci(trimmed, b"yarn ")
+        || starts_ci(trimmed, b"pnpm ")
+        || (b.last().is_some_and(|c| c.eq_ignore_ascii_case(&b'd')) && ends_ci(b, b": command not found"))
+    {
+        return true;
+    }
+    match prefilter {
+        Some(td) => td.find(b).is_some(),
+        None => true,
+    }
+}
+
+fn matchers() -> &'static Matchers {
+    static M: OnceLock<Matchers> = OnceLock::new();
     M.get_or_init(|| {
-        let m = |name, re: &str, loc: Option<&str>| Matcher {
-            name,
-            re: Regex::new(re).unwrap(),
-            location: loc.map(|l| Regex::new(l).unwrap()),
-        };
-        vec![
-            m("csharp", r"^\s*(?P<file>[^\s(][^(]*?)\((?P<line>\d+),(?P<col>\d+)\): error (?P<code>CS\d+):", None),
-            m("csharp", r"^\s*(?:\S+ )?: ?error (?P<code>(CS|MSB|NU)\d+):", None),
-            m("rust", r"^error(\[E\d+\])?: ", Some(r"^\s*--> (?P<file>[^:\s]+):(?P<line>\d+):(?P<col>\d+)")),
-            m("go", r"^(?:\./)?(?P<file>[^\s:]+\.go):(?P<line>\d+):(?P<col>\d+): ", None),
-            m("typescript", r"^(?P<file>[^\s(]+\.[cm]?tsx?)\((?P<line>\d+),(?P<col>\d+)\): error TS\d+", None),
-            m("typescript", r"^(?P<file>\S+\.[cm]?tsx?):(?P<line>\d+):(?P<col>\d+) - error TS\d+", None),
-            m("gradle", r"^e: (?:file://)?(?P<file>[^:\s]+\.kts?):(?P<line>\d+):(?P<col>\d+) ", None),
-            m("gradle", r"^(?P<file>\S+\.java):(?P<line>\d+): error: ", None),
-            m("gradle", r"^\* What went wrong:", None),
-            m("gradle", r"^FAILURE: Build failed", None),
-            m("godot", r"^(?:USER )?(?:SCRIPT )?ERROR: ", Some(r"at: .*\((?P<file>res://[^:)]+):(?P<line>\d+)\)")),
-            m("godot", r"^(?:USER )?(?:SCRIPT )?ERROR: ", Some(r"^\s*at: .*\((?P<file>[^:()]+\.(?:gd|cs|cpp|h)):(?P<line>\d+)\)")),
-            m("godot", r"^Parse Error: ", None),
-            m("godot", r"^Unhandled [Ee]xception", None),
-            m("python", r"^Traceback \(most recent call last\)", Some(r#"^\s*File "(?P<file>[^"]+)", line (?P<line>\d+)"#)),
-            m("generic", r"(?i)^\s*(error|fatal)(\[[^\]]*\])?: ", None),
-            m("generic", r"panicked at ", None),
-            m("generic", r"(?i)^\s*(npm|yarn|pnpm) ERR!", None),
-            m("generic", r"(?i): command not found$", None),
-        ]
+        let specs: [(&'static str, &'static str, Option<&'static str>); 19] = [
+            ("csharp", r"^\s*(?P<file>[^\s(][^(]*?)\((?P<line>\d+),(?P<col>\d+)\): error (?P<code>CS\d+):", None),
+            ("csharp", r"^\s*(?:\S+ )?: ?error (?P<code>(CS|MSB|NU)\d+):", None),
+            ("rust", r"^error(\[E\d+\])?: ", Some(r"^\s*--> (?P<file>[^:\s]+):(?P<line>\d+):(?P<col>\d+)")),
+            ("go", r"^(?:\./)?(?P<file>[^\s:]+\.go):(?P<line>\d+):(?P<col>\d+): ", None),
+            ("typescript", r"^(?P<file>[^\s(]+\.[cm]?tsx?)\((?P<line>\d+),(?P<col>\d+)\): error TS\d+", None),
+            ("typescript", r"^(?P<file>\S+\.[cm]?tsx?):(?P<line>\d+):(?P<col>\d+) - error TS\d+", None),
+            ("gradle", r"^e: (?:file://)?(?P<file>[^:\s]+\.kts?):(?P<line>\d+):(?P<col>\d+) ", None),
+            ("gradle", r"^(?P<file>\S+\.java):(?P<line>\d+): error: ", None),
+            ("gradle", r"^\* What went wrong:", None),
+            ("gradle", r"^FAILURE: Build failed", None),
+            ("godot", r"^(?:USER )?(?:SCRIPT )?ERROR: ", Some(r"at: .*\((?P<file>res://[^:)]+):(?P<line>\d+)\)")),
+            ("godot", r"^(?:USER )?(?:SCRIPT )?ERROR: ", Some(r"^\s*at: .*\((?P<file>[^:()]+\.(?:gd|cs|cpp|h)):(?P<line>\d+)\)")),
+            ("godot", r"^Parse Error: ", None),
+            ("godot", r"^Unhandled [Ee]xception", None),
+            ("python", r"^Traceback \(most recent call last\)", Some(r#"^\s*File "(?P<file>[^"]+)", line (?P<line>\d+)"#)),
+            ("generic", r"(?i)^\s*(error|fatal)(\[[^\]]*\])?: ", None),
+            ("generic", r"panicked at ", None),
+            ("generic", r"(?i)^\s*(npm|yarn|pnpm) ERR!", None),
+            ("generic", r"(?i): command not found$", None),
+        ];
+        let set = RegexSet::new(specs.iter().map(|(_, re, _)| *re)).unwrap();
+        let items = specs
+            .into_iter()
+            .map(|(name, re, loc)| Matcher { name, re: Regex::new(re).unwrap(), location: loc.map(|l| Regex::new(l).unwrap()) })
+            .collect();
+        // Every non-(?i)-prefix/suffix built-in matcher contains at least one of these literals.
+        let lits = ["error", ".go:", ".kt", "What went", "FAILURE:", "ERROR:", "Parse Error:", "Unhandled ", "Traceback (", "panicked at "];
+        let prefilter = aho_corasick::packed::Config::new().builder().extend(lits).build();
+        Matchers { set, items, prefilter }
     })
 }
 
 /// Searches `lines` top to bottom and returns the first one any enabled
 /// matcher accepts. An empty `enabled` list means every built-in matcher.
 pub fn find_first_error(lines: &[&str], enabled: &[String], custom: Option<&Regex>) -> Option<ErrorHit> {
-    let on = |name: &str| enabled.is_empty() || enabled.iter().any(|e| e == name);
+    let ms = matchers();
+    let mut enabled_mask: u32 = 0;
+    if enabled.is_empty() {
+        enabled_mask = (1u32 << ms.items.len()) - 1;
+    } else {
+        for (idx, m) in ms.items.iter().enumerate() {
+            if enabled.iter().any(|e| e == m.name) {
+                enabled_mask |= 1u32 << idx;
+            }
+        }
+    }
+    let pre = ms.prefilter.as_ref();
     for (i, raw) in lines.iter().enumerate() {
-        let line = strip_ansi(raw);
+        let has_esc = memchr::memchr(0x1b, raw.as_bytes()).is_some();
+        if custom.is_none() {
+            if enabled_mask == 0 {
+                return None;
+            }
+            if !has_esc && (raw.starts_with("=====") || !is_error_candidate(raw, pre)) {
+                continue;
+            }
+        }
+        let line = if has_esc { strip_ansi_cow(raw) } else { Cow::Borrowed(*raw) };
         if line.starts_with("=====") {
             continue;
         }
@@ -71,39 +132,48 @@ pub fn find_first_error(lines: &[&str], enabled: &[String], custom: Option<&Rege
                 return Some(hit(i, &line, &c, "custom"));
             }
         }
-        for m in matchers() {
-            if !on(m.name) {
-                continue;
-            }
-            let Some(c) = m.re.captures(&line) else { continue };
-            let mut h = hit(i, &line, &c, m.name);
-            if h.file.is_none() {
-                if let Some(loc) = &m.location {
-                    let look = if m.name == "python" { 40 } else { 6 };
-                    // Python tracebacks name the innermost frame last.
-                    let mut found = None;
-                    for next in lines.iter().skip(i + 1).take(look) {
-                        let n = strip_ansi(next);
-                        if let Some(lc) = loc.captures(&n) {
-                            found = Some((
-                                lc.name("file").map(|f| f.as_str().to_string()),
-                                lc.name("line").and_then(|l| l.as_str().parse().ok()),
-                                lc.name("col").and_then(|l| l.as_str().parse().ok()),
-                            ));
-                            if m.name != "python" {
-                                break;
-                            }
+        if enabled_mask == 0 {
+            continue;
+        }
+        if (has_esc || custom.is_some()) && !is_error_candidate(&line, pre) {
+            continue;
+        }
+        let matches = ms.set.matches(&line);
+        if !matches.matched_any() {
+            continue;
+        }
+        let Some(idx) = matches.iter().find(|&idx| (enabled_mask & (1u32 << idx)) != 0) else {
+            continue;
+        };
+        let m = &ms.items[idx];
+        let Some(c) = m.re.captures(&line) else { continue };
+        let mut h = hit(i, &line, &c, m.name);
+        if h.file.is_none() {
+            if let Some(loc) = &m.location {
+                let look = if m.name == "python" { 40 } else { 6 };
+                // Python tracebacks name the innermost frame last.
+                let mut found = None;
+                for next in lines.iter().skip(i + 1).take(look) {
+                    let n = strip_ansi_cow(next);
+                    if let Some(lc) = loc.captures(&n) {
+                        found = Some((
+                            lc.name("file").map(|f| f.as_str().to_string()),
+                            lc.name("line").and_then(|l| l.as_str().parse().ok()),
+                            lc.name("col").and_then(|l| l.as_str().parse().ok()),
+                        ));
+                        if m.name != "python" {
+                            break;
                         }
                     }
-                    if let Some((f, l, c)) = found {
-                        h.file = f;
-                        h.line = l;
-                        h.col = c;
-                    }
+                }
+                if let Some((f, l, c)) = found {
+                    h.file = f;
+                    h.line = l;
+                    h.col = c;
                 }
             }
-            return Some(h);
         }
+        return Some(h);
     }
     None
 }
@@ -129,7 +199,10 @@ pub fn unattended_trigger(trigger: Option<&str>) -> bool {
 /// `{"error":"no_grant","names":[...]}` line it prints: the last in `lines`.
 pub fn broker_no_grant(lines: &[&str]) -> Option<Vec<String>> {
     lines.iter().rev().find_map(|l| {
-        let l = strip_ansi(l);
+        if !l.contains("no_grant") {
+            return None;
+        }
+        let l = strip_ansi_cow(l);
         let at = l.find(r#"{"error":"no_grant""#)?;
         let v: serde_json::Value = serde_json::from_str(l[at..].trim()).ok()?;
         let names: Vec<String> = v.get("names")?.as_array()?.iter().filter_map(|n| Some(n.as_str()?.to_string())).collect();
@@ -137,27 +210,39 @@ pub fn broker_no_grant(lines: &[&str]) -> Option<Vec<String>> {
     })
 }
 
-pub fn strip_ansi(s: &str) -> String {
-    if !s.contains('\u{1b}') {
-        return s.to_string();
-    }
+/// Removes ANSI CSI sequences, borrowing `s` directly when no ESC byte exists.
+pub fn strip_ansi_cow(s: &str) -> Cow<'_, str> {
+    let bytes = s.as_bytes();
+    let Some(first) = memchr::memchr(0x1b, bytes) else {
+        return Cow::Borrowed(s);
+    };
     let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for n in chars.by_ref() {
-                    if n.is_ascii_alphabetic() {
+    out.push_str(&s[..first]);
+    let mut i = first;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'[' {
+                i += 1;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    i += 1;
+                    if b.is_ascii_alphabetic() {
                         break;
                     }
                 }
             }
         } else {
-            out.push(c);
+            let next = memchr::memchr(0x1b, &bytes[i..]).map_or(bytes.len(), |off| i + off);
+            out.push_str(&s[i..next]);
+            i = next;
         }
     }
-    out
+    Cow::Owned(out)
+}
+
+pub fn strip_ansi(s: &str) -> String {
+    strip_ansi_cow(s).into_owned()
 }
 
 /// The slice of a log that belongs to the newest attempt of a failing step:
@@ -188,46 +273,106 @@ pub fn failing_section<'a>(lines: &'a [&'a str], step: Option<usize>) -> (usize,
 /// slow test that never has is a candidate for a nightly tier.
 pub fn failed_tests(lines: &[&str]) -> Vec<String> {
     const MOST: usize = 50;
-    static RES: OnceLock<[Regex; 5]> = OnceLock::new();
-    let [libtest, unittest, pytest, go, plain] = RES.get_or_init(|| {
-        [
-            Regex::new(r"^test (\S+) \.\.\. FAILED\s*$").unwrap(),
-            Regex::new(r"^(?:FAIL|ERROR): (\S+) \(([^)\s]+)\)").unwrap(),
-            Regex::new(r"^FAILED (\S+::\S+)").unwrap(),
-            Regex::new(r"^\s*--- FAIL: (\S+)").unwrap(),
-            Regex::new(r"^\s*(?:FAIL|FAILED)[:\s]+(\S.*?)\s*$").unwrap(),
-        ]
+    struct FailRes {
+        set: RegexSet,
+        res: [Regex; 5],
+        prefilter: Option<aho_corasick::packed::Searcher>,
+    }
+    static RES: OnceLock<FailRes> = OnceLock::new();
+    let fr = RES.get_or_init(|| {
+        let pats = [
+            r"^test (\S+) \.\.\. FAILED\s*$",
+            r"^(?:FAIL|ERROR): (\S+) \(([^)\s]+)\)",
+            r"^FAILED (\S+::\S+)",
+            r"^\s*--- FAIL: (\S+)",
+            r"^\s*(?:FAIL|FAILED)[:\s]+(\S.*?)\s*$",
+        ];
+        let prefilter = aho_corasick::packed::Config::new().builder().extend(["FAIL", "ERROR:"]).build();
+        FailRes { set: RegexSet::new(pats).unwrap(), res: pats.map(|p| Regex::new(p).unwrap()), prefilter }
     });
+    let pre = fr.prefilter.as_ref();
     let mut out: Vec<String> = vec![];
-    fn push(out: &mut Vec<String>, t: String) {
-        let t: String = t.chars().take(160).collect();
-        if out.len() < MOST && !out.contains(&t) {
-            out.push(t);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut plain_out: Vec<String> = vec![];
+    let mut plain_seen: HashSet<String> = HashSet::new();
+    fn truncate_160(t: &str) -> &str {
+        if t.len() <= 160 {
+            return t;
+        }
+        match t.char_indices().nth(160) {
+            Some((idx, _)) => &t[..idx],
+            None => t,
+        }
+    }
+    fn push(out: &mut Vec<String>, seen: &mut HashSet<String>, t: &str) {
+        if out.len() >= MOST {
+            return;
+        }
+        let s = truncate_160(t);
+        if seen.insert(s.to_string()) {
+            out.push(s.to_string());
         }
     }
     for raw in lines {
-        let l = strip_ansi(raw);
-        if let Some(c) = libtest.captures(&l) {
-            push(&mut out, c[1].to_string());
-        } else if let Some(c) = unittest.captures(&l) {
-            // 3.11 and later name the test in the parentheses already.
-            let (name, place) = (&c[1], &c[2]);
-            push(&mut out, if place.ends_with(&format!(".{name}")) { place.to_string() } else { format!("{place}.{name}") });
-        } else if let Some(c) = pytest.captures(&l) {
-            push(&mut out, c[1].to_string());
-        } else if let Some(c) = go.captures(&l) {
-            push(&mut out, c[1].to_string());
+        let has_esc = memchr::memchr(0x1b, raw.as_bytes()).is_some();
+        if !has_esc && pre.is_some_and(|td| td.find(raw.as_bytes()).is_none()) {
+            continue;
         }
-    }
-    if out.is_empty() {
-        for raw in lines {
-            let l = strip_ansi(raw);
-            if let Some(c) = plain.captures(&l) {
-                push(&mut out, c[1].to_string());
+        let l = if has_esc { strip_ansi_cow(raw) } else { Cow::Borrowed(*raw) };
+        if has_esc && pre.is_some_and(|td| td.find(l.as_bytes()).is_none()) {
+            continue;
+        }
+        let matches = fr.set.matches(&l);
+        if !matches.matched_any() {
+            continue;
+        }
+        if matches.matched(0) {
+            if let Some(c) = fr.res[0].captures(&l) {
+                push(&mut out, &mut seen, &c[1]);
+                if out.len() >= MOST {
+                    return out;
+                }
+            }
+        } else if matches.matched(1) {
+            if let Some(c) = fr.res[1].captures(&l) {
+                // 3.11 and later name the test in the parentheses already.
+                let (name, place) = (&c[1], &c[2]);
+                let already = place.strip_suffix(name).is_some_and(|p| p.ends_with('.'));
+                if already {
+                    push(&mut out, &mut seen, place);
+                } else {
+                    let full = format!("{place}.{name}");
+                    push(&mut out, &mut seen, &full);
+                }
+                if out.len() >= MOST {
+                    return out;
+                }
+            }
+        } else if matches.matched(2) {
+            if let Some(c) = fr.res[2].captures(&l) {
+                push(&mut out, &mut seen, &c[1]);
+                if out.len() >= MOST {
+                    return out;
+                }
+            }
+        } else if matches.matched(3) {
+            if let Some(c) = fr.res[3].captures(&l) {
+                push(&mut out, &mut seen, &c[1]);
+                if out.len() >= MOST {
+                    return out;
+                }
+            }
+        } else if out.is_empty() && plain_out.len() < MOST && matches.matched(4) {
+            if let Some(c) = fr.res[4].captures(&l) {
+                push(&mut plain_out, &mut plain_seen, &c[1]);
             }
         }
     }
-    out
+    if out.is_empty() {
+        plain_out
+    } else {
+        out
+    }
 }
 
 #[cfg(test)]
@@ -353,5 +498,17 @@ mod tests {
         // A runner of its own: its FAIL lines are the names.
         assert_eq!(failed_tests(&["ok: fine", "FAIL: the card has a Use now button", "1 failures"]), vec!["the card has a Use now button"]);
         assert!(failed_tests(&["all good"]).is_empty());
+    }
+
+    #[test]
+    fn prefilter_handles_odd_casing_and_ansi() {
+        assert_eq!(first("ok\neRRor: boom").unwrap().matcher, "generic");
+        assert_eq!(first("ok\n  FaTaL[x]: bad").unwrap().matcher, "generic");
+        assert_eq!(first("ok\n  nPm ERR! fail").unwrap().matcher, "generic");
+        assert_eq!(first("ok\nsh: foo: CoMmAnD nOt FoUnD").unwrap().matcher, "generic");
+        let wrapped = first("\x1b[31me\x1b[0mrror: wrapped").unwrap();
+        assert_eq!((wrapped.matcher.as_str(), wrapped.text.as_str()), ("rust", "error: wrapped"));
+        assert_eq!(first("ok\nsh: x: command not found\x1b[0m").unwrap().matcher, "generic");
+        assert_eq!(failed_tests(&["\x1b[31mFA\x1b[0mIL: ansi split"]), vec!["ansi split"]);
     }
 }

@@ -17,15 +17,21 @@ fn format_binds(binds: Vec<Bind>) -> Vec<(String, String)> {
         // The open drawer's own (`bar_anchor::press`), gone when it closes.
         .filter(|b| !b.description.starts_with("bar-anchor:"))
         .map(|b| {
-            let mut keys = vec![];
+            let mut keys = String::with_capacity(32);
             for (bit, name) in [(64, "Super"), (4, "Ctrl"), (8, "Alt"), (1, "Shift")] {
                 if b.modmask & bit != 0 {
-                    keys.push(name.to_string());
+                    if !keys.is_empty() {
+                        keys.push_str(" + ");
+                    }
+                    keys.push_str(name);
                 }
             }
-            keys.push(key_name(&b.key, b.keycode, b.mouse));
+            if !keys.is_empty() {
+                keys.push_str(" + ");
+            }
+            keys.push_str(&key_name(&b.key, b.keycode, b.mouse));
             let desc = if b.description.is_empty() { describe(&b.dispatcher, &b.arg) } else { b.description };
-            (keys.join(" + "), desc)
+            (keys, desc)
         })
         .collect()
 }

@@ -484,10 +484,21 @@ impl Aggregate {
     }
 
     pub fn tooltip(&self) -> String {
-        let mut lines = vec![];
-        let mut add = |label: &str, v: &Vec<String>| {
-            if !v.is_empty() {
-                lines.push(format!("{label}: {}", v.join(", ")));
+        let mut out = String::new();
+        let mut add = |label: &str, v: &[String]| {
+            if v.is_empty() {
+                return;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(label);
+            out.push_str(": ");
+            for (i, item) in v.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(item);
             }
         };
         add("failed", &self.failed);
@@ -496,10 +507,10 @@ impl Aggregate {
         add("overdue", &self.overdue);
         add("running", &self.running);
         add("ok", &self.ok);
-        if lines.is_empty() {
+        if out.is_empty() {
             "Switchyard: all quiet".into()
         } else {
-            lines.join("\n")
+            out
         }
     }
 
@@ -572,7 +583,48 @@ impl From<&TabConfig> for TabView {
 
 /// A guard this version does not know is the strictest one it does.
 fn guard<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Confirm, D::Error> {
-    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or(Confirm::Type))
+    struct ConfirmVisitor;
+    impl<'de> serde::de::Visitor<'de> for ConfirmVisitor {
+        type Value = Confirm;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a confirmation guard string")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Confirm, E> {
+            Ok(match v {
+                "none" => Confirm::None,
+                "hold" => Confirm::Hold,
+                "type" => Confirm::Type,
+                _ => Confirm::Type,
+            })
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Confirm, E> {
+            Ok(Confirm::Type)
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Confirm, E> {
+            Ok(Confirm::Type)
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Confirm, E> {
+            Ok(Confirm::Type)
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Confirm, E> {
+            Ok(Confirm::Type)
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Confirm, E> {
+            Ok(Confirm::Type)
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Confirm, E> {
+            Ok(Confirm::Type)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Confirm, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(Confirm::Type)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Confirm, A::Error> {
+            while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+            Ok(Confirm::Type)
+        }
+    }
+    d.deserialize_any(ConfirmVisitor)
 }
 
 /// A host's system battery, read from Linux `/sys/class/power_supply`.

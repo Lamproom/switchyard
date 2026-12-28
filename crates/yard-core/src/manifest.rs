@@ -298,12 +298,16 @@ pub fn valid_volume(name: &str) -> bool {
 /// Reads the `[remote]` table of the `.yard.toml` in `root`. None when there
 /// is no file or no table; an error when there is one that cannot be used.
 pub fn read_remote(root: &Path) -> Result<Option<Remote>, String> {
+    #[derive(Deserialize)]
+    struct OnlyRemote {
+        remote: Option<toml::Value>,
+    }
     let path = root.join(MANIFEST_NAME);
     let Ok(text) = std::fs::read_to_string(&path) else { return Ok(None) };
     let file = paths::tilde(&path);
-    let value: toml::Table = toml::from_str(&text).map_err(|e| format!("{file}: {}", e.to_string().trim()))?;
-    let Some(raw) = value.get("remote") else { return Ok(None) };
-    let remote: Remote = raw.clone().try_into().map_err(|e: toml::de::Error| format!("{file}: [remote]: {}", e.to_string().trim()))?;
+    let parsed: OnlyRemote = toml::from_str(&text).map_err(|e| format!("{file}: {}", e.to_string().trim()))?;
+    let Some(raw) = parsed.remote else { return Ok(None) };
+    let remote: Remote = raw.try_into().map_err(|e: toml::de::Error| format!("{file}: [remote]: {}", e.to_string().trim()))?;
     match remote.problem() {
         Some(p) => Err(format!("{file}: {p}")),
         None => Ok(Some(remote)),
@@ -433,16 +437,21 @@ pub fn exec_id(argv: &[String], repo: &str, copy: u32) -> String {
     }
 }
 
-/// What an exec's durations and CPU use are kept under: its repo and name, and
-/// a hash of every argument. Copies queued side by side share it, and two
-/// commands that merely read alike ("make test" with other flags) do not.
-pub fn exec_stats(argv: &[String], repo: &str) -> String {
+/// Stable 64-bit FNV-1a hash of an exec's argv for stats keys.
+pub fn argv_hash(argv: &[String]) -> String {
     // FNV-1a: the same on every machine and in every version.
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in argv.iter().flat_map(|a| a.bytes().chain(std::iter::once(0))) {
         h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
     }
-    format!("{}~{h:016x}", exec_id(argv, repo, 1))
+    format!("{h:016x}")
+}
+
+/// What an exec's durations and CPU use are kept under: its repo and name, and
+/// a hash of every argument. Copies queued side by side share it, and two
+/// commands that merely read alike ("make test" with other flags) do not.
+pub fn exec_stats(argv: &[String], repo: &str) -> String {
+    format!("{}~{}", exec_id(argv, repo, 1), argv_hash(argv))
 }
 
 /// A command handed over with `yard exec`.
@@ -469,8 +478,11 @@ pub fn exec_log_dir(log_dir: &Path) -> PathBuf {
 pub fn exec_def(x: Exec, log_dir: &Path) -> TaskDef {
     let Exec { dir, argv, repo, copy, run, mem, env } = x;
     let what = exec_name(&argv);
-    let id = exec_id(&argv, &repo, copy);
-    let stats = Some(exec_stats(&argv, &repo));
+    let repo_slug = slug(&repo);
+    let what_slug = slug(&what);
+    let base_id = format!("exec.{repo_slug}.{what_slug}");
+    let id = if copy <= 1 { base_id.clone() } else { format!("{base_id}-{copy}") };
+    let stats = Some(format!("{base_id}~{}", argv_hash(&argv)));
     let label = if copy > 1 { format!("{repo} · {what} ({copy})") } else { format!("{repo} · {what}") };
     let log = exec_log_dir(log_dir).join(format!("{}.{run}.log", unit_safe(&id)));
     TaskDef {
@@ -1081,7 +1093,7 @@ fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
-fn script_files(cfg: &Config) -> Vec<PathBuf> {
+fn script_files_with_mtime(cfg: &Config) -> Vec<(PathBuf, Option<SystemTime>)> {
     let mut out = vec![];
     for d in &cfg.scripts {
         let dir = paths::expand(d);
@@ -1091,13 +1103,17 @@ fn script_files(cfg: &Config) -> Vec<PathBuf> {
             // Follow symlinks: ~/.local/bin is often full of them.
             if let Ok(m) = std::fs::metadata(&p) {
                 if m.is_file() && is_executable(&p, &m) && m.len() < 512 * 1024 {
-                    out.push(p);
+                    out.push((p, m.modified().ok()));
                 }
             }
         }
     }
-    out.sort();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
     out
+}
+
+fn script_files(cfg: &Config) -> Vec<PathBuf> {
+    script_files_with_mtime(cfg).into_iter().map(|(p, _)| p).collect()
 }
 
 #[cfg(unix)]
@@ -1141,8 +1157,7 @@ pub fn fingerprint(cfg: &Config) -> Fingerprint {
         let m = mtime(&dir);
         fp.push((dir, m));
     }
-    for f in script_files(cfg) {
-        let m = mtime(&f);
+    for (f, m) in script_files_with_mtime(cfg) {
         fp.push((f, m));
     }
     fp
@@ -1210,12 +1225,16 @@ pub struct Discovery {
 /// sorted by path. A definition of the user's own replaces one that is less so,
 /// with a note; of two repos or two scripts the first keeps the id.
 pub fn discover(cfg: &Config, good: &mut LastGood) -> Discovery {
+    use std::collections::HashMap;
+    use std::io::Read;
     let log_dir = cfg.log_dir();
     let mut problems = vec![];
     let mut tasks: Vec<TaskDef> = vec![];
+    let mut task_idx: HashMap<String, usize> = HashMap::new();
     let mut clean = true;
     let mut broken = vec![];
     let mut probes: Vec<crate::probe::ProbeDef> = vec![];
+    let mut probe_idx: HashMap<String, usize> = HashMap::new();
     let mut manifest = |f: &Path, origin: Origin, problems: &mut Vec<Problem>| -> Vec<TaskDef> {
         let (raw, why) = good.read(f, |t| toml::from_str::<RawManifest>(t).map_err(|e| e.to_string().trim().to_string()));
         if let Some(message) = why {
@@ -1228,8 +1247,12 @@ pub fn discover(cfg: &Config, good: &mut LastGood) -> Discovery {
         if origin == Origin::Overlay {
             for (id, p) in std::mem::take(&mut raw.probe) {
                 if let Some(p) = crate::probe::resolve(&id, p, f, problems) {
-                    probes.retain(|o| o.id != p.id);
-                    probes.push(p);
+                    if let Some(&i) = probe_idx.get(&p.id) {
+                        probes[i] = p;
+                    } else {
+                        probe_idx.insert(p.id.clone(), probes.len());
+                        probes.push(p);
+                    }
                 }
             }
         } else if !raw.probe.is_empty() {
@@ -1240,8 +1263,8 @@ pub fn discover(cfg: &Config, good: &mut LastGood) -> Discovery {
         clean &= found.len() == said;
         found
     };
-    let push = |t: TaskDef, tasks: &mut Vec<TaskDef>, problems: &mut Vec<Problem>| {
-        if let Some(i) = tasks.iter().position(|x| x.id == t.id) {
+    let push = |t: TaskDef, tasks: &mut Vec<TaskDef>, task_idx: &mut HashMap<String, usize>, problems: &mut Vec<Problem>| {
+        if let Some(&i) = task_idx.get(&t.id) {
             // Two repos (or two scripts) cannot both have the id: the first
             // keeps it, so that a newcomer takes nothing over.
             if t.origin == tasks[i].origin && t.origin != Origin::Overlay {
@@ -1257,28 +1280,31 @@ pub fn discover(cfg: &Config, good: &mut LastGood) -> Discovery {
             });
             tasks[i] = t;
         } else {
+            task_idx.insert(t.id.clone(), tasks.len());
             tasks.push(t);
         }
     };
     for d in cfg.scan_dirs() {
         for t in manifest(&d.join(MANIFEST_NAME), Origin::Repo, &mut problems) {
-            push(t, &mut tasks, &mut problems);
+            push(t, &mut tasks, &mut task_idx, &mut problems);
         }
     }
+    let mut head_buf = [0u8; 8192];
     for f in script_files(cfg) {
-        let Ok(bytes) = std::fs::read(&f) else { continue };
-        let head = &bytes[..bytes.len().min(8192)];
+        let Ok(mut file) = std::fs::File::open(&f) else { continue };
+        let Ok(n) = file.read(&mut head_buf) else { continue };
+        let head = &head_buf[..n];
         if !head.windows(6).any(|w| w == b"@yard.") {
             continue;
         }
         let text = String::from_utf8_lossy(head);
         if let Some(t) = parse_script(&text, &f, &log_dir, &mut problems) {
-            push(t, &mut tasks, &mut problems);
+            push(t, &mut tasks, &mut task_idx, &mut problems);
         }
     }
     for f in overlay_files() {
         for t in manifest(&f, Origin::Overlay, &mut problems) {
-            push(t, &mut tasks, &mut problems);
+            push(t, &mut tasks, &mut task_idx, &mut problems);
         }
     }
     crate::probe::check_after(&mut probes, &mut problems);

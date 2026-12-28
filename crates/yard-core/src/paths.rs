@@ -10,31 +10,38 @@ pub fn home() -> PathBuf {
 
 /// Replaces `$VAR` and `${VAR}` with environment values (unset becomes empty).
 pub fn expand_vars(s: &str) -> String {
+    if !s.contains('$') {
+        return s.to_string();
+    }
     let mut out = String::with_capacity(s.len());
-    let chars: Vec<char> = s.chars().collect();
+    let b = s.as_bytes();
     let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '$' && i + 1 < chars.len() {
-            let (name, next) = if chars[i + 1] == '{' {
-                match chars[i + 2..].iter().position(|c| *c == '}') {
-                    Some(end) => (chars[i + 2..i + 2 + end].iter().collect::<String>(), i + 3 + end),
-                    None => (String::new(), i),
+    while i < b.len() {
+        if b[i] == b'$' && i + 1 < b.len() {
+            let (name, next) = if b[i + 1] == b'{' {
+                match b[i + 2..].iter().position(|&c| c == b'}') {
+                    Some(end) => (&s[i + 2..i + 2 + end], i + 3 + end),
+                    None => ("", i),
                 }
             } else {
-                let starts = chars[i + 1].is_ascii_alphabetic() || chars[i + 1] == '_';
-                let len = if starts { chars[i + 1..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == '_').count() } else { 0 };
-                (chars[i + 1..i + 1 + len].iter().collect::<String>(), i + 1 + len)
+                let starts = b[i + 1].is_ascii_alphabetic() || b[i + 1] == b'_';
+                let len = if starts { b[i + 1..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count() } else { 0 };
+                (&s[i + 1..i + 1 + len], i + 1 + len)
             };
             if !name.is_empty() {
                 // $HOME means the home directory everywhere, Windows included.
-                let val = if name == "HOME" { home().to_string_lossy().to_string() } else { std::env::var(&name).unwrap_or_default() };
-                out.push_str(&val);
+                if name == "HOME" {
+                    out.push_str(&home().to_string_lossy());
+                } else if let Ok(val) = std::env::var(name) {
+                    out.push_str(&val);
+                }
                 i = next;
                 continue;
             }
         }
-        out.push(chars[i]);
-        i += 1;
+        let next = b[i..].iter().position(|&c| c == b'$').map_or(b.len() - i, |p| if p == 0 { 1 } else { p });
+        out.push_str(&s[i..i + next]);
+        i += next;
     }
     out
 }
@@ -42,14 +49,14 @@ pub fn expand_vars(s: &str) -> String {
 /// Expands a leading `~` and environment variables.
 pub fn expand(s: &str) -> PathBuf {
     let s = s.trim();
-    let h = home();
-    let replaced = expand_vars(s);
-    if replaced == "~" {
-        h
-    } else if let Some(rest) = replaced.strip_prefix("~/").or_else(|| replaced.strip_prefix("~\\")) {
-        h.join(rest)
+    let replaced = if s.contains('$') { std::borrow::Cow::Owned(expand_vars(s)) } else { std::borrow::Cow::Borrowed(s) };
+    let r = replaced.as_ref();
+    if r == "~" {
+        home()
+    } else if let Some(rest) = r.strip_prefix("~/").or_else(|| r.strip_prefix("~\\")) {
+        home().join(rest)
     } else {
-        PathBuf::from(replaced)
+        PathBuf::from(r)
     }
 }
 
@@ -181,5 +188,16 @@ mod tests {
         assert_eq!(expand("${YARD_TEST_VAR}/a"), PathBuf::from("/v/a"));
         assert_eq!(expand("$YARD_TEST_VAR/b"), PathBuf::from("/v/b"));
         assert_eq!(expand_vars("cost $5"), "cost $5");
+    }
+
+    #[test]
+    fn expand_vars_handles_suffixes_utf8_and_dollars() {
+        let h = home().to_string_lossy().to_string();
+        assert_eq!(expand_vars("$HOME/x"), format!("{h}/x"));
+        assert_eq!(expand_vars("prefix/$HOME/suffix"), format!("prefix/{h}/suffix"));
+        assert_eq!(expand_vars("${HOME}/x"), format!("{h}/x"));
+        assert_eq!(expand_vars("$$"), "$$");
+        assert_eq!(expand_vars("end$"), "end$");
+        assert_eq!(expand_vars("é/$HOME/ñ"), format!("é/{h}/ñ"));
     }
 }

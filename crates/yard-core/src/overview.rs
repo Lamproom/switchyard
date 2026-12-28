@@ -54,9 +54,15 @@ impl Need {
 /// approval. Shelved tasks count: a red lamp is red wherever it sits. A
 /// machine out of reach says nothing new: its tiles are dimmed.
 pub fn needs(s: &Snapshot, now: f64) -> Vec<Need> {
-    let mut v: Vec<(&TaskView, NeedKind)> = s
-        .tasks
+    let tasks: Vec<&TaskView> = s.tasks.iter().collect();
+    needs_for(&tasks, now)
+}
+
+/// Same as [`needs`], over a borrowed slice of tasks (avoids cloning snapshots).
+pub fn needs_for(tasks: &[&TaskView], now: f64) -> Vec<Need> {
+    let mut v: Vec<(&TaskView, NeedKind)> = tasks
         .iter()
+        .copied()
         .filter(|t| t.unreachable.is_none())
         .filter_map(|t| {
             let kind = if t.phase == Phase::Failed {
@@ -78,11 +84,35 @@ pub fn needs(s: &Snapshot, now: f64) -> Vec<Need> {
     v.into_iter().map(|(t, kind)| Need { id: t.id.clone(), kind, label: status::name(t), why: status::status_line(t, now) }).collect()
 }
 
+/// Zero-allocation `(total, failed)` counts for [`needs`].
+pub fn need_counts(s: &Snapshot) -> (usize, usize) {
+    let mut total = 0usize;
+    let mut failed = 0usize;
+    for t in &s.tasks {
+        if t.unreachable.is_some() {
+            continue;
+        }
+        if t.phase == Phase::Failed {
+            total += 1;
+            failed += 1;
+        } else if status::overdue(t).is_some() || (t.approval.is_some() && t.phase == Phase::Idle) {
+            total += 1;
+        }
+    }
+    (total, failed)
+}
+
 /// The next scheduled runs, soonest first; a machine's that is out of reach
 /// are not known.
 pub fn coming(s: &Snapshot) -> Vec<&TaskView> {
-    let mut v: Vec<&TaskView> =
-        s.tasks.iter().filter(|t| t.next_run.is_some() && t.approval.is_none() && !t.shelf && t.unreachable.is_none()).collect();
+    let tasks: Vec<&TaskView> = s.tasks.iter().collect();
+    coming_for(&tasks)
+}
+
+/// Same as [`coming`], over a borrowed slice of tasks (avoids cloning snapshots).
+pub fn coming_for<'a>(tasks: &[&'a TaskView]) -> Vec<&'a TaskView> {
+    let mut v: Vec<&'a TaskView> =
+        tasks.iter().copied().filter(|t| t.next_run.is_some() && t.approval.is_none() && !t.shelf && t.unreachable.is_none()).collect();
     v.sort_by(|a, b| a.next_run.partial_cmp(&b.next_run).unwrap_or(Ordering::Equal).then(a.label.cmp(&b.label)));
     v.truncate(COMING);
     v
@@ -92,7 +122,13 @@ pub fn coming(s: &Snapshot) -> Vec<&TaskView> {
 /// the Overview.
 pub fn pinned(s: &Snapshot) -> Vec<(char, &TaskView)> {
     let mut v: Vec<&TaskView> = s.tasks.iter().filter(|t| t.pin.is_some() && !t.shelf && !is_exec(t)).collect();
-    v.sort_by_cached_key(|t| (t.pin.unwrap_or(0), t.label.to_lowercase(), t.id.clone()));
+    v.sort_by(|a, b| {
+        a.pin
+            .unwrap_or(0)
+            .cmp(&b.pin.unwrap_or(0))
+            .then_with(|| crate::grid::cmp_ignore_case(&a.label, &b.label))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     HINTS.chars().zip(v).collect()
 }
 

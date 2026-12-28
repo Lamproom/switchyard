@@ -299,14 +299,18 @@ impl HourBucket {
             return self.ms_p50;
         }
         let mut v = self.samples.clone();
-        v.sort_by(|a, b| a.total_cmp(b));
-        Some(v[v.len() / 2] as f64)
+        let mid = v.len() / 2;
+        Some(*v.select_nth_unstable_by(mid, f32::total_cmp).1 as f64)
     }
 
     /// The hour is over: keeps its middle and drops the samples.
     pub fn close(&mut self) {
-        self.ms_p50 = self.p50();
-        self.samples = vec![];
+        if !self.samples.is_empty() {
+            let mid = self.samples.len() / 2;
+            self.ms_p50 = Some(*self.samples.select_nth_unstable_by(mid, f32::total_cmp).1 as f64);
+            self.samples.clear();
+            self.samples.shrink_to_fit();
+        }
     }
 }
 
@@ -486,10 +490,13 @@ impl MachineSummary {
             })
             .collect();
         let mut changes: Vec<&Change> = d.changes.iter().filter(|c| c.at >= snap.now - CHANGE_SECS).collect();
+        if changes.len() > CHANGES {
+            changes.select_nth_unstable_by(CHANGES, |a, b| b.at.total_cmp(&a.at));
+            changes.truncate(CHANGES);
+        }
         changes.sort_by(|a, b| b.at.total_cmp(&a.at));
         self.probe_changes = changes
             .into_iter()
-            .take(CHANGES)
             .map(|c| ProbeChange {
                 at: c.at,
                 id: c.probe.clone(),
@@ -511,7 +518,25 @@ impl MachineSummary {
 
     /// Without the lists: what a board needs of a peer.
     pub fn without_lists(&self) -> MachineSummary {
-        MachineSummary { jobs: vec![], probe_list: vec![], probe_changes: vec![], ..self.clone() }
+        MachineSummary {
+            name: self.name.clone(),
+            now: self.now,
+            lamp: self.lamp.clone(),
+            tasks: self.tasks,
+            failing: self.failing.clone(),
+            overdue: self.overdue.clone(),
+            running: self.running.clone(),
+            next: self.next.clone(),
+            probes: self.probes.clone(),
+            probes_down: self.probes_down.clone(),
+            problems: self.problems,
+            problem_list: self.problem_list.clone(),
+            unreachable_since: self.unreachable_since,
+            jobs: vec![],
+            probe_list: vec![],
+            probe_changes: vec![],
+            health: self.health.clone(),
+        }
     }
 }
 

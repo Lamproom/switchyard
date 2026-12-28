@@ -304,21 +304,26 @@ fn step_text(v: &TaskView) -> Option<String> {
 
 /// Everything a board draws for the main line at `now`.
 pub fn plan(m: &MainlineView, tasks: &[TaskView], places: &[PlaceView], now: f64) -> Plan {
-    let task = |id: &str| tasks.iter().find(|t| t.id == id);
-    let label = |id: &str| task(id).map(|t| t.label.clone()).unwrap_or_else(|| id.to_string());
+    use std::collections::HashMap;
+    let index: Option<HashMap<&str, &TaskView>> = (tasks.len() > 16).then(|| tasks.iter().map(|t| (t.id.as_str(), t)).collect());
+    let task = |id: &str| match &index {
+        Some(map) => map.get(id).copied(),
+        None => tasks.iter().find(|t| t.id == id),
+    };
     let mut p = Plan::default();
     // Seconds from now until the next job can start: when the first build
     // on the line should end.
     let mut free: Option<f64> = None;
     for cur in m.current.iter().chain(m.beside.iter()) {
         let v = task(cur);
+        let lbl = v.map(|t| t.label.as_str()).unwrap_or(cur.as_str());
         let started = v.map(|v| v.since).unwrap_or(now).min(now);
         let asked = m.asked.get(cur).copied().unwrap_or(started).min(started);
         let running = now - started;
         let usual = v.and_then(|v| v.typical);
         let left = (usual.unwrap_or(GUESS_SECS) - running).max(MIN_LEFT_SECS);
         free = Some(free.map_or(left, |f: f64| f.min(left)));
-        let (what, from) = split_label(&label(cur));
+        let (what, from) = split_label(lbl);
         p.cars.push(Car {
             id: cur.clone(),
             what,
@@ -332,7 +337,7 @@ pub fn plan(m: &MainlineView, tasks: &[TaskView], places: &[PlaceView], now: f64
         });
         p.rows.push(Row {
             id: cur.clone(),
-            label: short_label(&label(cur)),
+            label: short_label(lbl),
             asked: asked - now,
             start: started - now,
             end: left,
@@ -344,10 +349,11 @@ pub fn plan(m: &MainlineView, tasks: &[TaskView], places: &[PlaceView], now: f64
     let mut free = free.unwrap_or(0.0);
     for (i, id) in m.queue.iter().enumerate() {
         let v = task(id);
+        let lbl = v.map(|t| t.label.as_str()).unwrap_or(id.as_str());
         let asked = m.asked.get(id).copied().or(v.map(|v| v.since)).unwrap_or(now).min(now);
         let usual = v.and_then(|v| v.typical);
         let len = usual.unwrap_or(GUESS_SECS);
-        let (what, from) = split_label(&label(id));
+        let (what, from) = split_label(lbl);
         p.cars.push(Car {
             id: id.clone(),
             what,
@@ -361,7 +367,7 @@ pub fn plan(m: &MainlineView, tasks: &[TaskView], places: &[PlaceView], now: f64
         });
         p.rows.push(Row {
             id: id.clone(),
-            label: short_label(&label(id)),
+            label: short_label(lbl),
             asked: asked - now,
             start: free,
             end: free + len,
@@ -402,7 +408,7 @@ pub fn plan(m: &MainlineView, tasks: &[TaskView], places: &[PlaceView], now: f64
     rows.append(&mut p.rows);
     p.rows = rows;
     if !places.is_empty() {
-        depots(&mut p, m, tasks, places, now);
+        depots(&mut p, m, &task, places, &past, now);
     }
     p
 }
@@ -592,19 +598,34 @@ impl Plan {
     /// The longest label that follows a track's last bar, in characters:
     /// the room a board keeps right of the plot so it fits after the bar.
     pub fn tail_chars(&self) -> usize {
-        self.tracks
-            .iter()
-            .flat_map(|t| (0..t.lines).filter_map(move |l| t.tail(l, |_| false)))
-            .map(|(_, s)| s.chars().count())
-            .max()
-            .unwrap_or(0)
+        let mut best = 0usize;
+        for t in &self.tracks {
+            for line in 0..t.lines {
+                let mut count = 0usize;
+                let mut chars = 0usize;
+                for b in &t.bars {
+                    if b.line == line && matches!(b.row.kind, RowKind::Running | RowKind::Next) {
+                        if count > 0 {
+                            chars += 7; // ", then "
+                        }
+                        let name = if b.from.is_empty() { b.what.as_str() } else { b.from.as_str() };
+                        chars += name.chars().count();
+                        count += 1;
+                    }
+                }
+                if count > 0 && chars > best {
+                    best = chars;
+                }
+            }
+        }
+        best
     }
 
     /// Each track's top (from the top of the tracks) and height, then the
     /// waiting row's top.
     pub fn track_layout(&self) -> (Vec<(f64, f64)>, f64) {
         let mut y = 0.0;
-        let mut out = vec![];
+        let mut out = Vec::with_capacity(self.tracks.len());
         for t in &self.tracks {
             let h = t.lines.max(1) as f64 * TRACK_LINE_H + 2.0 * TRACK_PAD;
             out.push((y, h));
@@ -615,7 +636,11 @@ impl Plan {
 
     /// How tall the tracks and the waiting row are together.
     pub fn tracks_height(&self) -> f64 {
-        self.track_layout().1 + self.stranded.len() as f64 * WAIT_ROW_H
+        let mut y = 0.0;
+        for t in &self.tracks {
+            y += t.lines.max(1) as f64 * TRACK_LINE_H + 2.0 * TRACK_PAD + TRACK_GAP;
+        }
+        y + self.stranded.len() as f64 * WAIT_ROW_H
     }
 
     /// The middle of a track's line, from the top of the tracks.
@@ -628,26 +653,27 @@ impl Plan {
     /// down stretch as its note. `slack` is how many seconds a pixel or two
     /// comes to, so a short bar can still be hit.
     pub fn track_hit(&self, t: f64, y: f64, slack: f64) -> Option<(Option<String>, String)> {
-        let (layout, wait_top) = self.track_layout();
-        for (tr, (top, h)) in self.tracks.iter().zip(layout) {
-            if y < top || y >= top + h {
-                continue;
+        let mut top = 0.0;
+        for tr in &self.tracks {
+            let h = tr.lines.max(1) as f64 * TRACK_LINE_H + 2.0 * TRACK_PAD;
+            if y >= top && y < top + h {
+                let line = (((y - top - TRACK_PAD) / TRACK_LINE_H).floor().max(0.0) as usize).min(tr.lines.max(1) - 1);
+                let bar = tr
+                    .bars
+                    .iter()
+                    .filter(|b| b.line == line && t >= b.row.start - slack && t <= b.row.end + slack)
+                    .min_by(|a, b| dist(a, t).total_cmp(&dist(b, t)));
+                if let Some(b) = bar {
+                    return Some((Some(b.row.id.clone()), b.detail.clone()));
+                }
+                if tr.downs.iter().any(|d| t >= d.0 && t <= d.1) {
+                    return Some((None, tr.down_note.clone()));
+                }
+                return None;
             }
-            let line = (((y - top - TRACK_PAD) / TRACK_LINE_H).floor().max(0.0) as usize).min(tr.lines.max(1) - 1);
-            let bar = tr
-                .bars
-                .iter()
-                .filter(|b| b.line == line && t >= b.row.start - slack && t <= b.row.end + slack)
-                .min_by(|a, b| dist(a, t).total_cmp(&dist(b, t)));
-            if let Some(b) = bar {
-                return Some((Some(b.row.id.clone()), b.detail.clone()));
-            }
-            if tr.downs.iter().any(|d| t >= d.0 && t <= d.1) {
-                return Some((None, tr.down_note.clone()));
-            }
-            return None;
+            top += h + TRACK_GAP;
         }
-        let i = ((y - wait_top) / WAIT_ROW_H).floor();
+        let i = ((y - top) / WAIT_ROW_H).floor();
         (i >= 0.0).then(|| self.stranded.get(i as usize)).flatten().map(|s| (Some(s.id.clone()), s.detail.clone()))
     }
 }
@@ -719,30 +745,44 @@ fn short_why(w: &LineWait) -> String {
 }
 
 /// Fills the depots, the tracks and what waits for no place.
-fn depots(p: &mut Plan, m: &MainlineView, tasks: &[TaskView], places: &[PlaceView], now: f64) {
-    let task = |id: &str| tasks.iter().find(|t| t.id == id);
-    let lane_of = |id: &str| task(id).and_then(|t| t.place.clone()).unwrap_or_else(|| HERE.to_string());
+fn depots<'a, 'b>(
+    p: &mut Plan,
+    m: &'a MainlineView,
+    task: &dyn Fn(&str) -> Option<&'b TaskView>,
+    places: &[PlaceView],
+    past: &[&'a LineRun],
+    now: f64,
+) {
+    use std::collections::HashMap;
+    let lane_of = |id: &str| task(id).and_then(|t| t.place.as_deref()).unwrap_or(HERE);
     let place = |lane: &str| places.iter().find(|pl| pl.name == lane);
     let is_down = |lane: &str| place(lane).is_some_and(|pl| pl.state == "down");
-    let lanes: Vec<String> = places.iter().map(|pl| pl.name.clone()).chain([HERE.to_string()]).collect();
+    let lanes: Vec<&str> = places.iter().map(|pl| pl.name.as_str()).chain([HERE]).collect();
+    let default_wait = LineWait { lanes: vec![HERE.into()], why: vec![] };
+
+    // Group past runs by lane in one pass.
+    let mut past_by_lane: HashMap<&str, Vec<&LineRun>> = HashMap::new();
+    for &r in past {
+        past_by_lane.entry(r.place.as_deref().unwrap_or(HERE)).or_default().push(r);
+    }
 
     // When each lane next has room, for the waiting jobs' projections.
-    let mut free: std::collections::BTreeMap<String, f64> = Default::default();
-    let mut running: std::collections::BTreeMap<String, Vec<&Car>> = Default::default();
+    let mut free: HashMap<&str, f64> = HashMap::new();
+    let mut running: HashMap<&str, Vec<&Car>> = HashMap::new();
     for c in p.cars.iter().filter(|c| c.running.is_some()) {
         let lane = lane_of(&c.id);
-        let f = free.entry(lane.clone()).or_insert(c.eta);
+        let f = free.entry(lane).or_insert(c.eta);
         *f = f.min(c.eta);
         running.entry(lane).or_default().push(c);
     }
-    type Waiting<'a> = (&'a Car, f64, LineWait);
-    let mut queued: std::collections::BTreeMap<String, Vec<Waiting>> = Default::default();
+    type Waiting<'b> = (&'b Car, f64, &'b LineWait);
+    let mut queued: HashMap<&str, Vec<Waiting>> = HashMap::new();
     for c in p.cars.iter().filter(|c| c.place.is_some()) {
-        let w = m.waits.get(&c.id).cloned().unwrap_or_else(|| LineWait { lanes: vec![HERE.into()], why: vec![] });
-        let lane = w.lanes.first().cloned().unwrap_or_else(|| HERE.to_string());
+        let w = m.waits.get(&c.id).unwrap_or(&default_wait);
+        let lane = w.lanes.first().map(String::as_str).unwrap_or(HERE);
         let somewhere = w.lanes.iter().any(|l| l != HERE);
         if (somewhere && w.lanes.iter().any(|l| is_down(l))) || !lanes.contains(&lane) {
-            let why = short_why(&w);
+            let why = short_why(w);
             p.stranded.push(Stranded {
                 id: c.id.clone(),
                 what: c.what.clone(),
@@ -760,18 +800,17 @@ fn depots(p: &mut Plan, m: &MainlineView, tasks: &[TaskView], places: &[PlaceVie
             });
             continue;
         }
-        let f = free.entry(lane.clone()).or_insert(0.0);
+        let f = free.entry(lane).or_insert(0.0);
         let start = *f;
         *f += c.usual.unwrap_or(GUESS_SECS);
         queued.entry(lane).or_default().push((c, start, w));
     }
 
-    for lane in &lanes {
+    for &lane in &lanes {
         let here = lane == HERE;
         let pl = place(lane);
-        let recent: Vec<&LineRun> =
-            m.recent.iter().filter(|r| r.ended >= now - WINDOW_SECS && r.place.as_deref().unwrap_or(HERE) == lane).collect();
-        let run = running.get(lane).cloned().unwrap_or_default();
+        let recent = past_by_lane.remove(lane).unwrap_or_default();
+        let run = running.remove(lane).unwrap_or_default();
         let wait = queued.remove(lane).unwrap_or_default();
         let down = pl.filter(|pl| pl.state == "down").map(|pl| Down {
             reason: pl.reason.clone().unwrap_or_default(),
@@ -825,8 +864,7 @@ fn depots(p: &mut Plan, m: &MainlineView, tasks: &[TaskView], places: &[PlaceVie
                 detail: run_detail(r, usual, now),
             });
         }
-        let ticks: Vec<RowKind> = bars.iter().map(|b| b.row.kind).collect();
-        let ticks = ticks[ticks.len().saturating_sub(MAX_TICKS)..].to_vec();
+        let ticks: Vec<RowKind> = bars[bars.len().saturating_sub(MAX_TICKS)..].iter().map(|b| b.row.kind).collect();
         let failed = recent.last().filter(|r| r.outcome == Outcome::Failed).map(|r| Failure {
             id: r.task.clone(),
             ago: now - r.ended,
@@ -936,9 +974,9 @@ fn depots(p: &mut Plan, m: &MainlineView, tasks: &[TaskView], places: &[PlaceVie
         }
         // A word under the name needs a second line's height.
         let lines = if word.is_some() { lines.max(2) } else { lines };
-        p.tracks.push(Track { name: lane.clone(), here, lamp, word, lines, bars, downs, down_note });
+        p.tracks.push(Track { name: lane.to_string(), here, lamp, word, lines, bars, downs, down_note });
         p.depots.push(Depot {
-            name: lane.clone(),
+            name: lane.to_string(),
             here,
             lamp,
             full,

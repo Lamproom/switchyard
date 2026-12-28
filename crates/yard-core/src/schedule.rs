@@ -69,7 +69,17 @@ impl Schedule {
             any_day: f[2].starts_with('*'),
             any_weekday: f[4].starts_with('*'),
         };
+        let day_mask_ok = |m: u32| -> bool {
+            const MAX_DAYS: [u32; 13] = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+            let max_d = MAX_DAYS[m as usize];
+            (s.days & ((1u64 << (max_d + 1)).wrapping_sub(2) as u32)) != 0
+        };
+        let valid_day_possible =
+            (1..=12).any(|m| s.months & (1 << m) != 0 && day_mask_ok(m)) || (!s.any_day && !s.any_weekday && s.weekdays != 0);
         // "0 0 31 2 *" parses but never comes round.
+        if !valid_day_possible {
+            return Err("never comes round".into());
+        }
         let probe = NaiveDate::from_ymd_opt(2001, 1, 1).and_then(|d| d.and_hms_opt(0, 0, 0)).unwrap_or_default();
         if s.next_naive(probe).is_none() {
             return Err("never comes round".into());
@@ -90,18 +100,46 @@ impl Schedule {
     /// The first matching minute strictly after `after`, in wall-clock time.
     fn next_naive(&self, after: NaiveDateTime) -> Option<NaiveDateTime> {
         let mut t = after.with_second(0)?.with_nanosecond(0)? + TimeDelta::minutes(1);
-        for _ in 0..100_000 {
-            if self.months & (1 << t.month()) == 0 {
-                let (y, m) = if t.month() == 12 { (t.year() + 1, 1) } else { (t.year(), t.month() + 1) };
+        for _ in 0..10_000 {
+            let month = t.month();
+            if self.months & (1 << month) == 0 {
+                let shifted = self.months >> month;
+                let (y, m) = if shifted != 0 {
+                    (t.year(), month + shifted.trailing_zeros())
+                } else {
+                    let first = self.months.trailing_zeros();
+                    if first > 12 {
+                        return None;
+                    }
+                    (t.year() + 1, first)
+                };
                 t = NaiveDate::from_ymd_opt(y, m, 1)?.and_hms_opt(0, 0, 0)?;
             } else if !self.day_matches(t.date()) {
                 t = t.date().succ_opt()?.and_hms_opt(0, 0, 0)?;
-            } else if self.hours & (1 << t.hour()) == 0 {
-                t = t.with_minute(0)? + TimeDelta::hours(1);
-            } else if self.minutes & (1 << t.minute()) == 0 {
-                t += TimeDelta::minutes(1);
             } else {
-                return Some(t);
+                let hour = t.hour();
+                if self.hours & (1 << hour) == 0 {
+                    let shifted = self.hours >> hour;
+                    if shifted != 0 {
+                        let next_h = hour + shifted.trailing_zeros();
+                        t = t.date().and_hms_opt(next_h, 0, 0)?;
+                    } else {
+                        t = t.date().succ_opt()?.and_hms_opt(0, 0, 0)?;
+                    }
+                } else {
+                    let min = t.minute();
+                    if self.minutes & (1 << min) == 0 {
+                        let shifted = self.minutes >> min;
+                        if shifted != 0 {
+                            let next_m = min + shifted.trailing_zeros();
+                            t = t.date().and_hms_opt(hour, next_m, 0)?;
+                        } else {
+                            t = t.with_minute(0)? + TimeDelta::hours(1);
+                        }
+                    } else {
+                        return Some(t);
+                    }
+                }
             }
         }
         None
@@ -130,10 +168,12 @@ impl Schedule {
     /// 999.
     pub fn slots(&self, first: f64, until: f64) -> u32 {
         let mut n = 1;
-        let mut at = first;
+        let Some(mut dt) = chrono::Local.timestamp_opt(first.floor() as i64, 0).single() else {
+            return 1;
+        };
         while n < 999 {
-            match self.next_unix(at) {
-                Some(t) if t <= until => at = t,
+            match self.next_after(&dt) {
+                Some(t) if (t.timestamp() as f64) <= until => dt = t,
                 _ => break,
             }
             n += 1;
@@ -151,25 +191,36 @@ impl Schedule {
     /// "daily 01:30", "every 15 min", "hourly :45", "Sat 10:00", "Mon-Fri
     /// 09:00", "monthly 1st 04:00". What fits none of those is its text.
     pub fn describe(&self) -> String {
-        let mins: Vec<u32> = (0..60).filter(|m| self.minutes & (1u64 << m) != 0).collect();
-        let hours: Vec<u32> = (0..24).filter(|h| self.hours & (1u32 << h) != 0).collect();
+        use std::fmt::Write;
         let all_days = self.days == 0xFFFF_FFFE;
         let all_months = self.months == 0x1FFE;
         let all_weekdays = self.weekdays == 0x7F;
-        // Evenly spaced from 0 through a whole cycle: "*/n".
-        let step = |v: &[u32], cycle: u32| -> Option<u32> {
-            let n = *v.get(1)?;
-            (v[0] == 0 && cycle.is_multiple_of(n) && v.len() as u32 == cycle / n && v.iter().enumerate().all(|(i, x)| *x == i as u32 * n))
-                .then_some(n)
-        };
-        let at = |h: u32, m: u32| format!("{h:02}:{m:02}");
         if !all_months {
             return self.text.clone();
         }
-        let one_min = (mins.len() == 1).then(|| mins[0]);
+        let step_mask = |mask: u64, cycle: u32| -> Option<u32> {
+            if mask & 1 == 0 || mask.count_ones() < 2 {
+                return None;
+            }
+            let n = (mask >> 1).trailing_zeros() + 1;
+            if !cycle.is_multiple_of(n) || mask.count_ones() != cycle / n {
+                return None;
+            }
+            let mut k = 0;
+            while k < cycle {
+                if mask & (1u64 << k) == 0 {
+                    return None;
+                }
+                k += n;
+            }
+            Some(n)
+        };
+        let min_count = self.minutes.count_ones();
+        let hour_count = self.hours.count_ones();
+        let one_min = (min_count == 1).then(|| self.minutes.trailing_zeros());
         if all_days && all_weekdays {
-            if hours.len() == 24 {
-                return match (one_min, step(&mins, 60)) {
+            if hour_count == 24 {
+                return match (one_min, step_mask(self.minutes, 60)) {
                     (Some(0), _) => "hourly".into(),
                     (Some(m), _) => format!("hourly :{m:02}"),
                     (None, Some(n)) => format!("every {n} min"),
@@ -177,44 +228,68 @@ impl Schedule {
                 };
             }
             let Some(m) = one_min else { return self.text.clone() };
-            if let Some(n) = step(&hours, 24) {
+            if let Some(n) = step_mask(self.hours as u64, 24) {
                 return if m == 0 { format!("every {n} hours") } else { format!("every {n} hours at :{m:02}") };
             }
-            if (1..=4).contains(&hours.len()) {
-                return format!("daily {}", hours.iter().map(|h| at(*h, m)).collect::<Vec<_>>().join(", "));
+            if (1..=4).contains(&hour_count) {
+                let mut out = String::from("daily ");
+                let mut rem = self.hours;
+                let mut first = true;
+                while rem != 0 {
+                    let h = rem.trailing_zeros();
+                    rem &= rem - 1;
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    let _ = write!(out, "{h:02}:{m:02}");
+                }
+                return out;
             }
             return self.text.clone();
         }
-        let (Some(m), [h]) = (one_min, hours.as_slice()) else { return self.text.clone() };
+        if hour_count != 1 {
+            return self.text.clone();
+        }
+        let Some(m) = one_min else { return self.text.clone() };
+        let h = self.hours.trailing_zeros();
         if self.any_day && !all_weekdays {
             // Monday first, so "Mon-Fri" and "Sat-Sun" are runs.
             let order = [1u8, 2, 3, 4, 5, 6, 0];
             let names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-            let on: Vec<usize> = (0..7).filter(|i| self.weekdays & (1 << order[*i]) != 0).collect();
-            let mut parts = vec![];
+            let mut out = String::new();
             let mut i = 0;
-            while i < on.len() {
+            while i < 7 {
+                if self.weekdays & (1 << order[i]) == 0 {
+                    i += 1;
+                    continue;
+                }
                 let mut j = i;
-                while j + 1 < on.len() && on[j + 1] == on[j] + 1 {
+                while j + 1 < 7 && self.weekdays & (1 << order[j + 1]) != 0 {
                     j += 1;
                 }
-                let name = |k: usize| names[order[on[k]] as usize];
-                parts.push(if j > i { format!("{}-{}", name(i), name(j)) } else { name(i).to_string() });
+                if !out.is_empty() {
+                    out.push(',');
+                }
+                out.push_str(names[order[i] as usize]);
+                if j > i {
+                    out.push('-');
+                    out.push_str(names[order[j] as usize]);
+                }
                 i = j + 1;
             }
-            return format!("{} {}", parts.join(","), at(*h, m));
+            let _ = write!(out, " {h:02}:{m:02}");
+            return out;
         }
-        if self.any_weekday && !all_days {
-            let days: Vec<u32> = (1..32).filter(|d| self.days & (1 << d) != 0).collect();
-            if let [d] = days.as_slice() {
-                let th = match d {
-                    1 | 21 | 31 => "st",
-                    2 | 22 => "nd",
-                    3 | 23 => "rd",
-                    _ => "th",
-                };
-                return format!("monthly {d}{th} {}", at(*h, m));
-            }
+        if self.any_weekday && !all_days && self.days.count_ones() == 1 {
+            let d = self.days.trailing_zeros();
+            let th = match d {
+                1 | 21 | 31 => "st",
+                2 | 22 => "nd",
+                3 | 23 => "rd",
+                _ => "th",
+            };
+            return format!("monthly {d}{th} {h:02}:{m:02}");
         }
         self.text.clone()
     }
@@ -224,15 +299,17 @@ impl Schedule {
 /// 03:00" within the week, "Dec 1" after that. Each form stays true until the
 /// run happens, so a label sent once never needs correcting.
 pub fn next_label(next: f64, now: f64) -> String {
+    const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let Some(t) = chrono::Local.timestamp_opt(next as i64, 0).single() else { return String::new() };
     // One in the past as well: a slot that was missed.
     let ahead = (next - now).abs();
     if ahead < 23.0 * 3600.0 {
-        t.format("%H:%M").to_string()
+        format!("{:02}:{:02}", t.hour(), t.minute())
     } else if ahead < 6.0 * 86400.0 {
-        t.format("%a %H:%M").to_string()
+        format!("{} {:02}:{:02}", DAYS[t.weekday().num_days_from_monday() as usize], t.hour(), t.minute())
     } else {
-        t.format("%b %-d").to_string()
+        format!("{} {}", MONTHS[t.month0() as usize], t.day())
     }
 }
 

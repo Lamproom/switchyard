@@ -173,13 +173,26 @@ impl Lamp {
 
 /// An episode's runs in words: "3 ok, 1 failed".
 pub fn marks_spoken(marks: &[String]) -> String {
-    let n = |m: &str| marks.iter().filter(|x| *x == m).count();
-    [(n("go"), "ok"), (n("retry"), "retried"), (n("stop"), "failed")]
-        .into_iter()
-        .filter(|(n, _)| *n > 0)
-        .map(|(n, w)| format!("{n} {w}"))
-        .collect::<Vec<_>>()
-        .join(", ")
+    use std::fmt::Write;
+    let (mut go, mut retry, mut stop) = (0usize, 0usize, 0usize);
+    for m in marks {
+        match m.as_str() {
+            "go" => go += 1,
+            "retry" => retry += 1,
+            "stop" => stop += 1,
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    for (n, w) in [(go, "ok"), (retry, "retried"), (stop, "failed")] {
+        if n > 0 {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{n} {w}");
+        }
+    }
+    out
 }
 
 /// One line of the feed.
@@ -225,12 +238,12 @@ pub struct WeekStats {
     pub slower: Option<(String, f64)>,
 }
 
-fn median(mut v: Vec<f64>) -> Option<f64> {
+fn median(v: &mut [f64]) -> Option<f64> {
     if v.is_empty() {
         return None;
     }
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    Some(v[v.len() / 2])
+    let mid = v.len() / 2;
+    Some(*v.select_nth_unstable_by(mid, f64::total_cmp).1)
 }
 
 /// Hours and minutes in local time, "13:40".
@@ -309,46 +322,61 @@ fn short(sha: &Option<GitRef>) -> Option<String> {
 
 /// The step that grew the most between two sets of runs, with the growth.
 fn grown_step(before: &[&RunRecord], now: &[&RunRecord]) -> Option<(String, f64)> {
-    let per_step = |rs: &[&RunRecord]| {
-        let mut m: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    use std::collections::HashMap;
+    fn per_step<'a>(rs: &[&'a RunRecord]) -> HashMap<&'a str, f64> {
+        let mut m: HashMap<&'a str, Vec<f64>> = HashMap::new();
         for r in rs {
             for s in &r.steps {
-                m.entry(s.name.clone()).or_default().push(s.secs);
+                m.entry(s.name.as_str()).or_default().push(s.secs);
             }
         }
-        m.into_iter().filter_map(|(k, v)| median(v).map(|x| (k, x))).collect::<BTreeMap<_, _>>()
-    };
+        m.into_iter().filter_map(|(k, mut v)| median(&mut v).map(|x| (k, x))).collect()
+    }
     let (a, b) = (per_step(before), per_step(now));
     b.iter()
-        .filter_map(|(k, v)| a.get(k).filter(|x| **x > 1.0).map(|x| (k.clone(), v / x - 1.0)))
-        .max_by(|x, y| x.1.partial_cmp(&y.1).unwrap())
+        .filter_map(|(&k, &v)| a.get(k).filter(|&&x| x > 1.0).map(|&x| (k, v / x - 1.0)))
+        .max_by(|x, y| x.1.total_cmp(&y.1))
+        .map(|(k, g)| (k.to_string(), g))
 }
 
 /// Folds records (any order) into episodes grouped by local day, newest first.
 pub fn episodes(records: &[RunRecord], now: f64) -> Vec<Day> {
-    let mut by_task: BTreeMap<&str, Vec<&RunRecord>> = BTreeMap::new();
+    use std::collections::{HashMap, VecDeque};
+    let tz_off = LOCAL_OFFSET.load(std::sync::atomic::Ordering::Relaxed);
+    let day_of = |t: f64| (t as i64 + tz_off).div_euclid(86400);
+    let mut by_task: HashMap<&str, Vec<&RunRecord>> = HashMap::new();
     // Runs that did not happen are no part of a streak.
-    let mut missed: BTreeMap<(&str, i64), Vec<&RunRecord>> = BTreeMap::new();
+    let mut missed: HashMap<(&str, i64), Vec<&RunRecord>> = HashMap::new();
     for r in records {
         if r.outcome == Outcome::Missed {
-            missed.entry((&r.task, day_index(r.ended))).or_default().push(r);
+            missed.entry((&r.task, day_of(r.ended))).or_default().push(r);
         } else {
             by_task.entry(&r.task).or_default().push(r);
         }
     }
     let mut eps: Vec<Episode> = missed.into_values().map(|rs| skipped(&rs)).collect();
+    let mut scratch = Vec::with_capacity(16);
+    let mut earlier: VecDeque<&RunRecord> = VecDeque::with_capacity(10);
     for (task, mut runs) in by_task {
-        runs.sort_by(|a, b| a.ended.partial_cmp(&b.ended).unwrap());
+        if !runs.is_sorted_by(|a, b| a.ended <= b.ended) {
+            runs.sort_by(|a, b| a.ended.total_cmp(&b.ended));
+        }
+        earlier.clear();
         // Split into same-day stretches, then into streaks inside a day.
         let mut i = 0;
         while i < runs.len() {
-            let day = day_index(runs[i].ended);
+            let day = day_of(runs[i].ended);
             let mut j = i;
-            while j < runs.len() && day_index(runs[j].ended) == day {
+            while j < runs.len() && day_of(runs[j].ended) == day {
                 j += 1;
             }
             let today_runs = &runs[i..j];
-            let earlier: Vec<&RunRecord> = runs[..i].iter().rev().filter(|r| r.outcome == Outcome::Ok).take(10).copied().collect();
+            // Compute day's usual median once for all green streaks today.
+            scratch.clear();
+            for r in &earlier {
+                scratch.push(r.work_secs());
+            }
+            let usual = median(&mut scratch);
             let mut k = 0;
             while k < today_runs.len() {
                 let failing = today_runs[k].outcome == Outcome::Failed;
@@ -364,19 +392,29 @@ pub fn episodes(records: &[RunRecord], now: f64) -> Vec<Day> {
                     k = consumed;
                     ep
                 } else {
-                    let ep = green(task, streak, &earlier);
+                    let earlier_slice = earlier.make_contiguous();
+                    let ep = green(task, streak, earlier_slice, usual, &mut scratch);
                     k = e;
                     ep
                 });
             }
+            // Advance rolling 10 most recent Ok runs (newest last, or order doesn't matter for median).
+            for &r in today_runs {
+                if r.outcome == Outcome::Ok {
+                    if earlier.len() == 10 {
+                        earlier.pop_front();
+                    }
+                    earlier.push_back(r);
+                }
+            }
             i = j;
         }
     }
-    eps.sort_by(|a, b| b.ended.partial_cmp(&a.ended).unwrap());
-    let today = day_index(now);
+    eps.sort_by(|a, b| b.ended.total_cmp(&a.ended).then_with(|| a.task.cmp(&b.task)));
+    let today = day_of(now);
     let mut days: Vec<Day> = vec![];
     for e in eps {
-        let label = day_label(day_index(e.ended), today);
+        let label = day_label(day_of(e.ended), today);
         match days.last_mut() {
             Some(d) if d.label == label => d.episodes.push(e),
             _ => days.push(Day { label, episodes: vec![e] }),
@@ -473,12 +511,13 @@ fn broken(task: &str, fails: &[&RunRecord], fix: Option<&RunRecord>, now: f64) -
     }
 }
 
-fn green(task: &str, runs: &[&RunRecord], earlier: &[&RunRecord]) -> Episode {
+fn green(task: &str, runs: &[&RunRecord], earlier: &[&RunRecord], usual: Option<f64>, scratch: &mut Vec<f64>) -> Episode {
     let last = runs[runs.len() - 1];
     let n = runs.len();
     let stopped = runs.iter().all(|r| r.outcome == Outcome::Stopped);
-    let med = median(runs.iter().map(|r| r.work_secs()).collect()).unwrap_or(0.0);
-    let usual = median(earlier.iter().map(|r| r.work_secs()).collect());
+    scratch.clear();
+    scratch.extend(runs.iter().map(|r| r.work_secs()));
+    let med = median(scratch).unwrap_or(0.0);
     let retries: u32 = runs.iter().flat_map(|r| r.steps.iter()).map(|s| s.attempts.saturating_sub(1)).sum();
     let queued: f64 = runs.iter().map(|r| r.queued_secs).sum();
     let what = if stopped {
@@ -495,7 +534,9 @@ fn green(task: &str, runs: &[&RunRecord], earlier: &[&RunRecord]) -> Episode {
     let mut chip = None;
     let mut lamp = if stopped { Lamp::Frost } else { Lamp::Go };
     let mut sub = if stopped {
-        let ran = median(runs.iter().map(|r| r.run_secs.max(r.ended - r.started)).collect()).unwrap_or(0.0);
+        scratch.clear();
+        scratch.extend(runs.iter().map(|r| r.run_secs.max(r.ended - r.started)));
+        let ran = median(scratch).unwrap_or(0.0);
         format!("ran {}", duration(ran))
     } else if med > 0.5 {
         format!("{} median", duration(med))
@@ -570,40 +611,51 @@ pub const WEEK_SECS: f64 = 7.0 * 86400.0;
 
 /// The week in four numbers. `records` has to hold all of it.
 pub fn week_stats(records: &[RunRecord], now: f64) -> WeekStats {
-    let week: Vec<&RunRecord> = records.iter().filter(|r| now - r.ended < WEEK_SECS && r.outcome != Outcome::Missed).collect();
-    let mut s = WeekStats { runs: week.len(), ..Default::default() };
-    let mut retries: BTreeMap<String, u32> = BTreeMap::new();
-    for r in &week {
-        s.building_secs += r.build_secs;
-        s.waiting_secs += r.queued_secs;
-        if r.outcome == Outcome::Failed {
-            s.failures += 1;
-        }
-        for st in &r.steps {
-            if st.attempts > 1 {
-                *retries.entry(format!("{} {}", r.label, st.name)).or_default() += st.attempts - 1;
+    use std::collections::HashMap;
+    let mut s = WeekStats::default();
+    let mut retries: HashMap<(&str, &str), u32> = HashMap::new();
+    let mut by_task: HashMap<&str, Vec<(f64, f64)>> = HashMap::new();
+    for r in records {
+        if now - r.ended < WEEK_SECS && r.outcome != Outcome::Missed {
+            s.runs += 1;
+            s.building_secs += r.build_secs;
+            s.waiting_secs += r.queued_secs;
+            if r.outcome == Outcome::Failed {
+                s.failures += 1;
+            }
+            for st in &r.steps {
+                if st.attempts > 1 {
+                    *retries.entry((r.label.as_str(), st.name.as_str())).or_default() += st.attempts - 1;
+                }
             }
         }
+        if r.outcome == Outcome::Ok {
+            by_task.entry(r.label.as_str()).or_default().push((r.ended, r.work_secs()));
+        }
     }
-    s.flakiest = retries.into_iter().max_by_key(|(_, n)| *n);
-    let mut by_task: BTreeMap<&str, Vec<&RunRecord>> = BTreeMap::new();
-    for r in records.iter().filter(|r| r.outcome == Outcome::Ok) {
-        by_task.entry(&r.label).or_default().push(r);
-    }
+    s.flakiest = retries.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0))).map(|((l, st), n)| (format!("{l} {st}"), n));
+    let mut scratch = Vec::new();
     s.slower = by_task
         .into_iter()
         .filter_map(|(label, mut rs)| {
-            rs.sort_by(|a, b| a.ended.partial_cmp(&b.ended).unwrap());
             if rs.len() < 6 {
                 return None;
             }
+            if !rs.is_sorted_by(|a, b| a.0 <= b.0) {
+                rs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            }
             let split = rs.len() * 2 / 3;
-            let before = median(rs[..split].iter().map(|r| r.work_secs()).collect())?;
-            let after = median(rs[split..].iter().map(|r| r.work_secs()).collect())?;
-            (before > 2.0).then(|| (label.to_string(), after / before - 1.0))
+            scratch.clear();
+            scratch.extend(rs[..split].iter().map(|&(_, w)| w));
+            let before = median(&mut scratch)?;
+            scratch.clear();
+            scratch.extend(rs[split..].iter().map(|&(_, w)| w));
+            let after = median(&mut scratch)?;
+            (before > 2.0).then_some((label, after / before - 1.0))
         })
         .filter(|(_, g)| *g >= 0.15)
-        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(l, g)| (l.to_string(), g));
     s
 }
 

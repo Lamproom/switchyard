@@ -58,6 +58,7 @@ pub enum OpenWhat {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     Ping,
+    Status,
     Snapshot,
     /// The read-only summary (`[summary]`, `yard summary`): this machine
     /// with its lists and, unless `here`, each peer, its lists asked of it
@@ -342,6 +343,9 @@ pub struct Reply {
     /// What `rh_call` or `peer_rh_call` asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rh: Option<serde_json::Value>,
+    /// What `status` asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregate: Option<crate::model::Aggregate>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -446,20 +450,45 @@ pub struct RunEnd {
 
 pub use crate::transport::{connect, Stream};
 
-/// Sends one request and waits for its reply.
-pub fn request(req: &Request) -> Result<Reply> {
-    let mut s = connect()?;
+/// Sends one request on an already-connected stream and waits for its reply.
+pub fn request_on(mut s: Stream, req: &Request) -> Result<Reply> {
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut line = serde_json::to_string(req)?;
     line.push('\n');
     s.write_all(line.as_bytes())?;
-    let mut r = BufReader::new(s);
+    let mut r = BufReader::with_capacity(64 * 1024, s);
     let mut buf = String::new();
     r.read_line(&mut buf)?;
     if buf.is_empty() {
         return Err(anyhow!("the daemon closed the connection without replying"));
     }
     Ok(serde_json::from_str(&buf)?)
+}
+
+/// Sends one request and waits for its reply.
+pub fn request(req: &Request) -> Result<Reply> {
+    request_on(connect()?, req)
+}
+
+/// Event iterator that reuses one line buffer across snapshots.
+struct EventIter {
+    reader: BufReader<Stream>,
+    buf: String,
+}
+
+impl Iterator for EventIter {
+    type Item = Result<Event>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.buf.clear();
+        match self.reader.read_line(&mut self.buf) {
+            Ok(0) => None,
+            Ok(_) => {
+                let line = self.buf.trim_end_matches(['\r', '\n']);
+                Some(Ok(Event::decode(line)))
+            }
+            Err(e) => Some(Err(e.into())),
+        }
+    }
 }
 
 /// Opens a subscription and returns a reader of events. An error is the
@@ -469,8 +498,7 @@ pub fn subscribe(kind: SubKind) -> Result<impl Iterator<Item = Result<Event>>> {
     let mut line = serde_json::to_string(&Request::Subscribe { kind })?;
     line.push('\n');
     s.write_all(line.as_bytes())?;
-    let r = BufReader::new(s);
-    Ok(r.lines().map(|l| Ok(Event::decode(&l?))))
+    Ok(EventIter { reader: BufReader::with_capacity(64 * 1024, s), buf: String::new() })
 }
 
 /// Opens a subscription and returns the raw lines (the bar stream is plain
@@ -480,7 +508,7 @@ pub fn subscribe_raw(kind: SubKind) -> Result<impl Iterator<Item = std::io::Resu
     let mut line = serde_json::to_string(&Request::Subscribe { kind })?;
     line.push('\n');
     s.write_all(line.as_bytes())?;
-    Ok(BufReader::new(s).lines())
+    Ok(BufReader::with_capacity(64 * 1024, s).lines())
 }
 
 #[cfg(test)]
