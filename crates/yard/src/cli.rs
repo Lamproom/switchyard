@@ -55,8 +55,14 @@ fn ensure_daemon() -> Result<()> {
 }
 
 fn send(req: Request) -> Result<Reply> {
-    ensure_daemon()?;
-    let r = request(&req)?;
+    let stream = match yard_core::protocol::connect() {
+        Ok(s) => s,
+        Err(_) => {
+            ensure_daemon()?;
+            yard_core::protocol::connect()?
+        }
+    };
+    let r = yard_core::protocol::request_on(stream, &req)?;
     static TOLD: std::sync::Once = std::sync::Once::new();
     if let Some(m) = yard_core::protocol::mismatch(r.version.unwrap_or(0), "yard") {
         TOLD.call_once(|| eprintln!("yard: {m}"));
@@ -232,11 +238,12 @@ fn confirmed(id: &str, run: &RunArgs, given: Option<String>, what: &str) -> Resu
         if c != id {
             bail!("--confirm {c} does not name {id}: nothing ran");
         }
+        return Ok(Some(given));
     }
     let snap = snapshot()?;
     let Some(v) = snap.tasks.iter().find(|t| t.id == id) else { return Ok(Some(given)) };
     let guard = yard_core::status::confirm_for(v, run);
-    if guard == Confirm::None || given.is_some() {
+    if guard == Confirm::None {
         return Ok(Some(given));
     }
     if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
@@ -461,7 +468,8 @@ fn exec_follow(ask: &Request) -> i32 {
     let mut run: Option<u64> = None;
     let mut heard: Option<std::sync::mpsc::Receiver<Heard>> = None;
     let mut lost_at: Option<Instant> = None;
-    let mut out = std::io::stdout();
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout());
+    let mut err = std::io::BufWriter::with_capacity(16 * 1024, std::io::stderr());
     let mut log: Option<(PathBuf, u64)> = None;
     let mut aside = false;
     let mut said = String::new();
@@ -547,8 +555,9 @@ fn exec_follow(ask: &Request) -> i32 {
                         let live = PathBuf::from(&v.log);
                         (if live.exists() { live } else { PathBuf::from(end.log.clone().unwrap_or_default()) }, 0)
                     });
-                    copy_new(&path, pos, &mut out, &mut std::io::stderr(), &mut aside, true);
+                    copy_new(&path, pos, &mut out, &mut err, &mut aside, true);
                     let _ = out.flush();
+                    let _ = err.flush();
                     return match end.outcome {
                         yard_core::model::Outcome::Ok => 0,
                         yard_core::model::Outcome::Stopped | yard_core::model::Outcome::Missed => {
@@ -581,7 +590,7 @@ fn exec_follow(ask: &Request) -> i32 {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         if let Some((path, pos)) = log.as_mut() {
-            *pos = copy_new(path, *pos, &mut out, &mut std::io::stderr(), &mut aside, false);
+            *pos = copy_new(path, *pos, &mut out, &mut err, &mut aside, false);
         }
     }
 }
@@ -609,23 +618,28 @@ fn stop_run(run: u64) -> bool {
 /// image =====`) and how its output came back (`===== output =====`) into the
 /// same log: those sections go to `err`, so stdout stays the command's.
 fn copy_new(path: &Path, pos: u64, out: &mut impl Write, err: &mut impl Write, aside: &mut bool, last: bool) -> u64 {
+    let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else { return pos };
+    if len == pos {
+        return pos;
+    }
     let Ok(mut f) = std::fs::File::open(path) else { return pos };
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let len = f.metadata().map(|m| m.len()).unwrap_or(len);
     // A log that shrank was started over.
     let from = if len < pos { 0 } else { pos };
     if len == from || f.seek(SeekFrom::Start(from)).is_err() {
         return from;
     }
-    let mut buf = vec![];
+    let mut buf = Vec::with_capacity((len - from) as usize);
     let _ = f.read_to_end(&mut buf);
     let take = if last { buf.len() } else { buf.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0) };
     for line in buf[..take].split_inclusive(|b| *b == b'\n') {
-        let text = String::from_utf8_lossy(line);
-        let t = text.trim_end();
-        if PLACE_SECTIONS.contains(&t) {
-            *aside = true;
-        } else if t.starts_with("===== ") && t.ends_with(" =====") {
-            *aside = false;
+        if line.starts_with(b"===== ") {
+            let trimmed = trim_end_ascii(line);
+            if PLACE_SECTIONS.iter().any(|s| s.as_bytes() == trimmed) {
+                *aside = true;
+            } else if trimmed.ends_with(b" =====") {
+                *aside = false;
+            }
         }
         if *aside {
             let _ = err.write_all(line);
@@ -638,6 +652,17 @@ fn copy_new(path: &Path, pos: u64, out: &mut impl Write, err: &mut impl Write, a
     from + take as u64
 }
 
+fn trim_end_ascii(mut line: &[u8]) -> &[u8] {
+    while let Some(b) = line.last() {
+        if matches!(b, b'\n' | b'\r' | b' ' | b'\t') {
+            line = &line[..line.len() - 1];
+        } else {
+            break;
+        }
+    }
+    line
+}
+
 /// The markers of a run on a place that are not its command's output.
 const PLACE_SECTIONS: [&str; 3] = ["===== sync =====", "===== image =====", "===== output ====="];
 
@@ -645,16 +670,14 @@ const PLACE_SECTIONS: [&str; 3] = ["===== sync =====", "===== image =====", "===
 /// whole line when it is one, or the end of a line it was written onto (a
 /// command whose output had no final newline).
 fn without_marker(line: &[u8]) -> &[u8] {
-    let text = String::from_utf8_lossy(line);
-    if !text.trim_end().ends_with(" =====") {
+    let trimmed = trim_end_ascii(line);
+    if !trimmed.ends_with(b" =====") {
         return line;
     }
-    for p in ["===== switchyard · ", "===== step ", "===== exit ", "===== build ok · "] {
-        if let Some(i) = text.find(p) {
-            // Byte offsets match while the line is valid UTF-8; otherwise keep it whole.
-            if text.len() == line.len() {
-                return &line[..i];
-            }
+    const PREFIXES: &[&[u8]] = &["===== switchyard · ".as_bytes(), b"===== step ", b"===== exit ", "===== build ok · ".as_bytes()];
+    for p in PREFIXES {
+        if let Some(i) = line.windows(p.len()).position(|w| w == *p) {
+            return &line[..i];
         }
     }
     line
@@ -883,18 +906,22 @@ pub fn where_(rest: &[String]) -> Result<i32> {
     let snap = snapshot()?;
     let mut rows = where_rows(&snap.tasks);
     // Counted fresh here: the daemon reads git only while the board is open.
-    for r in &mut rows {
-        let dir = Path::new(&r.dir);
-        if let Some(h) = sys::short_sha(dir, "HEAD") {
-            r.head = h;
+    std::thread::scope(|s| {
+        for r in &mut rows {
+            s.spawn(move || {
+                let dir = Path::new(&r.dir);
+                if let Some(h) = sys::git_head_fast(dir).map(|g| g.sha).or_else(|| sys::short_sha(dir, "HEAD")) {
+                    r.head = h;
+                }
+                for t in &mut r.targets {
+                    if let Some(sha) = &t.view.sha {
+                        t.view.behind = sys::commits_since(dir, sha);
+                        t.state = t.view.state();
+                    }
+                }
+            });
         }
-        for t in &mut r.targets {
-            if let Some(sha) = &t.view.sha {
-                t.view.behind = sys::commits_since(dir, sha);
-                t.state = t.view.state();
-            }
-        }
-    }
+    });
     if rest.iter().any(|a| a == "--json") {
         println!("{}", serde_json::to_string_pretty(&rows)?);
         return Ok(0);
@@ -977,10 +1004,64 @@ pub fn approve(rest: &[String]) -> Result<i32> {
 }
 
 pub fn status() -> Result<i32> {
-    let snap = snapshot()?;
-    let a = &snap.aggregate;
+    let a = match send(Request::Status) {
+        Ok(r) if r.aggregate.is_some() => r.aggregate.unwrap(),
+        _ => snapshot()?.aggregate,
+    };
     println!("{}: {}", a.class(), a.tooltip().replace('\n', "; "));
     Ok(0)
+}
+
+fn read_tail_lines(path: &Path, n: usize) -> std::io::Result<(Vec<u8>, u64)> {
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    if n == 0 || len == 0 {
+        return Ok((Vec::new(), len));
+    }
+    const BLOCK: u64 = 64 * 1024;
+    let mut pos = len;
+    let mut newlines = 0usize;
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut skip_trailing_nl = true;
+    while pos > 0 {
+        let start = pos.saturating_sub(BLOCK);
+        let to_read = (pos - start) as usize;
+        f.seek(SeekFrom::Start(start))?;
+        let mut buf = vec![0u8; to_read];
+        f.read_exact(&mut buf)?;
+        let scan_end = if skip_trailing_nl && buf.ends_with(b"\n") {
+            skip_trailing_nl = false;
+            buf.len() - 1
+        } else {
+            skip_trailing_nl = false;
+            buf.len()
+        };
+        let mut found = None;
+        for i in (0..scan_end).rev() {
+            if buf[i] == b'\n' {
+                newlines += 1;
+                if newlines == n {
+                    found = Some(i + 1);
+                    break;
+                }
+            }
+        }
+        if let Some(off) = found {
+            let mut out = Vec::with_capacity((len - (start + off as u64)) as usize);
+            out.extend_from_slice(&buf[off..]);
+            for c in chunks.into_iter().rev() {
+                out.extend_from_slice(&c);
+            }
+            return Ok((out, len));
+        }
+        chunks.push(buf);
+        pos = start;
+    }
+    let mut out = Vec::with_capacity(len as usize);
+    for c in chunks.into_iter().rev() {
+        out.extend_from_slice(&c);
+    }
+    Ok((out, len))
 }
 
 pub fn log(rest: &[String]) -> Result<i32> {
@@ -1002,23 +1083,42 @@ pub fn log(rest: &[String]) -> Result<i32> {
     }
     let t = snap.tasks.iter().find(|t| t.id == id).ok_or_else(|| anyhow!("no task named \"{id}\""))?;
     let path = PathBuf::from(&t.log);
-    let mut f = std::fs::File::open(&path).map_err(|_| anyhow!("{} has no log yet ({})", t.label, paths::tilde(&path)))?;
-    // Bytes, not text: a build may print anything.
-    let mut bytes = Vec::new();
-    f.read_to_end(&mut bytes)?;
     let mut out = std::io::stdout().lock();
-    out.write_all(last_lines(&bytes, n))?;
-    if !follow && !bytes.is_empty() && !bytes.ends_with(b"\n") {
-        out.write_all(b"\n")?;
-    }
-    out.flush()?;
-    if !follow {
-        return Ok(0);
-    }
-    let mut pos = f.stream_position()?;
+    let (mut f, mut pos) = match n {
+        Some(n) => {
+            let (tail, len) = read_tail_lines(&path, n).map_err(|_| anyhow!("{} has no log yet ({})", t.label, paths::tilde(&path)))?;
+            out.write_all(&tail)?;
+            if !follow && !tail.is_empty() && !tail.ends_with(b"\n") {
+                out.write_all(b"\n")?;
+            }
+            out.flush()?;
+            if !follow {
+                return Ok(0);
+            }
+            (std::fs::File::open(&path)?, len)
+        }
+        None => {
+            let mut f = std::fs::File::open(&path).map_err(|_| anyhow!("{} has no log yet ({})", t.label, paths::tilde(&path)))?;
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes)?;
+            out.write_all(&bytes)?;
+            if !follow && !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                out.write_all(b"\n")?;
+            }
+            out.flush()?;
+            if !follow {
+                return Ok(0);
+            }
+            let pos = f.stream_position()?;
+            (f, pos)
+        }
+    };
     loop {
         std::thread::sleep(Duration::from_millis(400));
         let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if len == pos {
+            continue;
+        }
         if len < pos {
             // A new run rotated the log.
             f = std::fs::File::open(&path)?;
@@ -1026,7 +1126,7 @@ pub fn log(rest: &[String]) -> Result<i32> {
             writeln!(out, "----- new run -----")?;
         }
         f.seek(SeekFrom::Start(pos))?;
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity((len - pos) as usize);
         f.read_to_end(&mut buf)?;
         pos += buf.len() as u64;
         out.write_all(&buf)?;
@@ -1069,13 +1169,20 @@ fn peer_log(id: &str, follow: bool, n: Option<usize>) -> Result<i32> {
 /// The last `n` lines of a log (all of it without `n`), as they are.
 fn last_lines(bytes: &[u8], n: Option<usize>) -> &[u8] {
     let Some(n) = n else { return bytes };
-    let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-    let breaks: Vec<usize> = body.iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| i + 1).collect();
-    match breaks.len() + 1 {
-        _ if n == 0 => &bytes[bytes.len()..],
-        have if have <= n => bytes,
-        have => &bytes[breaks[have - n - 1]..],
+    if n == 0 {
+        return &bytes[bytes.len()..];
     }
+    let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let mut seen = 0usize;
+    for i in (0..body.len()).rev() {
+        if body[i] == b'\n' {
+            seen += 1;
+            if seen == n {
+                return &bytes[i + 1..];
+            }
+        }
+    }
+    bytes
 }
 
 /// The waybar module. Reconnects forever, so the bar never shows a dead module.

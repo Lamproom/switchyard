@@ -21,12 +21,13 @@ pub use peers::link_command;
 pub use places::ExecFrom;
 use places::{Pick, PlaceState, Room};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use yard_core::config::{Config, TimerConfig, HERE};
 use yard_core::errors::{failing_section, find_first_error, ErrorHit};
@@ -70,7 +71,7 @@ const CONFIG_POLL: Duration = Duration::from_secs(3);
 const IDLE_MAX_SLEEP: Duration = Duration::from_secs(60);
 const BATTERY_EVERY: Duration = Duration::from_secs(60);
 const HISTORY_SAVE_DELAY: Duration = Duration::from_secs(10);
-const WORKER_THREADS: usize = 3;
+const WORKER_THREADS: usize = 6;
 
 const INSPECTION_OFF: &str = "Inspection is off. Add an [inspection] table with roots to config.toml.";
 
@@ -97,7 +98,9 @@ impl WorkerPool {
                     guard.recv()
                 };
                 match job {
-                    Ok(job) => job(),
+                    Ok(job) => {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
                     Err(_) => break,
                 }
             });
@@ -168,20 +171,145 @@ enum Msg {
     Wake,
 }
 
-/// A watched timer's run that finished.
+/// A watched timer's run that finished (log written and archived off-thread).
 struct TimerRun {
     timer: TimerConfig,
     state: TimerState,
     outcome: Outcome,
     message: String,
     exited: f64,
-    journal: String,
+    error: Option<ErrorHit>,
+    archived_log: Option<String>,
+}
+
+struct SubInner {
+    latest: Option<Arc<Vec<u8>>>,
+    control: VecDeque<(Arc<Vec<u8>>, Option<SyncSender<bool>>)>,
+    closed: bool,
+}
+
+struct SubSlot {
+    inner: Mutex<SubInner>,
+    cv: Condvar,
+    dead: AtomicBool,
+}
+
+impl SubSlot {
+    fn new() -> Arc<SubSlot> {
+        Arc::new(SubSlot {
+            inner: Mutex::new(SubInner { latest: None, control: VecDeque::new(), closed: false }),
+            cv: Condvar::new(),
+            dead: AtomicBool::new(false),
+        })
+    }
+
+    fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+    }
+
+    fn push_latest(&self, frame: Arc<Vec<u8>>) -> bool {
+        if self.is_dead() {
+            return false;
+        }
+        let Ok(mut g) = self.inner.lock() else { return false };
+        if g.closed {
+            return false;
+        }
+        g.latest = Some(frame);
+        self.cv.notify_one();
+        true
+    }
+
+    fn close(&self) {
+        self.dead.store(true, Ordering::Release);
+        if let Ok(mut g) = self.inner.lock() {
+            g.closed = true;
+            g.latest = None;
+            while let Some((_, a)) = g.control.pop_front() {
+                if let Some(tx) = a {
+                    let _ = tx.send(false);
+                }
+            }
+        }
+        self.cv.notify_all();
+    }
+
+    fn push_control(&self, frame: Arc<Vec<u8>>, ack: Option<SyncSender<bool>>) -> bool {
+        if self.is_dead() {
+            if let Some(tx) = ack {
+                let _ = tx.send(false);
+            }
+            return false;
+        }
+        let Ok(mut g) = self.inner.lock() else {
+            if let Some(tx) = ack {
+                let _ = tx.send(false);
+            }
+            return false;
+        };
+        if g.closed {
+            if let Some(tx) = ack {
+                let _ = tx.send(false);
+            }
+            return false;
+        }
+        g.control.push_back((frame, ack));
+        self.cv.notify_one();
+        true
+    }
 }
 
 struct Sub {
     kind: SubKind,
-    stream: Stream,
+    slot: Arc<SubSlot>,
     last: Option<String>,
+}
+
+fn spawn_sub_writer(slot: Arc<SubSlot>, mut stream: Stream) {
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
+    let _ = std::thread::Builder::new().name("yard-sub".into()).spawn(move || loop {
+        enum Work {
+            Control(Arc<Vec<u8>>, Option<SyncSender<bool>>),
+            Latest(Arc<Vec<u8>>),
+        }
+        let work = {
+            let Ok(mut g) = slot.inner.lock() else { break };
+            loop {
+                if let Some((frame, ack)) = g.control.pop_front() {
+                    break Work::Control(frame, ack);
+                }
+                if let Some(frame) = g.latest.take() {
+                    break Work::Latest(frame);
+                }
+                if g.closed {
+                    return;
+                }
+                let Ok(ng) = slot.cv.wait(g) else { return };
+                g = ng;
+            }
+        };
+        let (frame, ack) = match work {
+            Work::Control(f, a) => (f, a),
+            Work::Latest(f) => (f, None),
+        };
+        let ok = stream.write_all(&frame).is_ok();
+        if let Some(tx) = ack {
+            let _ = tx.send(ok);
+        }
+        if !ok {
+            slot.dead.store(true, Ordering::Release);
+            if let Ok(mut g) = slot.inner.lock() {
+                g.closed = true;
+                g.latest = None;
+                while let Some((_, a)) = g.control.pop_front() {
+                    if let Some(tx) = a {
+                        let _ = tx.send(false);
+                    }
+                }
+            }
+            return;
+        }
+    });
 }
 
 /// A connection that follows one run.
@@ -391,7 +519,8 @@ pub struct Daemon {
     exe: PathBuf,
     shell: Vec<String>,
     cfg: Config,
-    tasks: Vec<TaskDef>,
+    tasks: Vec<Arc<TaskDef>>,
+    task_idx: HashMap<String, usize>,
     problems: Vec<Problem>,
     fp: manifest::Fingerprint,
     /// A change seen on the last look: loaded once it looks the same again, so
@@ -406,6 +535,7 @@ pub struct Daemon {
     unapproved: HashMap<String, &'static str>,
     rt: HashMap<String, TaskRt>,
     runs: BTreeMap<u64, RunRec>,
+    runs_dirty: bool,
     next_run: u64,
     queue: VecDeque<String>,
     /// The queue file is behind.
@@ -443,13 +573,17 @@ pub struct Daemon {
     shelf: Option<(Vec<ShelfItem>, Instant)>,
     ticks: u64,
     dirty: bool,
+    dirty_sample: bool,
+    snap_cache: Option<(Instant, Arc<Snapshot>, Arc<Vec<u8>>)>,
     history_rev: u64,
+    regex_cache: HashMap<String, regex::Regex>,
     base_env: BTreeMap<String, String>,
     insp: Insp,
     /// Schedules have been planned once; catch-up only happens on that pass.
     planned: bool,
     /// The wall clock and the offset from UTC at the last tick.
     clock: (f64, i32),
+    clock_checked: Instant,
     /// Watched timers from the config that are usable (valid, unique ids).
     watch: Vec<TimerConfig>,
     tstate: HashMap<String, TimerState>,
@@ -520,6 +654,9 @@ struct Insp {
     /// History per repo dir, kept across restarts in `inspection.json`.
     cache: HashMap<String, Signals>,
     cache_dirty: bool,
+    save_gen: u64,
+    saved_gen: Arc<AtomicU64>,
+    save_lock: Arc<Mutex<()>>,
     data: Option<InspectionData>,
     rev: u64,
     status_busy: bool,
@@ -527,6 +664,7 @@ struct Insp {
     history_busy: bool,
     queue: Vec<PathBuf>,
     loaded: bool,
+    last_assemble: Option<Instant>,
 }
 
 fn inspection_file() -> PathBuf {
@@ -573,7 +711,7 @@ pub fn run() -> Result<()> {
     d.begin_all();
     d.saver.save(&d.history);
     d.saver.finish();
-    d.inspect_save();
+    d.inspect_save_sync();
     d.save_runs();
     d.save_queue();
     listener.cleanup();
@@ -600,7 +738,7 @@ fn handle_conn(stream: Stream, tx: Sender<Msg>, listener: &Listener) {
                 follows |= matches!(req, Request::Follow { .. } | Request::Exec { follow: true, .. } | Request::PeerRhWatch { .. });
                 // Asks git and reads the repo's manifest, so not on the event loop.
                 let from = match &req {
-                    Request::Exec { dir, .. } => Some(Box::new(ExecFrom::of(Path::new(dir)))),
+                    Request::Exec { dir, on, .. } => Some(Box::new(ExecFrom::of(Path::new(dir), on.as_deref() == Some(HERE)))),
                     _ => None,
                 };
                 let Ok(s) = stream.try_clone() else { break };
@@ -862,9 +1000,10 @@ fn read_tail(path: &Path, max: u64) -> String {
     if len > max {
         let _ = f.seek(SeekFrom::Start(len - max));
     }
-    let mut buf = Vec::new();
+    let cap = len.min(max) as usize;
+    let mut buf = Vec::with_capacity(cap);
     let _ = f.read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).to_string()
+    String::from_utf8(buf).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 impl Daemon {
@@ -881,6 +1020,7 @@ impl Daemon {
             shell: vec![],
             cfg: Config::default(),
             tasks: vec![],
+            task_idx: HashMap::new(),
             problems: vec![],
             fp: vec![],
             settling: None,
@@ -890,6 +1030,7 @@ impl Daemon {
             unapproved: HashMap::new(),
             rt: HashMap::new(),
             runs: BTreeMap::new(),
+            runs_dirty: false,
             next_run: first_run_id(now()),
             queue: VecDeque::new(),
             queue_dirty: false,
@@ -916,11 +1057,15 @@ impl Daemon {
             shelf: None,
             ticks: 0,
             dirty: true,
+            dirty_sample: false,
+            snap_cache: None,
             history_rev: 0,
+            regex_cache: HashMap::new(),
             base_env: BTreeMap::new(),
             insp: Insp::default(),
             planned: false,
             clock: (now(), utc_offset()),
+            clock_checked: now_i,
             watch: vec![],
             tstate: HashMap::new(),
             journals: Default::default(),
@@ -1082,7 +1227,9 @@ impl Daemon {
             Msg::InspectSignals(dir, sig) => {
                 self.insp.cache.insert(dir.to_string_lossy().to_string(), sig);
                 self.insp.cache_dirty = true;
-                self.inspect_assemble();
+                if !self.insp.history_busy || self.insp.last_assemble.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
+                    self.inspect_assemble();
+                }
             }
             Msg::InspectHistoryDone => {
                 self.insp.history_busy = false;
@@ -1097,11 +1244,9 @@ impl Daemon {
                 };
                 self.dirty |= changed;
             }
-            Msg::ShotAdded(run, shot) => {
-                if crate::runlog::set_shot(run, &shot) {
-                    self.history_rev += 1;
-                    self.dirty = true;
-                }
+            Msg::ShotAdded(_run, _shot) => {
+                self.history_rev += 1;
+                self.dirty = true;
             }
             Msg::Timers(states) => {
                 self.timers_busy = false;
@@ -1169,15 +1314,62 @@ impl Daemon {
         }
     }
 
+    fn set_tasks(&mut self, tasks: Vec<TaskDef>) {
+        self.tasks = tasks.into_iter().map(Arc::new).collect();
+        self.rebuild_task_idx();
+    }
+
+    fn push_task(&mut self, def: TaskDef) {
+        let idx = self.tasks.len();
+        self.task_idx.insert(def.id.clone(), idx);
+        self.tasks.push(Arc::new(def));
+    }
+
+    fn remove_task(&mut self, id: &str) {
+        if let Some(idx) = self.task_idx.remove(id) {
+            self.tasks.swap_remove(idx);
+            if idx < self.tasks.len() {
+                let moved = self.tasks[idx].id.clone();
+                self.task_idx.insert(moved, idx);
+            }
+        }
+    }
+
+    fn rebuild_task_idx(&mut self) {
+        self.task_idx.clear();
+        self.task_idx.reserve(self.tasks.len());
+        for (i, t) in self.tasks.iter().enumerate() {
+            self.task_idx.insert(t.id.clone(), i);
+        }
+    }
+
+    fn mark_history_dirty(&mut self) {
+        self.history_dirty = true;
+        self.history_dirty_since.get_or_insert_with(Instant::now);
+    }
+
+    fn cached_regex(&mut self, pattern: &str) -> Option<regex::Regex> {
+        if let Some(re) = self.regex_cache.get(pattern) {
+            return Some(re.clone());
+        }
+        let re = regex::Regex::new(pattern).ok()?;
+        self.regex_cache.insert(pattern.to_string(), re.clone());
+        Some(re)
+    }
+
     fn reload(&mut self) {
         let (cfg, cfg_problems, known) = Config::load_good(&mut self.good);
         self.settling = None;
         self.fp = manifest::fingerprint(&cfg);
         let inspection_changed = self.cfg.inspection != cfg.inspection;
         self.cfg = cfg;
+        self.regex_cache.clear();
         if inspection_changed {
             let cache = std::mem::take(&mut self.insp.cache);
-            self.insp = Insp { cache, ..Default::default() };
+            let save_gen = self.insp.save_gen;
+            let saved_gen = self.insp.saved_gen.clone();
+            let save_lock = self.insp.save_lock.clone();
+            self.insp = Insp { cache, save_gen, saved_gen, save_lock, ..Default::default() };
             self.insp.loaded = !self.insp.cache.is_empty();
         }
         let found = manifest::discover(&self.cfg, &mut self.good);
@@ -1187,14 +1379,15 @@ impl Daemon {
             save_json(&good_file(), &self.good);
         }
         let mut tasks = found.tasks;
+        let present: HashSet<String> = tasks.iter().map(|n| n.id.clone()).collect();
         // A task that disappears while it runs stays until it finishes.
         for t in &self.tasks {
             let active = self.rt.get(&t.id).is_some_and(|r| r.phase.active());
-            if active && !tasks.iter().any(|n| n.id == t.id) {
-                tasks.push(t.clone());
+            if active && !present.contains(&t.id) {
+                tasks.push((**t).clone());
             }
         }
-        self.tasks = tasks;
+        self.set_tasks(tasks);
         self.problems = cfg_problems;
         self.problems.extend(found.problems);
         if let Some(i) = &self.cfg.inspection {
@@ -1208,13 +1401,13 @@ impl Daemon {
         self.reload_roundhouse();
         self.reload_peers();
         // A new tile starts as the last one of its name was left: red, if so.
-        let ids: Vec<String> = self.tasks.iter().map(|t| t.id.clone()).chain(self.watch.iter().map(|w| w.id())).collect();
+        let watched: HashSet<String> = self.watch.iter().map(|w| w.id()).collect();
+        let ids: HashSet<String> = self.tasks.iter().map(|t| t.id.clone()).chain(watched.iter().cloned()).collect();
         for id in &ids {
             if !self.rt.contains_key(id) {
                 self.rest(id);
             }
         }
-        let watched: Vec<String> = self.watch.iter().map(|w| w.id()).collect();
         self.tstate.retain(|k, _| watched.contains(k));
         self.timers_at = None;
         self.rt.retain(|k, _| ids.contains(k));
@@ -1223,7 +1416,7 @@ impl Daemon {
         // No config file says nothing about which repos there are (one is being
         // put back, say), so it does not end the first start.
         if known && (!self.approvals.upgrading() || paths::config_file().exists()) {
-            self.approvals.take_over(&self.tasks, &found.broken, &self.cfg.shell, now());
+            self.approvals.take_over(self.tasks.iter().map(Arc::as_ref), &found.broken, &self.cfg.shell, now());
         }
         self.review();
         self.plan(!self.planned);
@@ -1240,12 +1433,12 @@ impl Daemon {
 
     /// Which schedules wait for approval.
     fn review(&mut self) {
-        let pending = |t: &TaskDef| Some((t.id.clone(), self.approvals.pending(t, &self.cfg.shell)?));
+        let pending = |t: &Arc<TaskDef>| Some((t.id.clone(), self.approvals.pending(t, &self.cfg.shell)?));
         self.unapproved = self.tasks.iter().filter_map(pending).collect();
     }
 
     fn approve(&mut self, id: &str) -> Reply {
-        let Some(def) = self.def(id).cloned() else {
+        let Some(def) = self.def_arc(id) else {
             return Reply::err(format!("no task named \"{id}\""));
         };
         if !self.unapproved.contains_key(id) {
@@ -1264,7 +1457,13 @@ impl Daemon {
     }
 
     fn def(&self, id: &str) -> Option<&TaskDef> {
-        self.tasks.iter().find(|t| t.id == id)
+        let &idx = self.task_idx.get(id)?;
+        self.tasks.get(idx).map(Arc::as_ref)
+    }
+
+    fn def_arc(&self, id: &str) -> Option<Arc<TaskDef>> {
+        let &idx = self.task_idx.get(id)?;
+        self.tasks.get(idx).cloned()
     }
 
     /// What a task's durations, CPU use and last result are kept under.
@@ -1347,7 +1546,11 @@ impl Daemon {
         }
         let reply = match req {
             Request::Ping => Reply::msg(format!("switchyard {}", env!("CARGO_PKG_VERSION"))),
-            Request::Snapshot => Reply { ok: true, snapshot: Some(Box::new(self.snapshot())), ..Default::default() },
+            Request::Status => Reply { ok: true, aggregate: Some(self.bar_aggregate()), ..Default::default() },
+            Request::Snapshot => {
+                let (snap, _) = self.cached_snapshot(false);
+                Reply { ok: true, snapshot: Some(Box::new((*snap).clone())), ..Default::default() }
+            }
             Request::Summary { here } => {
                 self.answer_summary(here, stream);
                 return;
@@ -1400,16 +1603,8 @@ impl Daemon {
                 self.board_visible = visible;
                 if visible {
                     if !was {
-                        let line = serde_json::to_string(&Event::Snapshot(Box::new(self.snapshot()))).unwrap_or_default();
-                        let mut dead = vec![];
-                        for (i, s) in self.subs.iter_mut().enumerate() {
-                            if s.kind == SubKind::Board && !write_line(&mut s.stream, &line) {
-                                dead.push(i);
-                            }
-                        }
-                        for i in dead.into_iter().rev() {
-                            self.subs.remove(i);
-                        }
+                        let (_, frame) = self.cached_snapshot(false);
+                        self.subs.retain(|s| if s.kind == SubKind::Board { s.slot.push_latest(frame.clone()) } else { !s.slot.is_dead() });
                         if !self.subs.iter().any(|s| s.kind == SubKind::Board) {
                             self.board_visible = false;
                         }
@@ -1487,7 +1682,7 @@ impl Daemon {
             }
             Request::Touch { id } => {
                 self.history.record_start(&id, now());
-                self.history_dirty = true;
+                self.mark_history_dirty();
                 self.dirty = true;
                 Reply::ok()
             }
@@ -1552,12 +1747,16 @@ impl Daemon {
                     }
                     r.step = Some(StepInfo { index, total, name, attempt });
                     self.dirty = true;
+                    self.runs_dirty = true;
                     self.save_runs();
                 }
                 Reply::ok()
             }
             Request::ServeExec { job } => self.serve_exec(*job),
-            Request::ServePoll { run, offset } => self.serve_poll(run, offset),
+            Request::ServePoll { run, offset } => {
+                self.serve_poll(run, offset, stream);
+                return;
+            }
             Request::Finished { run, phase: _, code, oom, down, again } => {
                 self.finished(run, code, oom, down.map(|d| (d, again)));
                 Reply::ok()
@@ -1632,26 +1831,24 @@ impl Daemon {
         Some(RunView { run, task: id, phase: r.phase, message, log, ended: None })
     }
 
-    /// A run, also one that ended long ago.
-    fn run_view(&self, run: u64) -> Option<RunView> {
-        if let Some(v) = self.live_view(run) {
-            return Some(v);
-        }
-        let rec = crate::runlog::find(run)?;
-        Some(RunView {
-            run,
-            task: rec.task,
-            phase: Phase::Idle,
-            message: None,
-            log: rec.log.clone().unwrap_or_default(),
-            ended: Some(RunEnd { outcome: rec.outcome, code: rec.code, message: rec.message, log: rec.log }),
-        })
-    }
-
     fn follow(&mut self, run: u64, mut stream: Stream, conn: u64) {
-        let Some(view) = self.run_view(run) else {
-            let r = Reply::err(format!("no run {run}"));
-            write_reply(&mut stream, r);
+        let Some(view) = self.live_view(run) else {
+            self.workers.spawn(move || {
+                let Some(rec) = crate::runlog::find(run) else {
+                    write_reply(&mut stream, Reply::err(format!("no run {run}")));
+                    return;
+                };
+                let view = RunView {
+                    run,
+                    task: rec.task,
+                    phase: Phase::Idle,
+                    message: None,
+                    log: rec.log.clone().unwrap_or_default(),
+                    ended: Some(RunEnd { outcome: rec.outcome, code: rec.code, message: rec.message, log: rec.log }),
+                };
+                let last = serde_json::to_string(&RunEvent::Run(Box::new(view))).unwrap_or_default();
+                let _ = write_line(&mut stream, &last);
+            });
             return;
         };
         let over = view.ended.is_some();
@@ -1744,40 +1941,61 @@ impl Daemon {
     }
 
     fn subscribe(&mut self, kind: SubKind, stream: Stream) {
-        let mut sub = Sub { kind, stream, last: None };
-        let ok = match kind {
+        let slot = SubSlot::new();
+        let mut sub = Sub { kind, slot: slot.clone(), last: None };
+        let initial = match kind {
             SubKind::Bar => {
                 let line = self.bar_line_from(&self.bar_aggregate());
                 sub.last = Some(line.clone());
-                write_line(&mut sub.stream, &line)
+                let mut bytes = line.into_bytes();
+                bytes.push(b'\n');
+                Arc::new(bytes)
             }
-            _ => {
-                let ev = Event::Snapshot(Box::new(self.snapshot()));
-                write_line(&mut sub.stream, &serde_json::to_string(&ev).unwrap_or_default())
-            }
+            _ => self.cached_snapshot(false).1,
         };
-        if !ok {
-            return;
-        }
+        let (ack_tx, ack_rx) = sync_channel(1);
+        slot.push_control(initial, Some(ack_tx));
+        let mut pending = None;
         if kind == SubKind::Board {
             if let Some((ev, at)) = self.pending_board.take() {
                 if at.elapsed() < Duration::from_secs(10) {
-                    write_line(&mut sub.stream, &serde_json::to_string(&ev).unwrap_or_default());
+                    let mut bytes = serde_json::to_vec(&ev).unwrap_or_default();
+                    bytes.push(b'\n');
+                    slot.push_control(Arc::new(bytes), None);
+                    pending = Some((ev, at));
                 }
             }
         }
-        self.subs.push(sub);
+        spawn_sub_writer(slot.clone(), stream);
+        if ack_rx.recv_timeout(Duration::from_millis(1600)).unwrap_or(false) {
+            self.subs.push(sub);
+        } else {
+            slot.close();
+            if self.pending_board.is_none() {
+                self.pending_board = pending;
+            }
+        }
     }
 
     fn board_event(&mut self, ev: Event) -> Reply {
-        let line = serde_json::to_string(&ev).unwrap_or_default();
+        let mut bytes = serde_json::to_vec(&ev).unwrap_or_default();
+        bytes.push(b'\n');
+        let frame = Arc::new(bytes);
+        let mut rxs = vec![];
+        for s in self.subs.iter().filter(|s| s.kind == SubKind::Board) {
+            let (tx, rx) = sync_channel(1);
+            if s.slot.push_control(frame.clone(), Some(tx)) {
+                rxs.push(rx);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(1600);
         let mut delivered = false;
-        for s in self.subs.iter_mut().filter(|s| s.kind == SubKind::Board) {
-            if write_line(&mut s.stream, &line) {
+        for rx in rxs {
+            if rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or(false) {
                 delivered = true;
             }
         }
-        self.subs.retain(|s| s.kind != SubKind::Board || s.stream.peer_addr().is_ok());
+        self.subs.retain(|s| !s.slot.is_dead());
         if !self.subs.iter().any(|s| s.kind == SubKind::Board) {
             self.board_visible = false;
         }
@@ -1877,6 +2095,10 @@ impl Daemon {
     /// Leaving the queue or taking a booking back undoes nothing.
     fn stop_guard(&self, id: &str) -> Confirm {
         let (Some(def), Some(r)) = (self.def(id), self.rt.get(id)) else { return Confirm::None };
+        Self::stop_guard_of(def, r)
+    }
+
+    fn stop_guard_of(def: &TaskDef, r: &TaskRt) -> Confirm {
         if !matches!(r.phase, Phase::Building | Phase::Running) {
             return Confirm::None;
         }
@@ -1890,7 +2112,7 @@ impl Daemon {
         if self.watch.iter().any(|w| w.id() == id) {
             return self.control_timer(id, "start");
         }
-        let Some(def) = self.def(id).cloned() else {
+        let Some(def) = self.def_arc(id) else {
             return Reply::err(format!("no task named \"{id}\""));
         };
         if let Some(v) = &p.variant {
@@ -1910,6 +2132,7 @@ impl Daemon {
                 if let Some(rec) = run.and_then(|r| self.runs.get_mut(&r)) {
                     rec.stopping = true;
                     rec.restart = Some(p);
+                    self.runs_dirty = true;
                     if rec.starting.is_none() {
                         let h = rec.handle.clone();
                         self.sup.stop(&h);
@@ -1953,7 +2176,7 @@ impl Daemon {
     /// Books a one-off run. It starts at `at` like a click would, or as soon
     /// as the daemon is back if it was down then: someone asked for it.
     fn run_at(&mut self, id: &str, l: Later) -> Reply {
-        let Some(def) = self.def(id).cloned() else {
+        let Some(def) = self.def_arc(id) else {
             return Reply::err(format!("no task named \"{id}\""));
         };
         if let Some(v) = &l.variant {
@@ -1996,15 +2219,16 @@ impl Daemon {
         self.waits.clear();
         let mut held: std::collections::HashSet<String> = Default::default();
         let mut waiting: Option<String> = None;
+        let mut mem_cache: Option<sys::MemInfo> = None;
         let mut i = 0;
         while i < self.queue.len() {
             let id = self.queue[i].clone();
-            let Some(def) = self.def(&id).cloned() else {
+            let Some(&def_idx) = self.task_idx.get(&id) else {
                 self.queue.remove(i);
                 self.queue_dirty = true;
                 continue;
             };
-            let lanes = def.place.as_ref().map(|p| p.lanes.clone()).unwrap_or_else(|| vec![HERE.to_string()]);
+            let lanes = self.tasks[def_idx].place.as_ref().map(|p| p.lanes.clone()).unwrap_or_else(|| vec![HERE.to_string()]);
             // Its caller is gone; it comes back or the run is dropped shortly.
             if self.rt.get(&id).and_then(|r| r.pending.as_ref()?.run).is_some_and(|run| self.lost.contains_key(&run)) {
                 held.extend(lanes);
@@ -2014,8 +2238,14 @@ impl Daemon {
             // A quick job passes the lanes held for jobs ahead: it is done
             // long before they would have been.
             let pass = Default::default();
-            let ahead = if self.is_quick(&def) { &pass } else { &held };
-            match self.pick_lane(&def, &lanes, ahead) {
+            let quick = self.is_quick(&self.tasks[def_idx]);
+            let ahead = if quick { &pass } else { &held };
+            // Borrow TaskDef via Arc while picking a lane without deep-cloning it.
+            let pick = {
+                let def = self.tasks[def_idx].clone();
+                self.pick_lane(&def, &lanes, ahead, &mut mem_cache)
+            };
+            match pick {
                 Pick::Go(lane, note) => {
                     self.queue.remove(i);
                     self.queue_dirty = true;
@@ -2023,11 +2253,13 @@ impl Daemon {
                     if lane == HERE {
                         self.mainline.push(id.clone());
                         p.place = None;
+                        mem_cache = None;
                     } else {
                         self.lanes.entry(lane.clone()).or_default().push(id.clone());
                         p.place = Some(lane);
                     }
                     self.rt(&id).note = note;
+                    let def = self.tasks[def_idx].clone();
                     self.start(&def, p);
                 }
                 Pick::Wait(memory, seen, hold) => {
@@ -2076,7 +2308,7 @@ impl Daemon {
 
     /// Whether here has room for `head` now: the line's sharing rules and the
     /// free-memory check.
-    fn here_room(&self, head: &TaskDef) -> Room {
+    fn here_room(&self, head: &TaskDef, mem: sys::MemInfo) -> Room {
         let mut min_free = self.cfg.mainline.min_free_bytes();
         if !self.mainline.is_empty() {
             if !self.can_share(&head.id) {
@@ -2085,7 +2317,6 @@ impl Daemon {
             let running: Vec<(u64, u64)> = self.mainline.iter().map(|id| self.line_mem(id)).collect();
             min_free = share_needs(min_free, self.mem_ask(head).0, &running);
         }
-        let mem = sys::meminfo();
         if mem.available < min_free {
             if !self.mainline.is_empty() {
                 // Sharing is a bonus: wait for the line as usual.
@@ -2191,7 +2422,7 @@ impl Daemon {
                 self.history.record_param(&def.id, &pd.name, v, at, pd.history);
             }
         }
-        self.history_dirty = true;
+        self.mark_history_dirty();
 
         // Fresh log: keep the previous run as .1. A run that could not reach
         // its place goes on in the log it has.
@@ -2323,10 +2554,9 @@ impl Daemon {
         // changes the board last read will do.
         let exact = def.target.is_some();
         let known = self.git.get(&def.dir).map(|g| g.dirty).unwrap_or(0);
-        // For `yard exec` without a target, reuse the commit already read in
-        // `ExecFrom::of` (or `.git/HEAD` in-process) so launch skips a second
-        // `git` spawn and thread round-trip.
-        if !exact && def.origin == manifest::Origin::Exec {
+        // For any task without a target, read `.git/HEAD` in-process before
+        // falling back to spawning a `git` thread.
+        if !exact {
             let resolved = p.exec_head.or_else(|| sys::git_head_fast(&def.dir).map(Some));
             if let Some(git) = resolved {
                 let git = git.map(|g| GitRef { dirty: known, ..g });
@@ -2356,8 +2586,10 @@ impl Daemon {
         }
         let Some(mut rec) = self.runs.remove(&run) else { return false };
         rec.starting = None;
-        self.queue_dirty = true;
-        let Some(def) = self.def(&rec.task).cloned() else {
+        if rec.heavy {
+            self.queue_dirty = true;
+        }
+        let Some(def) = self.def_arc(&rec.task) else {
             self.release_mainline(&rec.task);
             self.cleanup_run(run);
             return false;
@@ -2541,6 +2773,7 @@ impl Daemon {
                 let run = self.rt(id).run;
                 if let Some(rec) = run.and_then(|r| self.runs.get_mut(&r)) {
                     rec.stopping = true;
+                    self.runs_dirty = true;
                     let called_off = rec.restart.take().and_then(|p| p.booked);
                     if rec.starting.is_none() && rec.place.is_some() {
                         // Its runner stops the container and still brings the
@@ -2607,7 +2840,7 @@ impl Daemon {
     fn drop_exec(&mut self, id: &str) {
         let done = self.def(id).is_some_and(|d| d.origin == manifest::Origin::Exec) && !self.rt.get(id).is_some_and(|r| r.phase.active());
         if done {
-            self.tasks.retain(|t| t.id != id);
+            self.remove_task(id);
             self.rt.remove(id);
         }
     }
@@ -2615,7 +2848,7 @@ impl Daemon {
     /// `yard exec`: `argv` as a heavy task of its own on the main line.
     fn exec(&mut self, req: Request, from: Option<ExecFrom>) -> Reply {
         let Request::Exec { dir, argv, env, mem, follow: followed, on } = req else { return Reply::err("not an exec") };
-        let from = from.unwrap_or_else(|| ExecFrom::of(Path::new(&dir)));
+        let from = from.unwrap_or_else(|| ExecFrom::of(Path::new(&dir), on.as_deref() == Some(HERE)));
         if argv.is_empty() {
             return Reply::err("nothing to run");
         }
@@ -2653,13 +2886,13 @@ impl Daemon {
         }
         let exec_head = if from.root.is_none() { Some(None) } else { from.head.map(Some) };
         let repo = from.repo;
-        let taken = |id: &str| self.tasks.iter().any(|t| t.id == id) || self.rt.get(id).is_some_and(|r| r.phase.active());
+        let taken = |id: &str| self.def(id).is_some() || self.rt.get(id).is_some_and(|r| r.phase.active());
         let copy = (1..).find(|n| !taken(&manifest::exec_id(&argv, &repo, *n))).unwrap_or(1);
         let run = self.take_run_id();
         let mut def = manifest::exec_def(manifest::Exec { dir, argv, repo, copy, run, mem, env }, &self.cfg.log_dir());
         def.place = place;
         let id = def.id.clone();
-        self.tasks.push(def);
+        self.push_task(def);
         self.rt.insert(id.clone(), TaskRt { since: now(), ..Default::default() });
         let r = self.request_run(&id, Pending { run: Some(run), followed, exec_head, ..Default::default() });
         // A start that failed at once (no such directory, no unit) leaves nothing running.
@@ -2680,7 +2913,7 @@ impl Daemon {
 
     fn end_build(&mut self, mut rec: RunRec, code: i32, oom: bool) {
         self.release_mainline(&rec.task);
-        let Some(def) = self.def(&rec.task).cloned() else {
+        let Some(def) = self.def_arc(&rec.task) else {
             self.cleanup_run(rec.id);
             return;
         };
@@ -2707,7 +2940,7 @@ impl Daemon {
                     m.launch_started = Some(now());
                 }
             }
-            self.history_dirty = true;
+            self.mark_history_dirty();
             if rec.run_cmd.is_some() {
                 rec.phase = RunPhase::Launch;
                 rec.build_secs = secs;
@@ -2731,7 +2964,7 @@ impl Daemon {
 
     fn end_launch(&mut self, mut rec: RunRec, code: i32, oom: bool) {
         self.cleanup_run(rec.id);
-        let Some(def) = self.def(&rec.task).cloned() else { return };
+        let Some(def) = self.def_arc(&rec.task) else { return };
         let secs = now() - rec.started;
         if rec.stopping {
             self.stopped(&def, rec.restart.take());
@@ -2749,8 +2982,8 @@ impl Daemon {
         self.rest(&def.id);
         self.keep_booking(&def.id);
         self.history.task(def.stats_id()).last = Some(LastRun { outcome: Outcome::Stopped, at: now(), duration: 0.0, message: None });
-        self.history_dirty = true;
-        self.write_record(&def.id, Outcome::Stopped, 0, None, None);
+        self.mark_history_dirty();
+        self.write_record(&def.id, Outcome::Stopped, 0, None, None, None);
         if let Some(p) = restart {
             let id = def.id.clone();
             let _ = self.request_run(&id, p);
@@ -2769,8 +3002,8 @@ impl Daemon {
         }
         self.settle(&def.id);
         self.history.task(def.stats_id()).last = Some(LastRun { outcome: Outcome::Ok, at: now(), duration: secs, message: None });
-        self.history_dirty = true;
-        self.write_record(&def.id, Outcome::Ok, 0, None, None);
+        self.mark_history_dirty();
+        self.write_record(&def.id, Outcome::Ok, 0, None, None, None);
         let notify = match def.notify {
             NotifyMode::Always => true,
             NotifyMode::Auto => build_only && secs >= 20.0 && !scheduled,
@@ -2798,9 +3031,9 @@ impl Daemon {
         let stats = self.stats_of(id);
         self.history.task(&stats).last =
             Some(LastRun { outcome: Outcome::Failed, at: now(), duration: 0.0, message: Some(message.clone()) });
-        self.history_dirty = true;
+        self.mark_history_dirty();
         self.dirty = true;
-        self.write_record(id, Outcome::Failed, -1, Some(message.clone()), None);
+        self.write_record(id, Outcome::Failed, -1, Some(message.clone()), None, None);
         if notify {
             sys::notify(&format!("{label} failed"), &message, "critical");
         }
@@ -2811,7 +3044,7 @@ impl Daemon {
         let text = read_tail(&def.log, 4 * 1024 * 1024);
         let lines: Vec<&str> = text.lines().collect();
         let (offset, section) = failing_section(&lines, if build { step } else { None });
-        let custom = def.error_regex.as_ref().and_then(|r| regex::Regex::new(r).ok());
+        let custom = def.error_regex.as_deref().and_then(|r| self.cached_regex(r));
         let mut hit = find_first_error(section, &def.errors, custom.as_ref());
         if let Some(h) = hit.as_mut() {
             h.index += offset;
@@ -2860,7 +3093,7 @@ impl Daemon {
         // asks for more (`history::learn_mem`).
         let message = if oom {
             self.history.record_kill(def.stats_id(), cap_bytes);
-            self.history_dirty = true;
+            self.mark_history_dirty();
             match self.mem_ask(def) {
                 (next, MemFrom::Raised { .. }) => format!("{message}; its next run asks for {}", human(next)),
                 _ => message,
@@ -2883,10 +3116,10 @@ impl Daemon {
         });
         self.rt(&def.id).clear_live();
         self.light(&def.id, now(), Some(message.clone()), hit.clone());
-        self.write_record(&def.id, Outcome::Failed, code, Some(message.clone()), hit);
+        self.write_record(&def.id, Outcome::Failed, code, Some(message.clone()), hit, Some(&lines));
         self.history.task(def.stats_id()).last =
             Some(LastRun { outcome: Outcome::Failed, at: now(), duration: secs, message: Some(message.clone()) });
-        self.history_dirty = true;
+        self.mark_history_dirty();
         if def.notify != NotifyMode::Never {
             let body = if body.is_empty() { message } else { format!("{message}\n{body}") };
             sys::notify(&format!("{} failed", def.label), &body, "critical");
@@ -2950,8 +3183,16 @@ impl Daemon {
     }
 
     /// Writes the finished run to the history.
-    fn write_record(&mut self, id: &str, outcome: Outcome, code: i32, message: Option<String>, error: Option<ErrorHit>) {
-        let Some(def) = self.def(id).cloned() else { return };
+    fn write_record(
+        &mut self,
+        id: &str,
+        outcome: Outcome,
+        code: i32,
+        message: Option<String>,
+        error: Option<ErrorHit>,
+        failed_lines: Option<&[&str]>,
+    ) {
+        let Some(def) = self.def_arc(id) else { return };
         let t = now();
         let Some(mut m) = self.rt(id).meta.take() else { return };
         m.close_step(t);
@@ -2964,12 +3205,22 @@ impl Daemon {
             0.0
         };
         let failed_tests = if outcome == Outcome::Failed {
-            let text = read_tail(&def.log, 4 * 1024 * 1024);
-            yard_core::errors::failed_tests(&text.lines().collect::<Vec<_>>())
+            if let Some(lines) = failed_lines {
+                yard_core::errors::failed_tests(lines)
+            } else {
+                let text = read_tail(&def.log, 4 * 1024 * 1024);
+                yard_core::errors::failed_tests(&text.lines().collect::<Vec<_>>())
+            }
         } else {
             vec![]
         };
-        let log = crate::runlog::archive_log(&def.log, id, m.run);
+        let log = match crate::runlog::archive_log_no_prune(&def.log, id, m.run) {
+            Some((path, dir, dst)) => {
+                self.workers.spawn(move || crate::runlog::prune_logs(&dir, &dst, crate::runlog::LOGS_PER_TASK));
+                Some(path)
+            }
+            None => None,
+        };
         if matches!(outcome, Outcome::Ok | Outcome::Failed) {
             self.made_up(id);
         }
@@ -3010,7 +3261,11 @@ impl Daemon {
             self.prune_line(t);
         }
         crate::runlog::append(&rec);
-        self.history_urgent = true;
+        if def.origin != manifest::Origin::Exec {
+            self.history_urgent = true;
+        } else {
+            self.mark_history_dirty();
+        }
         self.run_hook(&rec, &def.tags, &def.dir, None);
         self.send_shot(&def, &rec);
         let end = RunEnd { outcome, code, message: rec.message, log: rec.log };
@@ -3224,8 +3479,10 @@ impl Daemon {
                 }
                 Some(_) => {
                     let shot = parse_lineside_shot(&stdout, &resolved);
-                    let _ = tx.send(Msg::ShotAdded(run, shot));
-                    let _ = tx.send(Msg::Wake);
+                    if crate::runlog::set_shot(run, &shot) {
+                        let _ = tx.send(Msg::ShotAdded(run, shot));
+                        let _ = tx.send(Msg::Wake);
+                    }
                 }
             }
         });
@@ -3254,9 +3511,9 @@ impl Daemon {
                 self.watch_run(id, sample);
             }
             if sample {
-                self.dirty = true;
+                self.dirty_sample = true;
             }
-            if self.ticks.is_multiple_of(10) {
+            if self.ticks.is_multiple_of(10) && self.runs_dirty {
                 // What was measured since, in case the daemon is killed.
                 self.save_runs();
             }
@@ -3334,7 +3591,7 @@ impl Daemon {
     fn expire(&mut self) {
         let t = now();
         if self.history.expire_execs(t) {
-            self.history_dirty = true;
+            self.mark_history_dirty();
         }
         if let Ok(mut r) = self.recent.lock() {
             r.expire(t);
@@ -3345,11 +3602,13 @@ impl Daemon {
         keep.extend(own.map(|t| crate::runlog::copies_of(&t.id)));
         let logs = self.cfg.log_dir();
         let hooks = paths::state_dir().join("hooks.log");
+        let probe_changes = probes::changes_file();
         std::thread::spawn(move || {
             crate::runlog::expire(&logs, &keep, std::time::SystemTime::now());
             crate::runlog::keep_small_at(&hooks, crate::runlog::HOOKS_MAX_BYTES, crate::runlog::HOOKS_KEEP_BYTES);
+            crate::runlog::keep_small_at(&probe_changes, crate::runlog::HOOKS_MAX_BYTES, crate::runlog::HOOKS_KEEP_BYTES);
+            crate::runlog::expire_records(t);
         });
-        crate::runlog::expire_records(t);
     }
 
     /// Works out each scheduled task's next run, again only when its schedule
@@ -3389,15 +3648,24 @@ impl Daemon {
         let due = r.planned.clone().zip(at).map(|(schedule, at)| Due { schedule, at });
         if self.history.tasks.get(id).and_then(|h| h.due.as_ref()) != due.as_ref() {
             self.history.task(id).due = due;
-            self.history_dirty = true;
+            self.mark_history_dirty();
         }
     }
 
     /// A clock set back or ahead, or another timezone, moves every slot. Going
     /// back less than three hours changes nothing: those slots have run.
     fn mind_the_clock(&mut self, t: f64) {
-        let (before, offset) = std::mem::replace(&mut self.clock, (t, utc_offset()));
-        if before - t < 3.0 * 3600.0 && offset == self.clock.1 {
+        let before = self.clock.0;
+        let check_off = t < before || self.clock_checked.elapsed() >= Duration::from_secs(60);
+        let new_offset = if check_off {
+            self.clock_checked = Instant::now();
+            utc_offset()
+        } else {
+            self.clock.1
+        };
+        let old_offset = self.clock.1;
+        self.clock = (t, new_offset);
+        if before - t < 3.0 * 3600.0 && old_offset == new_offset {
             return;
         }
         for def in self.tasks.clone() {
@@ -3424,6 +3692,7 @@ impl Daemon {
             self.rt(&task).why = Some(format!("ran past its {} timeout", manifest::span_text(limit)));
             let Some(rec) = self.runs.get_mut(&run) else { continue };
             rec.timed_out = true;
+            self.runs_dirty = true;
             if rec.place.is_some() {
                 let _ = std::fs::write(stop_file(rec.id), "");
                 rec.stop_asked.get_or_insert_with(Instant::now);
@@ -3493,7 +3762,7 @@ impl Daemon {
 
     /// Starts every scheduled task whose time has come, like a click would.
     fn fire_due(&mut self, t: f64) {
-        let due: Vec<(TaskDef, f64)> = self
+        let due: Vec<(Arc<TaskDef>, f64)> = self
             .tasks
             .iter()
             .filter_map(|d| {
@@ -3615,7 +3884,15 @@ impl Daemon {
     fn refresh_timers(&mut self) {
         self.timers_busy = true;
         self.timers_at = Some(Instant::now());
-        let watch: Vec<(String, String)> = self.watch.iter().map(|w| (w.id(), w.name().to_string())).collect();
+        let watch: Vec<(String, String, Option<timers::Scope>)> = self
+            .watch
+            .iter()
+            .map(|w| {
+                let id = w.id();
+                let scope = self.tstate.get(&id).and_then(|s| s.scope);
+                (id, w.name().to_string(), scope)
+            })
+            .collect();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Timers(timers::read(&watch)));
@@ -3653,32 +3930,34 @@ impl Daemon {
             if seen.is_some_and(|a| exited <= a + 0.5) {
                 continue;
             }
-            if !self.journals.insert(id) {
+            if !self.journals.insert(id.clone()) {
                 continue;
             }
-            // The journal can be long: read it off the event loop.
+            // The journal can be long: read, write, scan errors, and archive off the event loop.
             let tx = self.tx.clone();
             std::thread::spawn(move || {
                 let started = s.started.unwrap_or(exited);
                 let journal = timers::journal(s.scope.unwrap_or(timers::Scope::User), &s.service, started, exited);
-                let _ = tx.send(Msg::Journal(Box::new(TimerRun { timer: w, state: s, outcome, message, exited, journal })));
+                let label = w.label.clone().unwrap_or_else(|| w.name().to_string());
+                let log = timer_log(&id);
+                if let Some(d) = log.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                let mut text = format!("===== switchyard · {label} · {} =====\n", local_time(started));
+                text.push_str(&journal);
+                let _ = std::fs::write(&log, &text);
+                let error = (outcome == Outcome::Failed).then(|| find_first_error(&text.lines().collect::<Vec<_>>(), &[], None)).flatten();
+                let archived_log = crate::runlog::archive_log(&log, &id, exited as u64);
+                let _ = tx.send(Msg::Journal(Box::new(TimerRun { timer: w, state: s, outcome, message, exited, error, archived_log })));
             });
         }
     }
 
     fn timer_finished(&mut self, run: TimerRun) {
-        let TimerRun { timer: w, state: s, outcome, message, exited, journal } = run;
+        let TimerRun { timer: w, state: s, outcome, message, exited, error, archived_log } = run;
         let id = w.id();
         let label = w.label.clone().unwrap_or_else(|| w.name().to_string());
         let started = s.started.unwrap_or(exited);
-        let log = timer_log(&id);
-        if let Some(d) = log.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let mut text = format!("===== switchyard · {label} · {} =====\n", local_time(started));
-        text.push_str(&journal);
-        let _ = std::fs::write(&log, &text);
-        let error = (outcome == Outcome::Failed).then(|| find_first_error(&text.lines().collect::<Vec<_>>(), &[], None)).flatten();
         let message = (!message.is_empty()).then_some(message);
         let t = now();
         let run = exited as u64;
@@ -3703,7 +3982,7 @@ impl Daemon {
             params: BTreeMap::new(),
             variant: None,
             git: None,
-            log: crate::runlog::archive_log(&log, &id, run),
+            log: archived_log,
             trigger: Trigger::Timer,
             place: None,
             failed_tests: vec![],
@@ -3715,7 +3994,7 @@ impl Daemon {
         self.history.record_start(&id, started);
         self.history.task(&id).last =
             Some(LastRun { outcome, at: exited, duration: (exited - started).max(0.0), message: message.clone() });
-        self.history_dirty = true;
+        self.mark_history_dirty();
         self.dirty = true;
         match outcome {
             Outcome::Ok => {
@@ -3822,10 +4101,15 @@ impl Daemon {
             if let Some(rec) = self.runs.get_mut(&id) {
                 rec.gone_since = None;
             }
+            let mut mark_runs_dirty = false;
             let r = self.rt(&task);
             r.mem = usage.mem;
             if let (Some(m), Some(mem)) = (r.meta.as_mut(), usage.mem) {
-                m.peak = Some(m.peak.unwrap_or(0).max(mem));
+                let next_peak = m.peak.unwrap_or(0).max(mem);
+                if m.peak != Some(next_peak) {
+                    m.peak = Some(next_peak);
+                    mark_runs_dirty = true;
+                }
             }
             r.cpu = usage.cpu;
             if building {
@@ -3837,7 +4121,11 @@ impl Daemon {
                     if r.cpu_hist.len() >= CPU_WINDOW / 2 {
                         let avg = r.cpu_hist.iter().sum::<f32>() / r.cpu_hist.len() as f32;
                         if let Some(m) = r.meta.as_mut() {
-                            m.busiest = Some(m.busiest.unwrap_or(0.0).max(avg));
+                            let next_b = m.busiest.unwrap_or(0.0).max(avg);
+                            if m.busiest != Some(next_b) {
+                                m.busiest = Some(next_b);
+                                mark_runs_dirty = true;
+                            }
                         }
                     }
                 }
@@ -3849,6 +4137,9 @@ impl Daemon {
                         r.mem_hist.pop_front();
                     }
                 }
+            }
+            if mark_runs_dirty {
+                self.runs_dirty = true;
             }
             return;
         }
@@ -3892,6 +4183,7 @@ impl Daemon {
             return;
         }
         let mut found: Vec<(String, String, String, usize)> = vec![];
+        let mut to_scan: Vec<(String, String, Vec<(String, String, usize)>)> = vec![];
         for def in &self.tasks {
             if !def.params.iter().any(|p| p.capture.is_some()) {
                 continue;
@@ -3914,14 +4206,21 @@ impl Daemon {
             // Only consume whole lines.
             let end = buf.iter().rposition(|b| *b == b'\n').map(|p| p + 1).unwrap_or(0);
             r.capture_offset += end as u64;
-            let text = String::from_utf8_lossy(&buf[..end]);
-            for p in &def.params {
-                let Some(re) = p.capture.as_ref().and_then(|c| regex::Regex::new(c).ok()) else { continue };
+            if end == 0 {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&buf[..end]).into_owned();
+            let caps = def.params.iter().filter_map(|p| Some((p.name.clone(), p.capture.clone()?, p.history))).collect();
+            to_scan.push((def.id.clone(), text, caps));
+        }
+        for (id, text, caps) in to_scan {
+            for (pname, pat, keep) in caps {
+                let Some(re) = self.cached_regex(&pat) else { continue };
                 for line in text.lines() {
                     if let Some(c) = re.captures(line) {
                         let v = c.name("value").or_else(|| c.get(1)).map(|m| m.as_str().to_string());
                         if let Some(v) = v {
-                            found.push((def.id.clone(), p.name.clone(), v, p.history));
+                            found.push((id.clone(), pname.clone(), v, keep));
                         }
                     }
                 }
@@ -3930,7 +4229,7 @@ impl Daemon {
         let t = now();
         for (id, param, v, keep) in found {
             self.history.record_param(&id, &param, &v, t, keep);
-            self.history_dirty = true;
+            self.mark_history_dirty();
             self.dirty = true;
         }
     }
@@ -3997,6 +4296,30 @@ impl Daemon {
         }
     }
 
+    fn cached_snapshot(&mut self, force: bool) -> (Arc<Snapshot>, Arc<Vec<u8>>) {
+        let fresh = !force
+            && !self.dirty
+            && !self.dirty_sample
+            && self.bad_state.is_none()
+            && self.snap_cache.as_ref().is_some_and(|(at, _, _)| at.elapsed() < Duration::from_millis(500));
+        if fresh {
+            if let Some((_, snap, frame)) = &self.snap_cache {
+                return (snap.clone(), frame.clone());
+            }
+        }
+        #[derive(Serialize)]
+        #[serde(tag = "event", rename_all = "snake_case")]
+        enum EventRef<'a> {
+            Snapshot(&'a Snapshot),
+        }
+        let snap = Arc::new(self.snapshot());
+        let mut bytes = serde_json::to_vec(&EventRef::Snapshot(&snap)).unwrap_or_default();
+        bytes.push(b'\n');
+        let frame = Arc::new(bytes);
+        self.snap_cache = Some((Instant::now(), snap.clone(), frame.clone()));
+        (snap, frame)
+    }
+
     fn snapshot(&self) -> Snapshot {
         let t = now();
         let stale_secs = self.cfg.shelf.stale_days as f64 * 86400.0;
@@ -4026,7 +4349,7 @@ impl Daemon {
                     pin: def.pin,
                     heavy: def.heavy,
                     confirm: def.confirm,
-                    stop_confirm: self.stop_guard(&def.id),
+                    stop_confirm: Self::stop_guard_of(def, r),
                     shelf: self.history.shelved.get(&def.id).copied().unwrap_or(def.shelf),
                     stale: def.pin.is_none() && def.schedule.is_none() && last_used.is_some_and(|u| t - u > stale_secs),
                     phase: r.phase,
@@ -4100,44 +4423,7 @@ impl Daemon {
             .collect();
         let mut tasks = tasks;
         tasks.extend(self.watch.iter().map(|w| self.timer_view(w, t)));
-        let mut problems = self.problems.clone();
-        for p in self.hook_problems.values() {
-            problems.push(Problem { file: paths::tilde(&paths::config_file()), message: p.clone() });
-        }
-        for t in &self.tasks {
-            if let Some(state) = self.unapproved.get(&t.id) {
-                let schedule = t.schedule.as_ref().map(|s| s.text()).unwrap_or_default();
-                problems.push(Problem {
-                    file: paths::tilde(&t.source),
-                    message: format!(
-                        "the schedule of \"{}\" ({schedule}) is {state} and does not run until `yard approve {}`: {}",
-                        t.id,
-                        t.id,
-                        crate::approvals::describe(t).join("; ")
-                    ),
-                });
-            }
-        }
-        if let Some(message) = &self.approvals.problem {
-            if !self.unapproved.is_empty() {
-                problems.push(Problem { file: paths::tilde(&paths::state_dir()), message: message.clone() });
-            }
-        }
-        // Until the copy is dealt with.
-        if let Some(b) = self.bad_state.as_ref().filter(|b| b.kept.exists()) {
-            problems.push(Problem {
-                file: paths::tilde(&paths::state_file()),
-                message: format!("could not be read ({}): started empty and kept it as {}", b.why, paths::tilde(&b.kept)),
-            });
-        }
-        for w in &self.watch {
-            if self.tstate.get(&w.id()).is_some_and(|s| s.scope.is_none()) {
-                problems.push(Problem {
-                    file: paths::tilde(&paths::config_file()),
-                    message: format!("timer \"{}\": no such timer in the user or system manager", w.unit),
-                });
-            }
-        }
+        let problems = self.collect_problems();
         let mem = sys::meminfo();
         // Here first, then each place's lane in order; `places` says which is where.
         let on_line: Vec<String> =
@@ -4212,6 +4498,117 @@ impl Daemon {
         }
     }
 
+    /// Minimal local snapshot containing only the fields read by `MachineSummary::of`
+    /// and `MachineSummary::add_lists`, skipping `meminfo`, peers, places, serve,
+    /// `line_runs`, git, params, variants, frecency, `repo_targets`, and inspection.
+    pub(super) fn local_summary_snapshot(&self) -> Snapshot {
+        let t = now();
+        let empty = TaskRt::default();
+        let mut tasks = Vec::with_capacity(self.tasks.len() + self.watch.len());
+        for def in &self.tasks {
+            let r = self.rt.get(&def.id).unwrap_or(&empty);
+            if def.origin == manifest::Origin::Exec && !r.phase.active() {
+                continue;
+            }
+            let hist = self.history.tasks.get(def.stats_id());
+            let once = self.history.later.get(&def.id).map(|l| (l.at, true));
+            let waits = self.unapproved.get(&def.id);
+            let next = match (r.next_due.filter(|_| waits.is_none()).map(|n| (n, false)), once) {
+                (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+                (a, b) => a.or(b),
+            };
+            tasks.push(TaskView {
+                id: def.id.clone(),
+                label: def.label.clone(),
+                tags: def.tags.clone(),
+                phase: r.phase,
+                since: r.since,
+                message: r.message.clone(),
+                last: hist.and_then(|h| h.last.clone()),
+                schedule: def.schedule.as_ref().map(|s| s.text().to_string()),
+                next_run: next.map(|(n, _)| n),
+                overdue: self.history.tasks.get(&def.id).and_then(|h| h.missed.as_ref()).map(|m| Overdue {
+                    at: m.at,
+                    runs: m.runs,
+                    label: String::new(),
+                    why: m.why.clone(),
+                }),
+                place: r.place.clone(),
+                ..Default::default()
+            });
+        }
+        for w in &self.watch {
+            let id = w.id();
+            let r = self.rt.get(&id).unwrap_or(&empty);
+            let s = self.tstate.get(&id);
+            tasks.push(TaskView {
+                id: id.clone(),
+                label: w.label.clone().unwrap_or_else(|| w.name().to_string()),
+                tags: w.tags.clone(),
+                phase: r.phase,
+                since: r.since,
+                message: r.message.clone(),
+                last: self.history.tasks.get(&id).and_then(|h| h.last.clone()),
+                schedule: Some(format!("{}.timer", w.name())),
+                next_run: s.and_then(|s| s.next),
+                watched: true,
+                ..Default::default()
+            });
+        }
+        Snapshot {
+            version: VERSION,
+            tasks,
+            problems: self.collect_problems(),
+            now: t,
+            probes: self.probe_views(),
+            machine: self.machine.clone(),
+            health: self.health.clone(),
+            battery: self.battery,
+            ..Default::default()
+        }
+    }
+
+    fn collect_problems(&self) -> Vec<Problem> {
+        let mut problems = self.problems.clone();
+        for p in self.hook_problems.values() {
+            problems.push(Problem { file: paths::tilde(&paths::config_file()), message: p.clone() });
+        }
+        for t in &self.tasks {
+            if let Some(state) = self.unapproved.get(&t.id) {
+                let schedule = t.schedule.as_ref().map(|s| s.text()).unwrap_or_default();
+                problems.push(Problem {
+                    file: paths::tilde(&t.source),
+                    message: format!(
+                        "the schedule of \"{}\" ({schedule}) is {state} and does not run until `yard approve {}`: {}",
+                        t.id,
+                        t.id,
+                        crate::approvals::describe(t).join("; ")
+                    ),
+                });
+            }
+        }
+        if let Some(message) = &self.approvals.problem {
+            if !self.unapproved.is_empty() {
+                problems.push(Problem { file: paths::tilde(&paths::state_dir()), message: message.clone() });
+            }
+        }
+        if let Some(b) = self.bad_state.as_ref().filter(|b| b.kept.exists()) {
+            problems.push(Problem {
+                file: paths::tilde(&paths::state_file()),
+                message: format!("could not be read ({}): started empty and kept it as {}", b.why, paths::tilde(&b.kept)),
+            });
+        }
+        for w in &self.watch {
+            if self.tstate.get(&w.id()).is_some_and(|s| s.scope.is_none()) {
+                problems.push(Problem {
+                    file: paths::tilde(&paths::config_file()),
+                    message: format!("timer \"{}\": no such timer in the user or system manager", w.unit),
+                });
+            }
+        }
+        problems
+    }
+
     fn bar_aggregate(&self) -> Aggregate {
         let empty = TaskRt::default();
         let tasks = self
@@ -4267,44 +4664,59 @@ impl Daemon {
             self.history_dirty_since = Some(Instant::now());
         }
         self.tell_followers();
-        if !self.dirty || self.subs.is_empty() {
+        self.subs.retain(|s| !s.slot.is_dead());
+        if (!self.dirty && !self.dirty_sample) || self.subs.is_empty() {
+            if self.dirty || self.dirty_sample {
+                self.snap_cache = None;
+            }
             self.dirty = false;
+            self.dirty_sample = false;
             return;
         }
+        let state_dirty = self.dirty;
+        let sample_dirty = self.dirty_sample;
         self.dirty = false;
-        let wants_snapshot = self.subs.iter().any(|s| s.kind == SubKind::Snapshot || (s.kind == SubKind::Board && self.board_visible));
-        let wants_bar = self.subs.iter().any(|s| s.kind == SubKind::Bar);
-        let (snap_line, bar) = if wants_snapshot {
-            let snap = self.snapshot();
+        self.dirty_sample = false;
+        let wants_snapshot = (state_dirty || sample_dirty)
+            && self.subs.iter().any(|s| s.kind == SubKind::Snapshot || (s.kind == SubKind::Board && self.board_visible));
+        let wants_bar = state_dirty && self.subs.iter().any(|s| s.kind == SubKind::Bar);
+        let (snap_frame, bar) = if wants_snapshot {
+            let (snap, frame) = self.cached_snapshot(state_dirty || sample_dirty);
             let bar = if wants_bar { self.bar_line_from(&snap.aggregate) } else { String::new() };
-            let line = serde_json::to_string(&Event::Snapshot(Box::new(snap))).unwrap_or_default();
-            (line, bar)
+            (Some(frame), bar)
         } else if wants_bar {
-            (String::new(), self.bar_line_from(&self.bar_aggregate()))
+            self.snap_cache = None;
+            (None, self.bar_line_from(&self.bar_aggregate()))
         } else {
+            self.snap_cache = None;
             return;
         };
-        let mut dead = vec![];
-        for (i, s) in self.subs.iter_mut().enumerate() {
-            let ok = match s.kind {
+        let bar_frame = if wants_bar {
+            let mut b = bar.as_bytes().to_vec();
+            b.push(b'\n');
+            Some(Arc::new(b))
+        } else {
+            None
+        };
+        for s in self.subs.iter_mut() {
+            match s.kind {
                 SubKind::Bar => {
-                    if s.last.as_deref() == Some(bar.as_str()) {
-                        true
-                    } else {
-                        s.last = Some(bar.clone());
-                        write_line(&mut s.stream, &bar)
+                    if let Some(ref bf) = bar_frame {
+                        if s.last.as_deref() != Some(bar.as_str()) {
+                            s.last = Some(bar.clone());
+                            s.slot.push_latest(bf.clone());
+                        }
                     }
                 }
-                SubKind::Board if !self.board_visible => true,
-                _ => write_line(&mut s.stream, &snap_line),
-            };
-            if !ok {
-                dead.push(i);
+                SubKind::Board if !self.board_visible => {}
+                _ => {
+                    if let Some(ref sf) = snap_frame {
+                        s.slot.push_latest(sf.clone());
+                    }
+                }
             }
         }
-        for i in dead.into_iter().rev() {
-            self.subs.remove(i);
-        }
+        self.subs.retain(|s| !s.slot.is_dead());
         if !self.subs.iter().any(|s| s.kind == SubKind::Board) {
             self.board_visible = false;
         }
@@ -4462,14 +4874,8 @@ impl Daemon {
         self.insp.status_at = Some(Instant::now());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            crate::inspect::lower_priority();
-            let res: Vec<(PathBuf, Option<Status>)> = crate::inspect::repo_dirs(&cfg)
-                .into_iter()
-                .map(|d| {
-                    let s = crate::inspect::status(&d);
-                    (d, s)
-                })
-                .collect();
+            let dirs = crate::inspect::repo_dirs(&cfg);
+            let res = crate::inspect::status_sweep(dirs);
             let _ = tx.send(Msg::InspectStatus(res));
         });
     }
@@ -4477,7 +4883,7 @@ impl Daemon {
     fn inspect_status(&mut self, res: Vec<(PathBuf, Option<Status>)>) {
         self.insp.status_busy = false;
         self.insp.status = res.into_iter().filter_map(|(d, s)| s.map(|s| (d, s))).collect();
-        let keep: Vec<String> = self.insp.status.keys().map(|d| d.to_string_lossy().to_string()).collect();
+        let keep: HashSet<String> = self.insp.status.keys().map(|d| d.to_string_lossy().to_string()).collect();
         let before = self.insp.cache.len();
         self.insp.cache.retain(|k, _| keep.contains(k));
         self.insp.cache_dirty |= before != self.insp.cache.len();
@@ -4544,7 +4950,36 @@ impl Daemon {
             self.insp.rev += 1;
             self.dirty = true;
         }
+        self.insp.last_assemble = Some(Instant::now());
         self.insp.data = Some(data);
+    }
+
+    fn inspect_save_sync(&mut self) {
+        if !self.insp.cache_dirty && self.insp.saved_gen.load(Ordering::Acquire) >= self.insp.save_gen {
+            return;
+        }
+        self.insp.cache_dirty = false;
+        self.insp.save_gen += 1;
+        let gen = self.insp.save_gen;
+        let path = inspection_file();
+        if let Some(d) = path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let tmp = path.with_extension(format!("{}.{gen}.tmp", std::process::id()));
+        if let Ok(text) = serde_json::to_string(&self.insp.cache) {
+            if std::fs::write(&tmp, text).is_ok() {
+                let _guard = self.insp.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if self.insp.saved_gen.load(Ordering::Acquire) < gen {
+                    if std::fs::rename(&tmp, &path).is_ok() {
+                        self.insp.saved_gen.store(gen, Ordering::Release);
+                    } else {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
     }
 
     fn inspect_save(&mut self) {
@@ -4552,16 +4987,32 @@ impl Daemon {
             return;
         }
         self.insp.cache_dirty = false;
-        let path = inspection_file();
-        if let Some(d) = path.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let tmp = path.with_extension("json.tmp");
-        if let Ok(text) = serde_json::to_string(&self.insp.cache) {
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
+        self.insp.save_gen += 1;
+        let gen = self.insp.save_gen;
+        let saved_gen = self.insp.saved_gen.clone();
+        let save_lock = self.insp.save_lock.clone();
+        let cache = self.insp.cache.clone();
+        self.workers.spawn(move || {
+            let path = inspection_file();
+            if let Some(d) = path.parent() {
+                let _ = std::fs::create_dir_all(d);
             }
-        }
+            let tmp = path.with_extension(format!("{}.{gen}.tmp", std::process::id()));
+            if let Ok(text) = serde_json::to_string(&cache) {
+                if std::fs::write(&tmp, text).is_ok() {
+                    let _guard = save_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if saved_gen.load(Ordering::Acquire) < gen {
+                        if std::fs::rename(&tmp, &path).is_ok() {
+                            saved_gen.store(gen, Ordering::Release);
+                        } else {
+                            let _ = std::fs::remove_file(&tmp);
+                        }
+                    } else {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+            }
+        });
     }
 
     /// Every row, or the one repo `which` names (a directory or a name).
@@ -4590,7 +5041,8 @@ impl Daemon {
     // ----------------------------------------------------------- persistence
 
     /// The runs going on, with all a later daemon needs to finish them.
-    fn save_runs(&self) {
+    fn save_runs(&mut self) {
+        self.runs_dirty = false;
         let recs: Vec<RunRec> = self
             .runs
             .values()
@@ -4644,7 +5096,7 @@ impl Daemon {
                     self.cleanup_run(rec.id);
                     continue;
                 };
-                self.tasks.push(def);
+                self.push_task(def);
             }
             let since = match rec.phase {
                 RunPhase::Launch => rec.started + rec.build_secs,
@@ -4707,7 +5159,7 @@ impl Daemon {
             }
             if self.def(&q.task).is_none() {
                 let Some(def) = q.def else { continue };
-                self.tasks.push(def);
+                self.push_task(def);
             }
             if let (true, Some(run)) = (q.pending.followed, q.pending.run) {
                 // Its caller is on its way back.
@@ -4753,7 +5205,7 @@ impl Daemon {
 }
 
 /// Groups each directory's task targets in O(T), sorted by target name.
-fn group_repo_targets<'a>(tasks: &'a [TaskDef], make_view: impl Fn(&str, &str) -> TargetView) -> HashMap<&'a Path, Vec<TargetView>> {
+fn group_repo_targets<'a>(tasks: &'a [Arc<TaskDef>], make_view: impl Fn(&str, &str) -> TargetView) -> HashMap<&'a Path, Vec<TargetView>> {
     let mut map: HashMap<&'a Path, Vec<TargetView>> = HashMap::new();
     for o in tasks {
         if let Some(name) = o.target.as_deref() {
@@ -4994,11 +5446,11 @@ mod tests {
             ..TaskDef::adopted(id, id, Path::new(dir), PathBuf::from("/tmp/x.log"), false)
         };
         let tasks = vec![
-            mk("a", "/r1", Some("web")),
-            mk("b", "/r1", Some("deck")),
-            mk("c", "/r1", None),
-            mk("d", "/r2", Some("steam")),
-            mk("e", "/r3", None),
+            Arc::new(mk("a", "/r1", Some("web"))),
+            Arc::new(mk("b", "/r1", Some("deck"))),
+            Arc::new(mk("c", "/r1", None)),
+            Arc::new(mk("d", "/r2", Some("steam"))),
+            Arc::new(mk("e", "/r3", None)),
         ];
         let view = |id: &str, name: &str| TargetView { name: name.to_string(), sha: Some(id.into()), ..Default::default() };
         let grouped = group_repo_targets(&tasks, view);

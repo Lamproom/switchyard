@@ -186,56 +186,166 @@ pub fn summary_text(sum: &Summary) -> String {
     serde_json::to_string(sum).unwrap_or_default() + "\n"
 }
 
+/// Minimal projection of `RunRecord` for `RecentRuns::refresh` so cold/reset
+/// scans skip allocating `steps`, `params`, `failed_tests`, `git`, `log`, `shot`.
+#[derive(serde::Deserialize)]
+struct BriefLine {
+    task: String,
+    started: f64,
+    ended: f64,
+    outcome: yard_core::model::Outcome,
+    #[serde(default)]
+    code: i32,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    error: Option<BriefError>,
+}
+
+#[derive(serde::Deserialize)]
+struct BriefError {
+    #[serde(default)]
+    text: String,
+}
+
+impl BriefLine {
+    fn into_brief(self) -> Option<(String, RunBrief)> {
+        (self.outcome != yard_core::model::Outcome::Missed).then(|| {
+            let error = match self.outcome {
+                yard_core::model::Outcome::Ok => None,
+                _ => self.error.map(|e| e.text.trim().to_string()).filter(|e| !e.is_empty()).or(self.message),
+            };
+            (self.task, RunBrief { started: self.started, ended: self.ended, outcome: self.outcome, code: self.code, error })
+        })
+    }
+}
+
+fn scan_recent(path: &Path, start_offset: u64, into: &mut HashMap<String, VecDeque<RunBrief>>) -> u64 {
+    let Ok(mut f) = std::fs::File::open(path) else { return start_offset };
+    if start_offset > 0 && f.seek(SeekFrom::Start(start_offset)).is_err() {
+        return start_offset;
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, f);
+    let mut line = Vec::with_capacity(1024);
+    let mut off = start_offset;
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut line) else { break };
+        if n == 0 || !line.ends_with(b"\n") {
+            break;
+        }
+        off += n as u64;
+        let Ok(r) = serde_json::from_slice::<BriefLine>(&line) else { continue };
+        let Some((task, b)) = r.into_brief() else { continue };
+        let runs = into.entry(task).or_default();
+        runs.push_back(b);
+        if runs.len() > RUNS {
+            runs.pop_front();
+        }
+    }
+    off
+}
+
 /// Each task's last runs, kept as History grows: read once from the start,
 /// then only what was added. A file that was trimmed begins otherwise, and
 /// is read again from the start.
-#[derive(Default)]
 pub struct RecentRuns {
     offset: u64,
-    head: Vec<u8>,
+    head_len: usize,
+    head: [u8; 256],
+    rewrite_gen: u64,
     by_task: HashMap<String, VecDeque<RunBrief>>,
 }
 
+impl Default for RecentRuns {
+    fn default() -> Self {
+        RecentRuns { offset: 0, head_len: 0, head: [0u8; 256], rewrite_gen: 0, by_task: HashMap::new() }
+    }
+}
+
 impl RecentRuns {
+    #[cfg(test)]
     pub fn refresh(&mut self, path: &Path) {
         let Ok(mut f) = std::fs::File::open(path) else {
             *self = RecentRuns::default();
             return;
         };
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        let mut head = vec![0u8; len.min(256) as usize];
-        if !head.is_empty() && f.read_exact(&mut head).is_err() {
+        let hlen = len.min(256) as usize;
+        let mut head = [0u8; 256];
+        if hlen > 0 && f.read_exact(&mut head[..hlen]).is_err() {
             return;
         }
-        let reset = len < self.offset || !head.starts_with(&self.head);
+        drop(f);
+        let rgen = crate::runlog::rewrite_gen();
+        let reset =
+            rgen != self.rewrite_gen || len < self.offset || hlen < self.head_len || head[..self.head_len] != self.head[..self.head_len];
         if reset {
             *self = RecentRuns::default();
         }
         self.head = head;
-        if len == self.offset || f.seek(SeekFrom::Start(self.offset)).is_err() {
+        self.head_len = hlen;
+        self.rewrite_gen = rgen;
+        if len == self.offset {
             return;
         }
-        let mut reader = BufReader::new(f);
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            let Ok(n) = reader.read_until(b'\n', &mut line) else { break };
-            if n == 0 || !line.ends_with(b"\n") {
-                // EOF, or a partial line still being written: read it next time.
-                break;
-            }
-            self.offset += n as u64;
-            let Ok(r) = serde_json::from_slice::<RunRecord>(&line) else { continue };
-            let Some(b) = RunBrief::of(&r) else { continue };
-            let runs = self.by_task.entry(r.task).or_default();
-            runs.push_back(b);
-            if runs.len() > RUNS {
-                runs.pop_front();
-            }
-        }
+        self.offset = scan_recent(path, self.offset, &mut self.by_task);
         if reset {
             self.expire(now());
         }
+    }
+
+    /// Refreshes `recent` without holding the mutex across a full-file cold/reset scan.
+    pub fn refresh_unlocked(mu: &std::sync::Mutex<RecentRuns>, path: &Path, task_ids: &[String]) -> HashMap<String, Vec<RunBrief>> {
+        let (prev_off, prev_head, prev_hlen, prev_rgen) = match mu.lock() {
+            Ok(r) => (r.offset, r.head, r.head_len, r.rewrite_gen),
+            Err(_) => return HashMap::new(),
+        };
+        let Ok(mut f) = std::fs::File::open(path) else {
+            if let Ok(mut r) = mu.lock() {
+                *r = RecentRuns::default();
+            }
+            return HashMap::new();
+        };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let hlen = len.min(256) as usize;
+        let mut head = [0u8; 256];
+        if hlen > 0 && f.read_exact(&mut head[..hlen]).is_err() {
+            return mu.lock().ok().map(|r| r.runs_for(task_ids)).unwrap_or_default();
+        }
+        drop(f);
+        let rgen = crate::runlog::rewrite_gen();
+        let reset = (prev_hlen == 0 && hlen > 0)
+            || rgen != prev_rgen
+            || len < prev_off
+            || hlen < prev_hlen
+            || head[..prev_hlen] != prev_head[..prev_hlen];
+        if reset {
+            let mut map = HashMap::new();
+            let off = scan_recent(path, 0, &mut map);
+            let mut fresh = RecentRuns { offset: off, head_len: hlen, head, rewrite_gen: rgen, by_task: map };
+            fresh.expire(now());
+            let out = fresh.runs_for(task_ids);
+            if let Ok(mut r) = mu.lock() {
+                if (r.rewrite_gen == prev_rgen && r.offset == prev_off) || (r.rewrite_gen == rgen && fresh.offset > r.offset) {
+                    *r = fresh;
+                }
+            }
+            return out;
+        }
+        if let Ok(mut r) = mu.lock() {
+            if r.rewrite_gen != rgen || len < r.offset {
+                drop(r);
+                return Self::refresh_unlocked(mu, path, task_ids);
+            }
+            if len != r.offset {
+                r.offset = scan_recent(path, r.offset, &mut r.by_task);
+            }
+            r.head = head;
+            r.head_len = hlen;
+            return r.runs_for(task_ids);
+        }
+        HashMap::new()
     }
 
     /// Evicts expired `exec.*` keys (older than `KEEP_EXEC_SECS` or beyond the
@@ -256,8 +366,14 @@ impl RecentRuns {
         }
     }
 
-    pub fn runs(&self) -> HashMap<String, Vec<RunBrief>> {
-        self.by_task.iter().map(|(k, v)| (k.clone(), v.iter().cloned().collect())).collect()
+    pub fn runs_for(&self, task_ids: &[String]) -> HashMap<String, Vec<RunBrief>> {
+        let mut out = HashMap::with_capacity(task_ids.len());
+        for id in task_ids {
+            if let Some(v) = self.by_task.get(id) {
+                out.insert(id.clone(), v.iter().cloned().collect());
+            }
+        }
+        out
     }
 }
 
@@ -265,22 +381,27 @@ impl Daemon {
     /// Answers `summary`, off the event loop: this machine with its lists
     /// and, unless `here`, each peer with the lists it sends of itself.
     pub(super) fn answer_summary(&mut self, here: bool, mut stream: Stream) {
-        let snap = self.snapshot();
+        let snap = self.local_summary_snapshot();
+        let task_ids: Vec<String> = snap.tasks.iter().map(|t| t.id.clone()).collect();
         let name = self.machine.clone();
         let mut details = Details { hours: self.phours.clone(), changes: self.pchanges.clone(), ..Default::default() };
         let recent = self.recent.clone();
         let asks = if here { vec![] } else { self.summary_asks() };
-        std::thread::spawn(move || {
-            if let Ok(mut r) = recent.lock() {
-                r.refresh(&crate::runlog::file());
-                details.runs = r.runs();
-            }
+        let has_asks = !asks.is_empty();
+        let work = move || {
+            details.runs = RecentRuns::refresh_unlocked(&recent, &crate::runlog::file(), &task_ids);
             let mut own = MachineSummary::of(&snap, &name);
             own.add_lists(&snap, &details);
             let mut machines = vec![own];
             machines.extend(peers::ask_summaries(asks));
             write_reply(&mut stream, Reply { summary: Some(Box::new(Summary { version: 1, machines })), ..Reply::ok() });
-        });
+        };
+        if has_asks {
+            // Peer waits can block up to SUMMARY_WAIT; keep pool workers free for local RPCs.
+            std::thread::spawn(work);
+        } else {
+            self.workers.spawn(work);
+        }
     }
 }
 

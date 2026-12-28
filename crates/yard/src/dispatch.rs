@@ -336,12 +336,11 @@ pub fn run(spec: &RunSpec, r: &RemoteSpec, path: &str) -> Result<i32> {
 
 /// The files of the tree and its `also` folders as the place stages them.
 fn entries(r: &RemoteSpec) -> Result<(Vec<FileEntry>, Vec<PathBuf>, Vec<String>), String> {
-    let files = tree_files(&r.root)?;
-    let mut out = vec![];
-    let mut from = vec![];
-    let mut add = |dir: &Path, f: &str, to: String| {
-        let p = dir.join(f);
-        let Ok(m) = std::fs::symlink_metadata(&p) else { return };
+    let raw_files = tree_files(&r.root)?;
+    let mut out = Vec::with_capacity(raw_files.len());
+    let mut from = Vec::with_capacity(raw_files.len());
+    let mut files = Vec::with_capacity(raw_files.len());
+    let mut push_meta = |p: PathBuf, m: std::fs::Metadata, to: String| {
         let link =
             m.file_type().is_symlink().then(|| std::fs::read_link(&p).map(|t| t.to_string_lossy().replace('\\', "/")).unwrap_or_default());
         out.push(FileEntry {
@@ -353,12 +352,17 @@ fn entries(r: &RemoteSpec) -> Result<(Vec<FileEntry>, Vec<PathBuf>, Vec<String>)
         });
         from.push(p);
     };
-    for f in &files {
-        add(&r.root, f, format!("src/{f}"));
+    for (f, m) in raw_files {
+        let p = r.root.join(&f);
+        push_meta(p, m, format!("src/{f}"));
+        files.push(f);
     }
     for (here, name, _) in alsos(&r.root, &r.also) {
         for f in also_files(&here)? {
-            add(&here, &f, format!("also/{name}/{f}"));
+            let p = here.join(&f);
+            if let Ok(m) = std::fs::symlink_metadata(&p) {
+                push_meta(p, m, format!("also/{name}/{f}"));
+            }
         }
     }
     Ok((out, from, files))
@@ -390,13 +394,13 @@ fn send(
     };
     let Some(link) = reach.link.as_mut() else { return Err(Stop::Down("no link".into())) };
     let mut bytes = 0u64;
+    let mut buf = vec![0u8; CHUNK];
     for i in &want {
         let (Some(f), Some(p)) = (files.get(*i), from.get(*i)) else { continue };
         if stop.exists() {
             return Err(Stop::Stopped);
         }
         let mut file = File::open(p).map_err(|e| failed(log, format!("{}: {e}", p.display())))?;
-        let mut buf = vec![0u8; CHUNK];
         loop {
             let mut got = 0;
             while got < CHUNK {
@@ -514,11 +518,15 @@ fn follow(
         partial.extend_from_slice(&bytes);
         let cut = partial.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
         let whole: Vec<u8> = partial.drain(..cut).collect();
-        for (index, name) in relay(log, &whole) {
-            if Some(index) != state.step {
-                state.step = Some(index);
-                progress(index, &name);
+        {
+            let mut bw = std::io::BufWriter::with_capacity(16 * 1024, &mut *log);
+            for (index, name) in relay(&mut bw, &whole) {
+                if Some(index) != state.step {
+                    state.step = Some(index);
+                    progress(index, &name);
+                }
             }
+            let _ = bw.flush();
         }
         if p.phase != "building" && p.phase != "done" && p.message != said {
             if let Some(m) = &p.message {
@@ -567,7 +575,10 @@ fn follow(
             saved = Instant::now();
         }
         if let Some(end) = p.end {
-            let _ = relay(log, &partial);
+            let mut bw = std::io::BufWriter::with_capacity(16 * 1024, &mut *log);
+            let _ = relay(&mut bw, &partial);
+            let _ = bw.flush();
+            drop(bw);
             if !partial.is_empty() && !partial.ends_with(b"\n") {
                 let _ = writeln!(log);
             }
@@ -586,7 +597,7 @@ fn follow(
 
 /// Writes the lines of the run's log there into the log here, but its
 /// header and end line; the steps it began, by their markers.
-fn relay(log: &mut File, bytes: &[u8]) -> Vec<(usize, String)> {
+fn relay(log: &mut impl Write, bytes: &[u8]) -> Vec<(usize, String)> {
     let mut steps = vec![];
     for line in bytes.split_inclusive(|b| *b == b'\n') {
         let t = String::from_utf8_lossy(line);
@@ -626,6 +637,7 @@ fn collect(r: &RemoteSpec, stage: &str, reach: &mut Reach, log: &File) -> Result
     }
     let mut open: Option<(String, File)> = None;
     let mut wrote = vec![];
+    let mut made_dirs = std::collections::HashSet::<PathBuf>::new();
     loop {
         let line = match link.line(ANSWER) {
             Ok(l) => l,
@@ -655,7 +667,9 @@ fn collect(r: &RemoteSpec, stage: &str, reach: &mut Reach, log: &File) -> Result
         let to = here.join(&c.path);
         let r = (|| -> std::io::Result<()> {
             if let Some(parent) = to.parent() {
-                std::fs::create_dir_all(parent)?;
+                if made_dirs.insert(parent.to_path_buf()) {
+                    std::fs::create_dir_all(parent)?;
+                }
             }
             if c.dir {
                 return std::fs::create_dir_all(&to);
@@ -835,10 +849,10 @@ fn also_files(dir: &Path) -> Result<Vec<String>, String> {
             let prefix = prefix.to_string_lossy().replace('\\', "/");
             let files = tree_files(&top)?;
             if prefix.is_empty() {
-                return Ok(files);
+                return Ok(files.into_iter().map(|(f, _)| f).collect());
             }
             let lead = format!("{prefix}/");
-            return Ok(files.into_iter().filter_map(|f| f.strip_prefix(&lead).map(String::from)).collect());
+            return Ok(files.into_iter().filter_map(|(f, _)| f.strip_prefix(&lead).map(String::from)).collect());
         }
     }
     let mut out = vec![];
@@ -906,7 +920,7 @@ fn git_common(root: &Path) -> PathBuf {
 
 /// The files that make the tree: tracked ones and untracked ones git does
 /// not ignore, as they are on disk now.
-fn tree_files(root: &Path) -> Result<Vec<String>, String> {
+fn tree_files(root: &Path) -> Result<Vec<(String, std::fs::Metadata)>, String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -918,17 +932,27 @@ fn tree_files(root: &Path) -> Result<Vec<String>, String> {
     if !out.status.success() {
         return Err(format!("git ls-files: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
-    let mut files: Vec<String> = out
+    let mut files: Vec<(String, std::fs::Metadata)> = out
         .stdout
         .split(|b| *b == 0)
         .filter(|f| !f.is_empty())
-        .map(|f| String::from_utf8_lossy(f).to_string())
-        // Deleted but not staged, and submodules: nothing to send.
-        .filter(|f| root.join(f).symlink_metadata().is_ok_and(|m| !m.is_dir()))
+        .filter_map(|f| {
+            let name = String::from_utf8_lossy(f).to_string();
+            // Deleted but not staged, and submodules: nothing to send.
+            let m = root.join(&name).symlink_metadata().ok()?;
+            (!m.is_dir()).then_some((name, m))
+        })
         .collect();
-    files.sort();
-    files.dedup();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.dedup_by(|a, b| a.0 == b.0);
     Ok(files)
+}
+
+fn fnv_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for b in bytes {
+        h = (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 /// The image tag for this tree: its Dockerfile and the files it copies.
@@ -936,11 +960,21 @@ fn image_tag(r: &RemoteSpec, files: &[String]) -> String {
     let text = std::fs::read_to_string(r.root.join(&r.image)).unwrap_or_default();
     let mut h = crate::remote::fnv(text.as_bytes());
     let sources = copied(&text);
+    let mut buf = [0u8; 64 * 1024];
     for f in files {
         let wanted = sources.iter().any(|s| s.is_empty() || f == s || f.starts_with(&format!("{s}/")));
         if wanted {
-            let body = std::fs::read(r.root.join(f)).unwrap_or_default();
-            h = crate::remote::fnv(&[h.to_le_bytes().as_slice(), f.as_bytes(), &[0], &body].concat());
+            h = fnv_update(0xcbf2_9ce4_8422_2325, &h.to_le_bytes());
+            h = fnv_update(h, f.as_bytes());
+            h = fnv_update(h, &[0]);
+            if let Ok(mut file) = std::fs::File::open(r.root.join(f)) {
+                loop {
+                    match file.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => h = fnv_update(h, &buf[..n]),
+                    }
+                }
+            }
         }
     }
     let repo: String = r
@@ -1122,6 +1156,9 @@ mod tests {
         let files = vec!["main.c".to_string(), "req.txt".to_string()];
         let t1 = image_tag(&r, &files);
         assert!(t1.starts_with("yard/my-repo:"), "{t1}");
+        let h0 = crate::remote::fnv(b"FROM alpine\nCOPY req.txt /r\n");
+        let expected = crate::remote::fnv(&[h0.to_le_bytes().as_slice(), b"req.txt", &[0], b"a"].concat());
+        assert_eq!(t1, format!("yard/my-repo:{expected:016x}"));
         std::fs::write(d.join("main.c"), "y").unwrap();
         assert_eq!(image_tag(&r, &files), t1);
         std::fs::write(d.join("req.txt"), "b").unwrap();

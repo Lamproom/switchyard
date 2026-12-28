@@ -118,6 +118,7 @@ impl CopySaver {
 struct Wire {
     stdin: Option<ChildStdin>,
     waiting: VecDeque<Option<Sender<Reply>>>,
+    rh_sent: bool,
 }
 
 impl Wire {
@@ -154,6 +155,24 @@ pub struct Peer {
     lists: Arc<Mutex<(Option<MachineSummary>, f64)>>,
     /// Local clients watching this peer's live Roundhouse snapshots.
     rh_watchers: Vec<(u64, Stream)>,
+    /// Desired remote `rh_watch` state, updated on the event loop so async
+    /// worker writes can never reorder rapid `true`/`false` transitions.
+    rh_wanted: Arc<AtomicBool>,
+}
+
+fn sync_rh_watch(wire: Arc<Mutex<Wire>>, wanted: Arc<AtomicBool>, on: bool, workers: &WorkerPool) {
+    wanted.store(on, Ordering::SeqCst);
+    workers.spawn(move || {
+        if let Ok(mut w) = wire.lock() {
+            let want = wanted.load(Ordering::SeqCst);
+            if w.rh_sent != want {
+                let (tx, _rx) = channel();
+                if w.ask(&Request::RhWatch { on: want }, Some(tx)) {
+                    w.rh_sent = want;
+                }
+            }
+        }
+    });
 }
 
 /// What the summary needs of a peer to ask it for its lists.
@@ -168,7 +187,6 @@ pub struct SummaryAsk {
 
 impl Peer {
     fn new(cfg: PeerConfig, t: f64) -> Peer {
-        let runs = mirror_count(&cfg.name);
         let copy = Copy::load(&cfg.name);
         let lists: Option<MachineSummary> = std::fs::read_to_string(lists_file(&cfg.name)).ok().and_then(|t| serde_json::from_str(&t).ok());
         Peer {
@@ -179,13 +197,14 @@ impl Peer {
             reason: String::new(),
             copy,
             serve: None,
-            runs,
+            runs: 0,
             wire: Arc::new(Mutex::new(Wire::default())),
             gen: 0,
             next_try: t,
             wait: RETRY.0,
             child: Arc::new(Mutex::new(None)),
             rh_watchers: vec![],
+            rh_wanted: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -259,21 +278,33 @@ pub fn ask_summaries(asks: Vec<SummaryAsk>) -> Vec<MachineSummary> {
                 .and_then(|rx| rx.recv_timeout(until.saturating_duration_since(Instant::now())).ok())
                 .and_then(|r| r.summary)
                 .and_then(|s| s.machines.into_iter().next());
-            if let Ok(mut l) = a.lists.lock() {
-                if let Some(f) = fresh {
+            let to_save = if let Ok(mut l) = a.lists.lock() {
+                let save = if let Some(f) = fresh {
                     let t = now();
-                    if t - l.1 >= LISTS_SAVE || l.0.is_none() {
+                    let s = if t - l.1 >= LISTS_SAVE || l.0.is_none() {
                         l.1 = t;
-                        if let (Some(d), Ok(text)) = (lists_file(&a.name).parent(), serde_json::to_string(&f)) {
-                            let _ = std::fs::create_dir_all(d);
-                            let _ = crate::history::write_whole(&lists_file(&a.name), &text);
-                        }
-                    }
+                        serde_json::to_string(&f).ok()
+                    } else {
+                        None
+                    };
                     l.0 = Some(f);
-                }
+                    s
+                } else {
+                    None
+                };
                 if let Some(k) = l.0.as_ref() {
                     m.take_lists(k);
                 }
+                save
+            } else {
+                None
+            };
+            if let Some(text) = to_save {
+                let path = lists_file(&a.name);
+                if let Some(d) = path.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                let _ = crate::history::write_cache(&path, &text);
             }
             m
         })
@@ -339,7 +370,7 @@ impl Daemon {
             }
         }
         for p in old {
-            p.hang_up();
+            std::thread::spawn(move || p.hang_up());
         }
     }
 
@@ -376,10 +407,7 @@ impl Daemon {
                     self.dirty = true;
                 }
                 if came_up && !p.rh_watchers.is_empty() {
-                    if let Ok(mut w) = p.wire.lock() {
-                        let (tx, _rx) = channel();
-                        w.ask(&Request::RhWatch { on: true }, Some(tx));
-                    }
+                    sync_rh_watch(p.wire.clone(), p.rh_wanted.clone(), true, &self.workers);
                 }
                 // Its clock moves every time; what it says need not.
                 let same = copy_same(&p.copy, &c);
@@ -399,16 +427,13 @@ impl Daemon {
                 let had = p.rh_watchers.len();
                 p.rh_watchers.retain_mut(|(_, s)| s.write_all(line.as_bytes()).and_then(|()| s.flush()).is_ok());
                 if had > 0 && p.rh_watchers.is_empty() && p.state == "up" {
-                    if let Ok(mut w) = p.wire.lock() {
-                        let (tx, _rx) = channel();
-                        w.ask(&Request::RhWatch { on: false }, Some(tx));
-                    }
+                    sync_rh_watch(p.wire.clone(), p.rh_wanted.clone(), false, &self.workers);
                 }
             }
             PeerEvent::Runs(recs, count, first) => {
                 p.runs = count;
                 self.dirty = true;
-                if p.cfg.hooks && !first {
+                if p.cfg.hooks && !first && !recs.is_empty() {
                     // A link that was down brings what happened meanwhile at
                     // once: each task's latest run is what its hooks need.
                     let mut latest: BTreeMap<String, RunRecord> = BTreeMap::new();
@@ -509,6 +534,10 @@ fn shell_words(s: &str) -> String {
 
 /// Holds one link open until it drops; returns why it did.
 fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Child>>>, wire: &Arc<Mutex<Wire>>) -> String {
+    let mut runs_count = mirror_count(&cfg.name);
+    if runs_count > 0 {
+        let _ = tx.send(Msg::Peer(cfg.name.clone(), gen, PeerEvent::Runs(vec![], runs_count, true)));
+    }
     let mut child = match link_command(&cfg.ssh, &cfg.host, &cfg.yard, false).spawn() {
         Ok(c) => c,
         Err(e) => return format!("could not run {}: {e}", cfg.ssh.first().map(String::as_str).unwrap_or("ssh")),
@@ -517,7 +546,7 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
         return "no pipes to ssh".into();
     };
     if let Ok(mut w) = wire.lock() {
-        *w = Wire { stdin: Some(stdin), waiting: VecDeque::new() };
+        *w = Wire { stdin: Some(stdin), waiting: VecDeque::new(), rh_sent: false };
     }
     // ssh's own complaints, the last line kept as the reason.
     let said = Arc::new(Mutex::new(String::new()));
@@ -538,20 +567,26 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
         *s = Some(child);
     }
     let (mut after, mut seen) = mirror_cursor(&cfg.name);
-    let mut runs_count = mirror_count(&cfg.name);
     let mut first = after == 0.0;
     let ask = |req: &Request| -> bool { wire.lock().is_ok_and(|mut w| w.ask(req, None)) };
     let mut ok = ask(&Request::Subscribe { kind: SubKind::Snapshot });
     ok = ok && ask(&Request::Runs { after, limit: None });
     let mut rev = None;
     let mut refused = None;
-    for line in BufReader::new(stdout).lines() {
-        let Ok(line) = line else { break };
+    let mut reader = BufReader::with_capacity(64 * 1024, stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
         if !ok {
             break;
         }
         if line.starts_with("{\"event\"") {
-            match Event::decode(&line) {
+            match Event::decode(line) {
                 Event::Snapshot(snap) => {
                     // A run finished there: copy it.
                     if rev.is_some_and(|r| r != snap.history_rev) {
@@ -568,7 +603,7 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
             }
             continue;
         }
-        let Ok(reply) = serde_json::from_str::<Reply>(&line) else { continue };
+        let Ok(reply) = serde_json::from_str::<Reply>(line) else { continue };
         // Someone here asked for this one (a log): it is theirs.
         let waiter = wire.lock().ok().and_then(|mut w| w.waiting.pop_front()).flatten();
         if let Some(w) = waiter {
@@ -627,14 +662,16 @@ fn append_mirror(name: &str, recs: &[RunRecord], count: &mut usize) -> usize {
         let _ = std::fs::create_dir_all(d);
     }
     let mut added = 0usize;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let mut bw = std::io::BufWriter::with_capacity(32 * 1024, f);
         for r in recs {
             if let Ok(line) = serde_json::to_string(r) {
-                if writeln!(f, "{line}").is_ok() {
+                if bw.write_all(line.as_bytes()).is_ok() && bw.write_all(b"\n").is_ok() {
                     added += 1;
                 }
             }
         }
+        let _ = bw.flush();
     }
     *count += added;
     if crate::runlog::keep_small(&path) {
@@ -727,26 +764,38 @@ impl Daemon {
     }
 }
 
+fn opt_health_eq(a: Option<&serde_json::Value>, b: Option<&serde_json::Value>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => roundhouse::value_eq_ignore_clock(x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// Compares two peer copies while ignoring moving clock timestamps (`summary.now`
 /// and `health.now`) so unchanged peers do not rewrite `copy.json`.
 fn copy_same(a: &Copy, b: &Copy) -> bool {
-    if a.tasks != b.tasks || a.probes != b.probes {
-        return false;
-    }
-    let ah = a.health.as_ref().map(roundhouse::strip_now);
-    let bh = b.health.as_ref().map(roundhouse::strip_now);
-    if ah != bh {
+    if a.tasks != b.tasks || a.probes != b.probes || !opt_health_eq(a.health.as_ref(), b.health.as_ref()) {
         return false;
     }
     match (&a.summary, &b.summary) {
         (Some(sa), Some(sb)) => {
-            let mut sa = sa.clone();
-            let mut sb = sb.clone();
-            sa.now = 0.0;
-            sb.now = 0.0;
-            sa.health = sa.health.as_ref().map(roundhouse::strip_now);
-            sb.health = sb.health.as_ref().map(roundhouse::strip_now);
-            sa == sb
+            sa.name == sb.name
+                && sa.lamp == sb.lamp
+                && sa.tasks == sb.tasks
+                && sa.failing == sb.failing
+                && sa.overdue == sb.overdue
+                && sa.running == sb.running
+                && sa.next == sb.next
+                && sa.probes == sb.probes
+                && sa.probes_down == sb.probes_down
+                && sa.problems == sb.problems
+                && sa.problem_list == sb.problem_list
+                && sa.unreachable_since == sb.unreachable_since
+                && sa.jobs == sb.jobs
+                && sa.probe_list == sb.probe_list
+                && sa.probe_changes == sb.probe_changes
+                && opt_health_eq(sa.health.as_ref(), sb.health.as_ref())
         }
         (None, None) => true,
         _ => false,
@@ -797,10 +846,9 @@ impl Daemon {
         let was_empty = p.rh_watchers.is_empty();
         p.rh_watchers.push((conn, stream));
         if was_empty && p.state == "up" {
-            if let Ok(mut w) = p.wire.lock() {
-                let (tx, _rx) = channel();
-                w.ask(&Request::RhWatch { on: true }, Some(tx));
-            }
+            sync_rh_watch(p.wire.clone(), p.rh_wanted.clone(), true, &self.workers);
+        } else if was_empty {
+            p.rh_wanted.store(true, Ordering::SeqCst);
         }
     }
 
@@ -811,10 +859,9 @@ impl Daemon {
             let had = !p.rh_watchers.is_empty();
             p.rh_watchers.retain(|(c, _)| *c != conn);
             if had && p.rh_watchers.is_empty() && p.state == "up" {
-                if let Ok(mut w) = p.wire.lock() {
-                    let (tx, _rx) = channel();
-                    w.ask(&Request::RhWatch { on: false }, Some(tx));
-                }
+                sync_rh_watch(p.wire.clone(), p.rh_wanted.clone(), false, &self.workers);
+            } else if had && p.rh_watchers.is_empty() {
+                p.rh_wanted.store(false, Ordering::SeqCst);
             }
         }
     }

@@ -5,7 +5,9 @@ use anyhow::{bail, Context, Result};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::json;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -76,9 +78,38 @@ pub fn token(fresh: bool) -> Result<String> {
 }
 
 fn current_token() -> Option<String> {
-    let t = std::fs::read_to_string(token_file()).ok()?;
-    let t = t.trim();
-    (t.len() >= 32).then(|| t.to_string())
+    type TokenCache = Option<(std::time::SystemTime, u64, u64, Option<String>)>;
+    static CACHE: std::sync::OnceLock<Mutex<TokenCache>> = std::sync::OnceLock::new();
+    // Open the file on every check so `chmod 000` revokes immediately.
+    let mut f = std::fs::File::open(token_file()).ok()?;
+    let m = f.metadata().ok()?;
+    let modified = m.modified().unwrap_or(std::time::UNIX_EPOCH);
+    let len = m.len();
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        m.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0;
+    let meta = (modified, len, ino);
+    let mu = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = mu.lock() {
+        if let Some((cm, cl, ci, ref tok)) = *g {
+            if (cm, cl, ci) == meta {
+                return tok.clone();
+            }
+        }
+    }
+    let mut text = String::new();
+    let tok = f.read_to_string(&mut text).ok().and_then(|_| {
+        let t = text.trim();
+        (t.len() >= 32).then(|| t.to_string())
+    });
+    if let Ok(mut g) = mu.lock() {
+        *g = Some((meta.0, meta.1, meta.2, tok.clone()));
+    }
+    tok
 }
 
 fn protect(path: &std::path::Path) -> Result<()> {
@@ -231,60 +262,261 @@ pub fn pair(rest: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-/// Strips volatile resource meters so structural snapshot comparisons ignore 1 Hz noise.
-fn structural_key(snap: &Snapshot) -> String {
-    let mut s = snap.clone();
-    s.now = 0.0;
-    s.mainline.mem_available = 0;
-    s.mainline.current_mem = None;
-    for t in &mut s.tasks {
-        t.mem = None;
-        t.cpu = None;
-        t.mem_history.clear();
+fn hash_f64<H: Hasher>(h: &mut H, v: f64) {
+    v.to_bits().hash(h);
+}
+
+fn hash_json_ignore_clock<H: Hasher>(h: &mut H, v: &serde_json::Value, depth: u8) {
+    match v {
+        serde_json::Value::Null => 0u8.hash(h),
+        serde_json::Value::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        serde_json::Value::Number(n) => {
+            2u8.hash(h);
+            n.to_string().hash(h);
+        }
+        serde_json::Value::String(s) => {
+            3u8.hash(h);
+            s.hash(h);
+        }
+        serde_json::Value::Array(arr) => {
+            4u8.hash(h);
+            arr.len().hash(h);
+            for x in arr {
+                hash_json_ignore_clock(h, x, depth + 1);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            5u8.hash(h);
+            map.len().hash(h);
+            for (k, val) in map {
+                if depth == 0 && k == "now" {
+                    continue;
+                }
+                if depth == 1 && k == "uptime" {
+                    continue;
+                }
+                k.hash(h);
+                if depth == 0 && k == "host" {
+                    hash_json_ignore_clock(h, val, 1);
+                } else {
+                    hash_json_ignore_clock(h, val, depth + 1);
+                }
+            }
+        }
     }
-    for p in &mut s.places {
-        p.cores_used = 0.0;
-        p.mem_used = 0;
-        p.job_mem.clear();
-        p.job_cores.clear();
+}
+
+/// Zero-allocation structural hash ignoring volatile 1 Hz telemetry meters and clocks.
+fn hash_task_view<H: Hasher>(h: &mut H, t: &yard_core::model::TaskView) {
+    t.id.hash(h);
+    t.label.hash(h);
+    t.description.hash(h);
+    t.tags.hash(h);
+    t.pin.hash(h);
+    t.heavy.hash(h);
+    t.confirm.as_str().hash(h);
+    t.stop_confirm.as_str().hash(h);
+    t.shelf.hash(h);
+    t.stale.hash(h);
+    t.phase.hash(h);
+    hash_f64(h, t.since);
+    if let Some(s) = &t.step {
+        s.index.hash(h);
+        s.total.hash(h);
+        s.name.hash(h);
+        s.attempt.hash(h);
+    } else {
+        0u8.hash(h);
     }
-    for p in &mut s.probes {
-        p.checked = None;
-        p.ms = None;
-        p.next = 0.0;
+    t.message.hash(h);
+    if let Some(e) = &t.error {
+        e.index.hash(h);
+        e.text.hash(h);
+        e.file.hash(h);
+        e.line.hash(h);
+        e.col.hash(h);
+        e.matcher.hash(h);
+    } else {
+        0u8.hash(h);
     }
-    serde_json::to_string(&s).unwrap_or_default()
+    if let Some(l) = &t.last {
+        std::mem::discriminant(&l.outcome).hash(h);
+        hash_f64(h, l.at);
+        hash_f64(h, l.duration);
+        l.message.hash(h);
+    } else {
+        0u8.hash(h);
+    }
+    t.typical.map(f64::to_bits).hash(h);
+    t.queue_pos.hash(h);
+    t.schedule.hash(h);
+    t.next_run.map(f64::to_bits).hash(h);
+    t.next_label.hash(h);
+    t.overdue.as_ref().map(|o| (o.at.to_bits(), o.runs, &o.label, &o.why)).hash(h);
+    t.approval.as_ref().map(|a| (&a.state, &a.file, &a.what)).hash(h);
+    t.watched.hash(h);
+    t.target.as_ref().map(|tg| (&tg.name, &tg.sha, tg.dirty, tg.at.map(f64::to_bits), tg.behind, &tg.failed)).hash(h);
+    t.repo_targets.len().hash(h);
+    for tg in &t.repo_targets {
+        (&tg.name, &tg.sha, tg.dirty, tg.behind, &tg.failed).hash(h);
+    }
+    t.place.hash(h);
+    t.machine.hash(h);
+    t.unreachable.map(f64::to_bits).hash(h);
+    t.git.as_ref().map(|g| (&g.branch, g.dirty, g.ahead, g.behind, &g.head)).hash(h);
+}
+
+fn structural_hash(snap: &Snapshot) -> u64 {
+    let mut h = DefaultHasher::new();
+    snap.version.hash(&mut h);
+    snap.machine.hash(&mut h);
+    snap.has_editor.hash(&mut h);
+    snap.has_terminal.hash(&mut h);
+    snap.history_rev.hash(&mut h);
+    snap.battery.is_some().hash(&mut h);
+    if let Some(b) = snap.battery {
+        b.percent.hash(&mut h);
+        b.charging.hash(&mut h);
+    }
+    snap.tasks.len().hash(&mut h);
+    for t in &snap.tasks {
+        hash_task_view(&mut h, t);
+    }
+    snap.mainline.current.hash(&mut h);
+    snap.mainline.beside.hash(&mut h);
+    snap.mainline.queue.hash(&mut h);
+    snap.mainline.cap.hash(&mut h);
+    snap.mainline.waiting_memory.hash(&mut h);
+    snap.mainline.recent.len().hash(&mut h);
+    for r in &snap.mainline.recent {
+        (&r.task, &r.place, r.ended.to_bits(), r.code).hash(&mut h);
+        std::mem::discriminant(&r.outcome).hash(&mut h);
+    }
+    snap.mainline.waits.len().hash(&mut h);
+    for (k, w) in &snap.mainline.waits {
+        k.hash(h_ref(&mut h));
+        w.lanes.hash(&mut h);
+        w.why.hash(&mut h);
+    }
+    snap.problems.len().hash(&mut h);
+    for p in &snap.problems {
+        (&p.file, &p.message).hash(&mut h);
+    }
+    snap.places.len().hash(&mut h);
+    for p in &snap.places {
+        (&p.name, &p.state, p.since.to_bits(), &p.reason, &p.jobs, p.max_jobs, p.full, p.cores.map(f32::to_bits), p.mem, p.mem_asked)
+            .hash(&mut h);
+    }
+    snap.probes.len().hash(&mut h);
+    for p in &snap.probes {
+        (&p.id, &p.label, &p.kind, &p.after, p.fails_down, std::mem::discriminant(&p.status), p.since.to_bits(), &p.reason, p.fails)
+            .hash(&mut h);
+    }
+    snap.peers.len().hash(&mut h);
+    for p in &snap.peers {
+        (&p.name, &p.state, p.since.to_bits(), &p.reason, p.runs, p.tasks.len(), p.probes.len()).hash(&mut h);
+        if let Some(s) = &p.summary {
+            (&s.lamp, s.tasks, s.failing.len(), s.overdue.len(), s.running.len(), s.problems).hash(&mut h);
+        }
+        for t in &p.tasks {
+            hash_task_view(&mut h, t);
+        }
+        for pr in &p.probes {
+            (&pr.id, &pr.label, &pr.kind, &pr.after, pr.fails_down, std::mem::discriminant(&pr.status), pr.since.to_bits(), &pr.reason)
+                .hash(&mut h);
+        }
+        if let Some(hl) = &p.health {
+            hash_json_ignore_clock(&mut h, hl, 0);
+        }
+    }
+    if let Some(sv) = &snap.serve {
+        (&sv.name, &sv.state, &sv.jobs, sv.max_jobs, sv.full).hash(&mut h);
+    }
+    if let Some(hl) = &snap.health {
+        hash_json_ignore_clock(&mut h, hl, 0);
+    }
+    snap.inspection.as_ref().map(|i| (i.rev, i.act, i.tidy, i.repos)).hash(&mut h);
+    snap.tabs.len().hash(&mut h);
+    for t in &snap.tabs {
+        (&t.name, &t.tags).hash(&mut h);
+    }
+    h.finish()
+}
+
+fn h_ref<H>(h: &mut H) -> &mut H {
+    h
+}
+
+fn cached_wire_palette() -> WirePalette {
+    static PALETTE: std::sync::OnceLock<Mutex<(bool, Option<(std::time::SystemTime, u64)>, WirePalette)>> = std::sync::OnceLock::new();
+    let key =
+        bar_anchor::palette::theme_json_path().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| Some((m.modified().ok()?, m.len())));
+    let mu = PALETTE.get_or_init(|| Mutex::new((false, None, WirePalette::nord())));
+    if let Ok(g) = mu.lock() {
+        if g.0 && g.1 == key {
+            return g.2.clone();
+        }
+    }
+    let pal = WirePalette::active();
+    if let Ok(mut g) = mu.lock() {
+        *g = (true, key, pal.clone());
+    }
+    pal
+}
+
+fn gzip_bytes(data: &[u8]) -> Option<Arc<Vec<u8>>> {
+    if data.len() < 512 {
+        return None;
+    }
+    let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 4), flate2::Compression::fast());
+    enc.write_all(data).ok()?;
+    Some(Arc::new(enc.finish().ok()?))
+}
+
+struct CachedPayload {
+    key: (u64, u64),
+    json: Arc<String>,
+    gz: Option<Arc<Vec<u8>>>,
 }
 
 struct Current {
     version: u64,
-    structural: String,
+    structural: u64,
     built_at: Instant,
     machine: String,
     daemon_ok: bool,
     snap: Arc<Snapshot>,
+    built_ver: u64,
     screen_json: Arc<String>,
+    screen_gz: Option<Arc<Vec<u8>>>,
     glance_json: Arc<String>,
+    glance_gz: Option<Arc<Vec<u8>>>,
 }
 
 struct Server {
     demo: bool,
     token_override: Option<String>,
+    daemon_epoch: std::sync::atomic::AtomicU64,
     current: Mutex<Current>,
     changed: Condvar,
+    inspection_cache: Mutex<Option<CachedPayload>>,
+    history_cache: Mutex<Option<CachedPayload>>,
 }
 
 impl Server {
     fn from_snapshot(snap: Snapshot, demo: bool, version: u64, palette: WirePalette) -> Server {
-        let structural = structural_key(&snap);
+        let structural = structural_hash(&snap);
         let machine = if snap.machine.is_empty() { "local".into() } else { snap.machine.clone() };
-        let screen = wire::build_screen(&snap, version, demo, palette);
-        let glance = wire::build_glance(&snap, version);
+        let (screen, glance) = wire::build_screen_and_glance(&snap, version, demo, palette);
         let screen_json = Arc::new(serde_json::to_string(&screen).unwrap_or_else(|_| "{}".into()));
         let glance_json = Arc::new(serde_json::to_string(&glance).unwrap_or_else(|_| "{}".into()));
         Server {
             demo,
             token_override: None,
+            daemon_epoch: std::sync::atomic::AtomicU64::new(1),
             current: Mutex::new(Current {
                 version,
                 structural,
@@ -292,11 +524,24 @@ impl Server {
                 machine,
                 daemon_ok: true,
                 snap: Arc::new(snap),
+                built_ver: version,
                 screen_json,
+                screen_gz: None,
                 glance_json,
+                glance_gz: None,
             }),
             changed: Condvar::new(),
+            inspection_cache: Mutex::new(None),
+            history_cache: Mutex::new(None),
         }
+    }
+
+    fn bump_daemon_epoch(&self) {
+        self.daemon_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    fn epoch(&self) -> u64 {
+        self.daemon_epoch.load(Ordering::Acquire)
     }
 
     fn expected_token(&self) -> Option<String> {
@@ -312,7 +557,7 @@ impl Server {
     }
 
     fn ingest(&self, snap: Snapshot) {
-        let key = structural_key(&snap);
+        let key = structural_hash(&snap);
         let active = snap.tasks.iter().any(|t| t.phase.active()) || !snap.mainline.queue.is_empty();
         let now_s = model::now();
         let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
@@ -325,41 +570,108 @@ impl Server {
             return;
         }
         let version = (cur.version + 1).max(now_s.max(0.0) as u64);
-        let palette = WirePalette::active();
         let machine = if snap.machine.is_empty() { cur.machine.clone() } else { snap.machine.clone() };
-        let screen = wire::build_screen(&snap, version, self.demo, palette);
-        let glance = wire::build_glance(&snap, version);
-        let Ok(screen_s) = serde_json::to_string(&screen) else { return };
-        let Ok(glance_s) = serde_json::to_string(&glance) else { return };
         cur.version = version;
         cur.structural = key;
         cur.built_at = Instant::now();
         cur.machine = machine;
         cur.daemon_ok = true;
         cur.snap = Arc::new(snap);
-        cur.screen_json = Arc::new(screen_s);
-        cur.glance_json = Arc::new(glance_s);
+        // Leave `built_ver` behind so screen/glance JSON is built lazily on demand.
         drop(cur);
         self.changed.notify_all();
     }
 
-    fn screen_after(&self, after: Option<u64>, wait: Duration) -> Arc<String> {
-        let deadline = Instant::now() + wait;
-        let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(after) = after {
-            while cur.version == after {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                cur = self.changed.wait_timeout(cur, left).unwrap_or_else(|e| e.into_inner()).0;
-            }
-        }
-        cur.screen_json.clone()
+    fn revs(&self) -> (u64, u64, Option<u64>) {
+        let cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        (self.epoch(), cur.snap.history_rev, cur.snap.inspection.as_ref().map(|i| i.rev))
     }
 
-    fn glance(&self) -> Arc<String> {
-        self.current.lock().unwrap_or_else(|e| e.into_inner()).glance_json.clone()
+    fn ensure_built(&self, want_screen: bool, want_gz: bool) -> (u64, Body) {
+        let (need_build, snap) = {
+            let cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
+            let ver = cur.version;
+            if cur.built_ver == ver {
+                let json = if want_screen { cur.screen_json.clone() } else { cur.glance_json.clone() };
+                if want_gz && json.len() >= 512 {
+                    let cached = if want_screen { cur.screen_gz.clone() } else { cur.glance_gz.clone() };
+                    if let Some(gz) = cached {
+                        return (ver, Body::Gzip(gz));
+                    }
+                    drop(cur);
+                    if let Some(gz) = gzip_bytes(json.as_bytes()) {
+                        let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
+                        if cur.built_ver == ver && cur.version == ver {
+                            if want_screen {
+                                cur.screen_gz = Some(gz.clone());
+                            } else {
+                                cur.glance_gz = Some(gz.clone());
+                            }
+                        }
+                        return (ver, Body::Gzip(gz));
+                    }
+                }
+                return (ver, Body::Shared(json));
+            }
+            (ver, cur.snap.clone())
+        };
+        let palette = cached_wire_palette();
+        let (screen, glance) = wire::build_screen_and_glance(&snap, need_build, self.demo, palette);
+        let screen_json = Arc::new(serde_json::to_string(&screen).unwrap_or_else(|_| "{}".into()));
+        let glance_json = Arc::new(serde_json::to_string(&glance).unwrap_or_else(|_| "{}".into()));
+        let mut out_gz = None;
+        if want_gz {
+            let src = if want_screen { &screen_json } else { &glance_json };
+            out_gz = gzip_bytes(src.as_bytes());
+        }
+        let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if cur.version == need_build {
+            cur.built_ver = need_build;
+            cur.screen_json = screen_json.clone();
+            cur.glance_json = glance_json.clone();
+            cur.screen_gz = if want_screen { out_gz.clone() } else { None };
+            cur.glance_gz = if !want_screen { out_gz.clone() } else { None };
+        }
+        drop(cur);
+        if let Some(gz) = out_gz {
+            (need_build, Body::Gzip(gz))
+        } else {
+            let json = if want_screen { screen_json } else { glance_json };
+            (need_build, Body::Shared(json))
+        }
+    }
+
+    fn screen_after(&self, after: Option<u64>, wait: Duration, if_none_match: Option<&str>, want_gz: bool) -> (u16, Body, Option<String>) {
+        let deadline = Instant::now() + wait;
+        let ver = {
+            let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(after) = after {
+                while cur.version == after {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    cur = self.changed.wait_timeout(cur, left).unwrap_or_else(|e| e.into_inner()).0;
+                }
+            }
+            cur.version
+        };
+        let tag = format!("\"v{ver}\"");
+        if etag_matches(if_none_match, &tag) {
+            return (304, Body::Owned(String::new()), Some(tag));
+        }
+        let (built_ver, body) = self.ensure_built(true, want_gz);
+        (200, body, Some(format!("\"v{built_ver}\"")))
+    }
+
+    fn glance(&self, if_none_match: Option<&str>, want_gz: bool) -> (u16, Body, Option<String>) {
+        let ver = self.current.lock().unwrap_or_else(|e| e.into_inner()).version;
+        let tag = format!("\"v{ver}\"");
+        if etag_matches(if_none_match, &tag) {
+            return (304, Body::Owned(String::new()), Some(tag));
+        }
+        let (built_ver, body) = self.ensure_built(false, want_gz);
+        (200, body, Some(format!("\"v{built_ver}\"")))
     }
 
     fn hello(&self) -> String {
@@ -463,6 +775,7 @@ pub fn serve(rest: &[String]) -> Result<i32> {
 fn follow_daemon(server: Arc<Server>) {
     loop {
         if let Ok(events) = protocol::subscribe(SubKind::Snapshot) {
+            server.bump_daemon_epoch();
             for ev in events {
                 match ev {
                     Ok(Event::Snapshot(snap)) => server.ingest(*snap),
@@ -502,13 +815,28 @@ fn ignore_sigpipe() {
 enum Body {
     Owned(String),
     Shared(Arc<String>),
+    Gzip(Arc<Vec<u8>>),
 }
 
 impl Body {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Body::Owned(s) => s.as_bytes(),
+            Body::Shared(s) => s.as_bytes(),
+            Body::Gzip(b) => b.as_slice(),
+        }
+    }
+
+    fn is_gzip(&self) -> bool {
+        matches!(self, Body::Gzip(_))
+    }
+
+    #[cfg(test)]
     fn as_str(&self) -> &str {
         match self {
             Body::Owned(s) => s,
             Body::Shared(s) => s,
+            Body::Gzip(_) => panic!("unexpected gzip body"),
         }
     }
 }
@@ -516,23 +844,40 @@ impl Body {
 trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
 
-struct Until<'a, R: Read> {
-    inner: &'a mut R,
-    at: Instant,
+struct UntilStream {
+    inner: Box<dyn Stream>,
+    deadline: Option<Instant>,
 }
 
-impl<R: Read> Read for Until<'_, R> {
+impl Read for UntilStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if Instant::now() > self.at {
-            return Err(std::io::ErrorKind::TimedOut.into());
+        if let Some(at) = self.deadline {
+            if Instant::now() > at {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
         }
-        self.inner.read(buf)
+        let n = self.inner.read(buf)?;
+        if n > 0 && self.deadline.is_none() {
+            self.deadline = Some(Instant::now() + ARRIVE);
+        }
+        Ok(n)
     }
 }
 
-fn head_line(r: &mut impl BufRead, line: &mut String) -> Result<usize> {
+impl Write for UntilStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn head_line(r: &mut impl BufRead, line: &mut String, budget: &mut usize) -> Result<usize> {
     line.clear();
-    let n = r.read_line(line)?;
+    let n = r.by_ref().take(*budget as u64).read_line(line)?;
+    *budget = budget.saturating_sub(n);
     if n > 0 && !line.ends_with('\n') {
         bail!("request head is too long or truncated");
     }
@@ -544,13 +889,17 @@ struct HttpReq {
     path: String,
     query: String,
     auth: Option<String>,
+    if_none_match: Option<String>,
+    accept_gzip: bool,
+    close: bool,
 }
 
-fn read_request(r: &mut impl Read) -> Result<HttpReq> {
-    let mut r = BufReader::new(Until { inner: r, at: Instant::now() + ARRIVE });
-    let mut head = r.by_ref().take(MAX_HEAD);
+fn read_request(r: &mut impl BufRead) -> Result<HttpReq> {
+    let mut budget = MAX_HEAD as usize;
     let mut line = String::new();
-    head_line(&mut head, &mut line)?;
+    // Wait for the request line with the connection's idle timeout; start ARRIVE once bytes begin.
+    head_line(r, &mut line, &mut budget)?;
+    let deadline = Instant::now() + ARRIVE;
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("/").to_string();
@@ -559,22 +908,36 @@ fn read_request(r: &mut impl Read) -> Result<HttpReq> {
         None => (target, String::new()),
     };
     let mut auth = None;
+    let mut if_none_match = None;
+    let mut accept_gzip = false;
+    let mut close = false;
     for _ in 0..100 {
-        if head_line(&mut head, &mut line)? == 0 || line.trim().is_empty() {
+        if Instant::now() > deadline {
+            bail!("request head timed out");
+        }
+        if head_line(r, &mut line, &mut budget)? == 0 || line.trim().is_empty() {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("authorization") {
+            let k = k.trim();
+            if k.eq_ignore_ascii_case("authorization") {
                 auth = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("if-none-match") {
+                if_none_match = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("accept-encoding") {
+                accept_gzip = v.to_ascii_lowercase().contains("gzip");
+            } else if k.eq_ignore_ascii_case("connection") && v.to_ascii_lowercase().contains("close") {
+                close = true;
             }
         }
     }
-    Ok(HttpReq { method, path, query, auth })
+    Ok(HttpReq { method, path, query, auth, if_none_match, accept_gzip, close })
 }
 
-fn respond(w: &mut impl Write, status: u16, body: &str) -> std::io::Result<()> {
+fn respond(w: &mut impl Write, status: u16, body: &Body, etag: Option<&str>, keep_alive: bool) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
+        304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
@@ -582,16 +945,41 @@ fn respond(w: &mut impl Write, status: u16, body: &str) -> std::io::Result<()> {
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
-    write!(
-        w,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )?;
-    w.flush()
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    let mut bw = BufWriter::with_capacity(16 * 1024, w);
+    if status == 304 {
+        if let Some(tag) = etag {
+            write!(bw, "HTTP/1.1 304 Not Modified\r\nETag: {tag}\r\nCache-Control: no-store\r\nConnection: {conn}\r\n\r\n")?;
+        } else {
+            write!(bw, "HTTP/1.1 304 Not Modified\r\nCache-Control: no-store\r\nConnection: {conn}\r\n\r\n")?;
+        }
+        return bw.flush();
+    }
+    let bytes = body.as_bytes();
+    let enc = if body.is_gzip() { "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n" } else { "" };
+    if let Some(tag) = etag {
+        write!(
+            bw,
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{enc}Content-Length: {}\r\nETag: {tag}\r\nCache-Control: no-store\r\nConnection: {conn}\r\n\r\n",
+            bytes.len()
+        )?;
+    } else {
+        write!(
+            bw,
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{enc}Content-Length: {}\r\nCache-Control: no-store\r\nConnection: {conn}\r\n\r\n",
+            bytes.len()
+        )?;
+    }
+    bw.write_all(bytes)?;
+    bw.flush()
 }
 
-fn err_json(status: u16, msg: &str) -> (u16, Body) {
-    (status, Body::Owned(json!({ "error": msg }).to_string()))
+fn err_json(status: u16, msg: &str) -> (u16, Body, Option<String>) {
+    (status, Body::Owned(json!({ "error": msg }).to_string()), None)
+}
+
+fn etag_matches(header: Option<&str>, etag: &str) -> bool {
+    header.is_some_and(|h| h.split(',').any(|t| t.trim() == etag || t.trim() == "*"))
 }
 
 fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
@@ -602,7 +990,7 @@ fn query_u64(query: &str, key: &str) -> Option<u64> {
     query_param(query, key).and_then(|v| v.parse().ok())
 }
 
-fn route(server: &Server, req: &HttpReq, wait: Duration) -> (u16, Body) {
+fn route(server: &Server, req: &HttpReq, wait: Duration) -> (u16, Body, Option<String>) {
     let bearer = req.auth.as_deref().and_then(|a| a.strip_prefix("Bearer ")).unwrap_or("");
     if !server.expected_token().is_some_and(|t| same_bytes(bearer.trim(), &t)) {
         return err_json(401, "This phone is not paired. Run `yard pair` on the host.");
@@ -612,17 +1000,26 @@ fn route(server: &Server, req: &HttpReq, wait: Duration) -> (u16, Body) {
     }
     let path = req.path.trim_end_matches('/');
     match path {
-        "/v1/hello" => (200, Body::Owned(server.hello())),
-        "/v1/screen" => (200, Body::Shared(server.screen_after(query_u64(&req.query, "after"), wait))),
-        "/v1/glance" => (200, Body::Shared(server.glance())),
-        "/v1/history" => history_route(server, &req.query),
-        "/v1/inspection" => inspection_route(server),
-        p if p.starts_with("/v1/log/") => log_route(server, &p["/v1/log/".len()..], &req.query),
+        "/v1/hello" => (200, Body::Owned(server.hello()), None),
+        "/v1/screen" => server.screen_after(query_u64(&req.query, "after"), wait, req.if_none_match.as_deref(), req.accept_gzip),
+        "/v1/glance" => server.glance(req.if_none_match.as_deref(), req.accept_gzip),
+        "/v1/history" => history_route(server, &req.query, req.accept_gzip),
+        "/v1/inspection" => inspection_route(server, req.accept_gzip),
+        p if p.starts_with("/v1/log/") => log_route(server, &p["/v1/log/".len()..], &req.query, req.accept_gzip),
         _ => err_json(404, "Nothing lives there."),
     }
 }
 
-fn history_route(server: &Server, query: &str) -> (u16, Body) {
+fn maybe_gz_owned(json: String, want_gz: bool) -> Body {
+    if want_gz {
+        if let Some(gz) = gzip_bytes(json.as_bytes()) {
+            return Body::Gzip(gz);
+        }
+    }
+    Body::Owned(json)
+}
+
+fn history_route(server: &Server, query: &str, want_gz: bool) -> (u16, Body, Option<String>) {
     let task = query_param(query, "task").and_then(pct_decode).filter(|s| !s.is_empty());
     let limit = query_u64(query, "limit").map(|n| (n as usize).clamp(1, MAX_HISTORY_LIMIT));
     if server.demo {
@@ -637,12 +1034,55 @@ fn history_route(server: &Server, query: &str) -> (u16, Body) {
                 h.records.drain(..keep);
             }
         }
-        return (200, Body::Owned(serde_json::to_string(&h).unwrap_or_else(|_| "{}".into())));
+        return (200, maybe_gz_owned(serde_json::to_string(&h).unwrap_or_else(|_| "{}".into()), want_gz), None);
     }
-    let limit = if task.is_none() && limit.is_none() { Some(DEFAULT_HISTORY_LIMIT) } else { limit };
+    let is_default = task.is_none() && matches!(limit, None | Some(DEFAULT_HISTORY_LIMIT));
+    let (epoch, hist_rev, _) = server.revs();
+    let cache_key = (epoch, hist_rev);
+    if is_default {
+        if let Ok(g) = server.history_cache.lock() {
+            if let Some(ref c) = *g {
+                if c.key == cache_key {
+                    if want_gz && c.json.len() >= 512 {
+                        if let Some(ref gz) = c.gz {
+                            return (200, Body::Gzip(gz.clone()), None);
+                        }
+                        let json = c.json.clone();
+                        drop(g);
+                        if let Some(gz) = gzip_bytes(json.as_bytes()) {
+                            if let Ok(mut g) = server.history_cache.lock() {
+                                if let Some(ref mut c) = *g {
+                                    if c.key == cache_key {
+                                        c.gz = Some(gz.clone());
+                                    }
+                                }
+                            }
+                            return (200, Body::Gzip(gz), None);
+                        }
+                        return (200, Body::Shared(json), None);
+                    }
+                    return (200, Body::Shared(c.json.clone()), None);
+                }
+            }
+        }
+    }
+    let limit = if is_default { Some(DEFAULT_HISTORY_LIMIT) } else { limit };
     match protocol::request(&Request::History { id: task, limit }) {
         Ok(r) if r.ok => match r.history {
-            Some(h) => (200, Body::Owned(serde_json::to_string(&h).unwrap_or_else(|_| "{}".into()))),
+            Some(h) => {
+                let json = Arc::new(serde_json::to_string(&h).unwrap_or_else(|_| "{}".into()));
+                let gz = if want_gz { gzip_bytes(json.as_bytes()) } else { None };
+                if is_default {
+                    if let Ok(mut g) = server.history_cache.lock() {
+                        *g = Some(CachedPayload { key: cache_key, json: json.clone(), gz: gz.clone() });
+                    }
+                }
+                if let Some(gz) = gz {
+                    (200, Body::Gzip(gz), None)
+                } else {
+                    (200, Body::Shared(json), None)
+                }
+            }
             None => err_json(503, "The daemon returned no history."),
         },
         Ok(r) => err_json(503, r.error.as_deref().unwrap_or("History request failed.")),
@@ -650,7 +1090,7 @@ fn history_route(server: &Server, query: &str) -> (u16, Body) {
     }
 }
 
-fn log_route(server: &Server, raw_id: &str, query: &str) -> (u16, Body) {
+fn log_route(server: &Server, raw_id: &str, query: &str, want_gz: bool) -> (u16, Body, Option<String>) {
     let Some(id) = pct_decode(raw_id).filter(|s| !s.is_empty()) else {
         return err_json(400, "Invalid task id.");
     };
@@ -663,18 +1103,18 @@ fn log_route(server: &Server, raw_id: &str, query: &str) -> (u16, Body) {
         } else {
             reply
         };
-        return (200, Body::Owned(serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into())));
+        return (200, maybe_gz_owned(serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into()), want_gz), None);
     }
     let (phase, err_text) = server.task_meta(&id);
     match protocol::request(&Request::Log { id: id.clone(), run, from }) {
         Ok(r) if r.ok => {
             let chunk = r.log.unwrap_or_default();
             let reply = wire::build_log_reply(&id, run, chunk, phase, err_text.as_deref());
-            (200, Body::Owned(serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into())))
+            (200, maybe_gz_owned(serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into()), want_gz), None)
         }
         Ok(r) => {
             let msg = r.error.unwrap_or_else(|| "Log unavailable.".into());
-            // Ephemeral `exec.*` jobs leave `Snapshot.tasks` as soon as they finish; fall back to their latest History copy.
+            // Ephemeral or removed tasks (including peer execs) fall back to their latest History copy.
             if run.is_none() && msg.contains("no task named") {
                 if let Some(rec) = latest_history_record(&id) {
                     if let Ok(hr) = protocol::request(&Request::Log { id: id.clone(), run: Some(rec.run), from }) {
@@ -683,7 +1123,7 @@ fn log_route(server: &Server, raw_id: &str, query: &str) -> (u16, Body) {
                             let hphase = phase_of_outcome(rec.outcome);
                             let herr = rec.error.map(|e| e.text).or(rec.message);
                             let reply = wire::build_log_reply(&id, Some(rec.run), chunk, hphase, herr.as_deref());
-                            return (200, Body::Owned(serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into())));
+                            return (200, maybe_gz_owned(serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into()), want_gz), None);
                         }
                     }
                 }
@@ -711,19 +1151,61 @@ fn latest_history_record(id: &str) -> Option<yard_core::history::RunRecord> {
     r.history?.records.into_iter().max_by(|a, b| a.ended.total_cmp(&b.ended))
 }
 
-fn inspection_route(server: &Server) -> (u16, Body) {
+fn inspection_route(server: &Server, want_gz: bool) -> (u16, Body, Option<String>) {
     if server.demo {
-        return (200, Body::Owned(json!({ "configured": false }).to_string()));
+        return (200, Body::Owned(json!({ "configured": false }).to_string()), None);
+    }
+    let (epoch, _, insp_rev) = server.revs();
+    if let Some(rev) = insp_rev {
+        let key = (epoch, rev);
+        if let Ok(g) = server.inspection_cache.lock() {
+            if let Some(ref c) = *g {
+                if c.key == key {
+                    if want_gz && c.json.len() >= 512 {
+                        if let Some(ref gz) = c.gz {
+                            return (200, Body::Gzip(gz.clone()), None);
+                        }
+                        let json = c.json.clone();
+                        drop(g);
+                        if let Some(gz) = gzip_bytes(json.as_bytes()) {
+                            if let Ok(mut g) = server.inspection_cache.lock() {
+                                if let Some(ref mut c) = *g {
+                                    if c.key == key {
+                                        c.gz = Some(gz.clone());
+                                    }
+                                }
+                            }
+                            return (200, Body::Gzip(gz), None);
+                        }
+                        return (200, Body::Shared(json), None);
+                    }
+                    return (200, Body::Shared(c.json.clone()), None);
+                }
+            }
+        }
     }
     match protocol::request(&Request::Inspection) {
         Ok(r) if r.ok => match r.inspection {
-            Some(ins) => (200, Body::Owned(serde_json::to_string(&ins).unwrap_or_else(|_| "{}".into()))),
-            None => (200, Body::Owned(json!({ "configured": false }).to_string())),
+            Some(ins) => {
+                let json = Arc::new(serde_json::to_string(&ins).unwrap_or_else(|_| "{}".into()));
+                let gz = if want_gz { gzip_bytes(json.as_bytes()) } else { None };
+                if let Some(rev) = insp_rev {
+                    if let Ok(mut g) = server.inspection_cache.lock() {
+                        *g = Some(CachedPayload { key: (epoch, rev), json: json.clone(), gz: gz.clone() });
+                    }
+                }
+                if let Some(gz) = gz {
+                    (200, Body::Gzip(gz), None)
+                } else {
+                    (200, Body::Shared(json), None)
+                }
+            }
+            None => (200, Body::Owned(json!({ "configured": false }).to_string()), None),
         },
         Ok(r) => {
             let msg = r.error.unwrap_or_default();
             if msg.contains("Inspection is off") {
-                (200, Body::Owned(json!({ "configured": false }).to_string()))
+                (200, Body::Owned(json!({ "configured": false }).to_string()), None)
             } else {
                 err_json(503, &msg)
             }
@@ -734,22 +1216,35 @@ fn inspection_route(server: &Server) -> (u16, Body) {
 
 fn handle(server: &Server, tcp: TcpStream, tls: Option<Arc<rustls::ServerConfig>>) {
     let peer = tcp.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
-    let _ = tcp.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(ARRIVE));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(15)));
-    let mut stream: Box<dyn Stream> = match tls {
+    let stream: Box<dyn Stream> = match tls {
         Some(cfg) => match rustls::ServerConnection::new(cfg) {
             Ok(conn) => Box::new(rustls::StreamOwned::new(conn, tcp)),
             Err(_) => return,
         },
         None => Box::new(tcp),
     };
-    let req = match read_request(&mut stream) {
-        Ok(r) if !r.method.is_empty() => r,
-        _ => return,
-    };
-    let (status, body) = route(server, &req, LONG_POLL);
-    let _ = respond(&mut stream, status, body.as_str());
-    eprintln!("{peer} {} {} {status}", shown(&req.method), shown(&req.path));
+    let mut reader = BufReader::with_capacity(8 * 1024, UntilStream { inner: stream, deadline: None });
+    loop {
+        reader.get_mut().deadline = if reader.buffer().is_empty() { None } else { Some(Instant::now() + ARRIVE) };
+        let req = match read_request(&mut reader) {
+            Ok(r) if !r.method.is_empty() => r,
+            _ => return,
+        };
+        reader.get_mut().deadline = None;
+        let (status, body, etag) = route(server, &req, LONG_POLL);
+        // Drop unauthenticated or malformed clients immediately instead of holding a seat.
+        let keep_alive = !req.close && !matches!(status, 400 | 401 | 405);
+        if respond(reader.get_mut(), status, &body, etag.as_deref(), keep_alive).is_err() {
+            return;
+        }
+        eprintln!("{peer} {} {} {status}", shown(&req.method), shown(&req.path));
+        if !keep_alive {
+            return;
+        }
+    }
 }
 
 fn shown(s: &str) -> String {
@@ -769,7 +1264,15 @@ mod tests {
     }
 
     fn req(method: &str, path: &str, query: &str, token: Option<&str>) -> HttpReq {
-        HttpReq { method: method.into(), path: path.into(), query: query.into(), auth: token.map(|t| format!("Bearer {t}")) }
+        HttpReq {
+            method: method.into(),
+            path: path.into(),
+            query: query.into(),
+            auth: token.map(|t| format!("Bearer {t}")),
+            if_none_match: None,
+            accept_gzip: false,
+            close: true,
+        }
     }
 
     #[test]
@@ -787,28 +1290,33 @@ mod tests {
         let s = test_server();
         let tok = "a".repeat(64);
 
-        let (st, body) = route(&s, &req("GET", "/v1/hello", "", Some(&tok)), Duration::ZERO);
+        let (st, body, _) = route(&s, &req("GET", "/v1/hello", "", Some(&tok)), Duration::ZERO);
         assert_eq!(st, 200);
         let hello: serde_json::Value = serde_json::from_str(body.as_str()).unwrap();
         assert_eq!((hello["wire"].as_u64(), hello["version"].as_u64(), hello["machine"].as_str()), (Some(1), Some(7), Some("desk")));
 
-        let (st, body) = route(&s, &req("GET", "/v1/screen", "after=7", Some(&tok)), Duration::from_millis(5));
+        let (st, body, etag) = route(&s, &req("GET", "/v1/screen", "after=7", Some(&tok)), Duration::from_millis(5));
         assert_eq!(st, 200);
+        assert_eq!(etag.as_deref(), Some("\"v7\""));
         let screen: wire::Screen = serde_json::from_str(body.as_str()).unwrap();
         assert_eq!(screen.version, 7);
         assert_eq!(screen.depots.len(), 3);
 
-        let (st, body) = route(&s, &req("GET", "/v1/glance", "", Some(&tok)), Duration::ZERO);
+        let mut cond = req("GET", "/v1/screen", "after=7", Some(&tok));
+        cond.if_none_match = Some("\"v7\"".into());
+        assert_eq!(route(&s, &cond, Duration::from_millis(5)).0, 304);
+
+        let (st, body, _) = route(&s, &req("GET", "/v1/glance", "", Some(&tok)), Duration::ZERO);
         assert_eq!(st, 200);
         let glance: wire::Glance = serde_json::from_str(body.as_str()).unwrap();
         assert_eq!(glance.active_count, 2);
 
-        let (st, body) = route(&s, &req("GET", "/v1/history", "task=atlas-deploy", Some(&tok)), Duration::ZERO);
+        let (st, body, _) = route(&s, &req("GET", "/v1/history", "task=atlas-deploy", Some(&tok)), Duration::ZERO);
         assert_eq!(st, 200);
         let hist: protocol::HistoryData = serde_json::from_str(body.as_str()).unwrap();
         assert!(hist.records.iter().all(|r| r.task == "atlas-deploy"));
 
-        let (st, body) = route(&s, &req("GET", "/v1/log/atlas-deploy", "", Some(&tok)), Duration::ZERO);
+        let (st, body, _) = route(&s, &req("GET", "/v1/log/atlas-deploy", "", Some(&tok)), Duration::ZERO);
         assert_eq!(st, 200);
         let log: wire::LogReply = serde_json::from_str(body.as_str()).unwrap();
         assert!(log.error_line.is_some());
@@ -829,15 +1337,41 @@ mod tests {
     }
 
     #[test]
-    fn structural_key_ignores_live_memory_and_cpu() {
+    fn structural_hash_ignores_live_memory_and_cpu() {
         let mut a = wire::demo::snapshot();
         let mut b = a.clone();
         b.now += 5.0;
         b.mainline.mem_available -= 1024;
         b.tasks[0].mem = Some(999);
         b.tasks[0].cpu = Some(3.5);
-        assert_eq!(structural_key(&a), structural_key(&b));
+        assert_eq!(structural_hash(&a), structural_hash(&b));
         a.tasks[0].phase = Phase::Failed;
-        assert_ne!(structural_key(&a), structural_key(&b));
+        assert_ne!(structural_hash(&a), structural_hash(&b));
+    }
+
+    #[test]
+    fn screen_gzip_and_peer_task_hash() {
+        let s = test_server();
+        let tok = "a".repeat(64);
+        let mut gz_req = req("GET", "/v1/screen", "", Some(&tok));
+        gz_req.accept_gzip = true;
+        let (st, body, etag) = route(&s, &gz_req, Duration::ZERO);
+        assert_eq!(st, 200);
+        assert_eq!(etag.as_deref(), Some("\"v7\""));
+        assert!(body.is_gzip());
+        let mut dec = flate2::read::GzDecoder::new(body.as_bytes());
+        let mut text = String::new();
+        dec.read_to_string(&mut text).unwrap();
+        let screen: wire::Screen = serde_json::from_str(&text).unwrap();
+        assert_eq!(screen.version, 7);
+
+        let mut a = wire::demo::snapshot();
+        let mut ptask = a.tasks[0].clone();
+        ptask.id = "peer.t1".into();
+        ptask.machine = Some("peer".into());
+        a.peers.push(yard_core::model::PeerView { name: "peer".into(), state: "up".into(), tasks: vec![ptask], ..Default::default() });
+        let mut b = a.clone();
+        b.peers[0].tasks[0].queue_pos = Some(3);
+        assert_ne!(structural_hash(&a), structural_hash(&b));
     }
 }

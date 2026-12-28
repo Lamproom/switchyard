@@ -45,12 +45,18 @@ fn find(all: &[Passed], dir: &str, argv: &[String], tree: &str) -> Option<f64> {
 /// Keeps that `argv` passed in `dir` on `tree`, newest last.
 pub fn record(dir: &str, argv: &[String], tree: &str, at: f64) {
     let path = store();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let lock_path = path.with_extension("json.lock");
+    let lock = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&lock_path).ok();
+    let _guard = lock.as_ref().and_then(|f| f.lock().ok());
     let mut all = load(&path);
     add(&mut all, Passed { dir: dir.into(), argv: argv.to_vec(), tree: tree.into(), at });
     if let Ok(b) = serde_json::to_vec(&all) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, b).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, b).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
@@ -64,29 +70,82 @@ fn add(all: &mut Vec<Passed>, p: Passed) {
     }
 }
 
-fn git(dir: &Path, index: Option<&Path>, args: &[&str]) -> Option<String> {
+fn git_raw_opts(dir: &Path, index: Option<&Path>, no_locks: bool, args: &[&str]) -> Option<String> {
     let mut c = Command::new("git");
     c.arg("-C").arg(dir).args(args).stdin(Stdio::null()).stderr(Stdio::null());
     if let Some(i) = index {
         c.env("GIT_INDEX_FILE", i);
     }
+    if no_locks {
+        c.env("GIT_OPTIONAL_LOCKS", "0");
+    }
     let out = c.output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn git_raw(dir: &Path, index: Option<&Path>, args: &[&str]) -> Option<String> {
+    git_raw_opts(dir, index, false, args)
+}
+
+fn git(dir: &Path, index: Option<&Path>, args: &[&str]) -> Option<String> {
+    git_raw(dir, index, args).map(|s| s.trim().to_string())
+}
+
+fn unique_tmp_index() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    std::env::temp_dir().join(format!("yard-once-{}-{}.index", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)))
 }
 
 /// The git tree of `dir`'s working tree as it stands, or None outside a
 /// repository (or when git cannot say).
 pub fn tree(dir: &Path) -> Option<String> {
-    let top = PathBuf::from(git(dir, None, &["rev-parse", "--show-toplevel"])?);
-    let index = git(&top, None, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
-    let tmp = std::env::temp_dir().join(format!("yard-once-{}.index", std::process::id()));
-    // Starting from the real index keeps git's stat cache: only changed files
-    // are read again. A repository with no commits yet has none.
+    let (top, gitdir, _commondir) = crate::sys::git_root_dirs_fast(dir).or_else(|| {
+        let top = PathBuf::from(git(dir, None, &["rev-parse", "--show-toplevel"])?);
+        let (g, c) = crate::sys::resolve_git_dirs(&top)?;
+        Some((top, g, c))
+    })?;
+    let index = gitdir.join("index");
+    let tmp = unique_tmp_index();
+    let tmp_lock = PathBuf::from(format!("{}.lock", tmp.display()));
+    // Starting from a copy of the real index keeps git's stat cache without
+    // touching or locking the real index. A repository with no commits yet has none.
     if std::fs::copy(&index, &tmp).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    let tree = git(&top, Some(&tmp), &["add", "-A"]).and_then(|_| git(&top, Some(&tmp), &["write-tree"]));
+    // Run `git status` (no optional locks) alongside `git add -A` on the temp
+    // index so dirty trees don't pay `status` serially before `add -A`, while
+    // clean trees still return early once `HEAD^{tree}` resolves.
+    let mut add_child = Command::new("git")
+        .arg("-C")
+        .arg(&top)
+        .args(["add", "-A"])
+        .env("GIT_INDEX_FILE", &tmp)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok();
+    if let Some(st) = git_raw_opts(&top, None, true, &["status", "--porcelain=v1", "--untracked-files=normal"]) {
+        if st.is_empty() {
+            if let Some(t) = git(&top, None, &["rev-parse", "HEAD^{tree}"]).filter(|t| !t.is_empty()) {
+                if let Some(mut ch) = add_child.take() {
+                    let _ = ch.kill();
+                    let _ = ch.wait();
+                }
+                let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::remove_file(&tmp_lock);
+                return Some(t);
+            }
+        }
+    }
+    let added = match add_child {
+        Some(mut ch) => ch.wait().is_ok_and(|s| s.success()),
+        None => false,
+    };
+    let tree = if added { git(&top, Some(&tmp), &["write-tree"]) } else { None };
     let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&tmp_lock);
     tree.filter(|t| !t.is_empty())
 }
 
@@ -119,5 +178,45 @@ mod tests {
         }
         assert_eq!(all.len(), KEEP);
         assert_eq!(all[0].tree, "t3");
+    }
+
+    #[test]
+    fn tree_handles_clean_unstaged_and_staged_states() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("yard-once-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let s = Command::new("git").arg("-C").arg(&dir).args(args).status().unwrap();
+            assert!(s.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-q", "-m", "init"]);
+
+        let clean = tree(&dir).unwrap();
+        assert_eq!(clean, git(&dir, None, &["rev-parse", "HEAD^{tree}"]).unwrap());
+
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        let unstaged = tree(&dir).unwrap();
+        assert_ne!(unstaged, clean, "unstaged edit must not return HEAD tree");
+        let tmp_idx = std::env::temp_dir().join(format!("yard-once-verify-{}.idx", std::process::id()));
+        std::fs::copy(dir.join(".git").join("index"), &tmp_idx).unwrap();
+        git(&dir, Some(&tmp_idx), &["add", "-A"]).unwrap();
+        let expected_unstaged = git(&dir, Some(&tmp_idx), &["write-tree"]).unwrap();
+        let _ = std::fs::remove_file(&tmp_idx);
+        assert_eq!(unstaged, expected_unstaged);
+
+        run(&["add", "a.txt"]);
+        let staged = tree(&dir).unwrap();
+        assert_eq!(staged, expected_unstaged);
+        assert_eq!(staged, git(&dir, None, &["write-tree"]).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

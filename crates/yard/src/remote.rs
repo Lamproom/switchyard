@@ -41,18 +41,18 @@ const LOST_AFTER: Duration = Duration::from_secs(600);
 /// wrapper named there is found as a step would find it. The daemon's own
 /// PATH is its service manager's. The runner already runs with it, so there
 /// it is never set.
-static PLACE_ENV: std::sync::RwLock<Option<BTreeMap<String, String>>> = std::sync::RwLock::new(None);
+static PLACE_ENV: std::sync::RwLock<Option<std::sync::Arc<BTreeMap<String, String>>>> = std::sync::RwLock::new(None);
 
 /// Sets the environment those commands run with in this process.
 pub fn set_env(env: BTreeMap<String, String>) {
     if let Ok(mut e) = PLACE_ENV.write() {
-        *e = Some(env);
+        *e = Some(std::sync::Arc::new(env));
     }
 }
 
 fn place_env(c: &mut Command) {
     if let Some(env) = PLACE_ENV.read().ok().and_then(|e| e.clone()) {
-        c.envs(env);
+        c.envs(env.iter());
     }
 }
 
@@ -182,6 +182,12 @@ fn call(mut c: Command, input: Option<Vec<u8>>, log: Option<&File>, keep: bool, 
     let start = Instant::now();
     let (mut stopped, mut timed_out) = (false, false);
     let mut asked: Option<Instant> = None;
+    let mut backoff = Duration::from_millis(5);
+    #[cfg(target_os = "linux")]
+    let pidfd = {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::c_int, 0) as libc::c_int };
+        (fd >= 0).then_some(fd)
+    };
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
@@ -204,8 +210,24 @@ fn call(mut c: Command, input: Option<Vec<u8>>, log: Option<&File>, keep: bool, 
                 Some(_) => {}
             }
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let wait_ms = if stop.is_some() || limit.is_some() { 50 } else { 200 };
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(fd) = pidfd {
+                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                let _ = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                continue;
+            }
+        }
+        std::thread::sleep(backoff);
+        backoff = (backoff * 2).min(Duration::from_millis(wait_ms.max(5) as u64));
     };
+    #[cfg(target_os = "linux")]
+    if let Some(fd) = pidfd {
+        unsafe {
+            libc::close(fd);
+        }
+    }
     // What of its group outlived it gets the rest of its grace, then SIGKILL.
     if let Some(t) = asked {
         while group_alive(&child) && t.elapsed() < GRACE {
@@ -331,11 +353,18 @@ pub fn probe(p: &ServeConfig, owner: &str) -> Result<Probe, String> {
 pub fn poll(p: &ServeConfig, owner: &str) -> Result<Load, String> {
     let d = quoted(&p.docker);
     let o = shell_quote(owner);
-    let ps = format!("{d} ps -q --filter label=yard.owner={o}");
+    let ps_all = format!("{d} ps -a --filter label=yard.owner={o} --format '{{{{.ID}}}} {{{{.Names}}}} {{{{.State}}}}'");
     let stats = format!("{d} stats --no-stream --format '{{{{.Name}}}} {{{{.CPUPerc}}}} {{{{.MemUsage}}}}'");
+    // Single `docker ps -a` lists all containers and extracts running IDs for `stats`.
     let script = format!(
-        "ids=$({ps}) || exit 1; if [ -n \"$ids\" ]; then {stats} $ids 2>/dev/null || {{ ids=$({ps}) || exit 1; [ -z \"$ids\" ] || {stats} $ids 2>/dev/null || true; }}; fi; echo ---; {}",
-        list_containers(&d, owner)
+        "all=$({ps_all}) || exit 1; \
+         ids=$(printf '%s\\n' \"$all\" | awk '$3 == \"running\" {{print $1}}'); \
+         if [ -n \"$ids\" ]; then {stats} $ids 2>/dev/null || {{ \
+           ids=$({d} ps -q --filter label=yard.owner={o}) || exit 1; \
+           [ -z \"$ids\" ] || {stats} $ids 2>/dev/null || true; \
+         }}; fi; \
+         echo ---; \
+         printf '%s\\n' \"$all\" | awk 'NF >= 3 {{print $2, $3}}'",
     );
     let out = ask(sh(&script))?;
     let (stats, rest) = out.split_once("---").unwrap_or((&out, ""));
@@ -838,18 +867,19 @@ fn stamped(line: &str) -> Option<(chrono::DateTime<chrono::FixedOffset>, &str, &
 /// for memory. Err when Docker could not say for `LOST_AFTER`.
 fn follow(s: &Served, p: &Paths, log: &mut File, stop: &Path, state: &mut State, save: &dyn Fn(&State)) -> Result<(i32, bool), String> {
     let d = quoted(&s.docker);
-    let mut last: Option<chrono::DateTime<chrono::FixedOffset>> = state.since.as_deref().and_then(|s| stamped(s)).map(|x| x.0);
+    let mut last;
     let mut lost: Option<Instant> = None;
     let mut stopping = false;
     loop {
+        // Re-derive `last` on each reconnect because the fast path only updates `state.since`.
+        last = state.since.as_deref().and_then(|s| stamped(s)).map(|x| x.0);
         let since = state.since.as_deref().map(|s| format!("--since {} ", shell_quote(s))).unwrap_or_default();
-        // One stream on the place, so its stdout and stderr stay in the order
-        // they were written.
+        // One merged stream on the place, so stdout and stderr stay in write order.
         let script = format!("{d} logs -f --timestamps {since}{} 2>&1", p.container);
         let mut c = sh(&script);
         c.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let resumed = state.since.is_some();
-        let (tx, rx) = std::sync::mpsc::channel::<(bool, String)>();
+        let mut resumed = state.since.is_some();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
         let mut child = c.spawn().map_err(|e| format!("could not start ssh: {e}"))?;
         let pumps: Vec<_> =
             [child.stdout.take().map(|o| Box::new(o) as Box<dyn Read + Send>), child.stderr.take().map(|e| Box::new(e) as _)]
@@ -858,14 +888,15 @@ fn follow(s: &Served, p: &Paths, log: &mut File, stop: &Path, state: &mut State,
                 .map(|r| {
                     let tx = tx.clone();
                     std::thread::spawn(move || {
-                        let mut reader = BufReader::new(r);
+                        let mut reader = BufReader::with_capacity(64 * 1024, r);
+                        let mut buf = Vec::with_capacity(1024);
                         loop {
-                            let mut buf = vec![];
+                            buf.clear();
                             match reader.read_until(b'\n', &mut buf) {
                                 Ok(0) | Err(_) => break,
                                 Ok(_) => {
                                     let line = String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']).to_string();
-                                    if tx.send((true, line)).is_err() {
+                                    if tx.send(line).is_err() {
                                         break;
                                     }
                                 }
@@ -875,43 +906,84 @@ fn follow(s: &Served, p: &Paths, log: &mut File, stop: &Path, state: &mut State,
                 })
                 .collect();
         drop(tx);
+        let mut bw = std::io::BufWriter::with_capacity(16 * 1024, &mut *log);
         let mut saved = Instant::now();
+        let mut check_at = Instant::now();
         let mut said: Option<String> = None;
         loop {
             match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok((_, line)) => match stamped(&line) {
-                    Some((t, ts, rest)) => {
-                        if resumed && last.is_some_and(|l| t <= l) {
-                            continue;
+                Ok(line) => {
+                    if !resumed && last.is_some() {
+                        // Fast path once past resumed overlap: split off RFC3339 prefix without re-parsing old lines.
+                        match line.split_once(' ') {
+                            Some((ts, rest))
+                                if ts.len() >= 20 && ts.as_bytes().get(4) == Some(&b'-') && ts.as_bytes().get(10) == Some(&b'T') =>
+                            {
+                                writeln!(bw, "{rest}").map_err(|e| e.to_string())?;
+                                state.since = Some(ts.to_string());
+                                lost = None;
+                            }
+                            _ => match stamped(&line) {
+                                Some((t, ts, rest)) => {
+                                    writeln!(bw, "{rest}").map_err(|e| e.to_string())?;
+                                    last = Some(t);
+                                    state.since = Some(ts.to_string());
+                                    lost = None;
+                                }
+                                None => {
+                                    if said.is_none() && !line.trim().is_empty() {
+                                        said = Some(line.trim().to_string());
+                                    }
+                                    writeln!(bw, "{line}").map_err(|e| e.to_string())?;
+                                }
+                            },
                         }
-                        writeln!(log, "{rest}").map_err(|e| e.to_string())?;
-                        last = Some(t);
-                        state.since = Some(ts.to_string());
-                        lost = None;
-                    }
-                    // Said by ssh or docker, not the container.
-                    None => {
-                        if said.is_none() && !line.trim().is_empty() {
-                            said = Some(line.trim().to_string());
+                    } else {
+                        match stamped(&line) {
+                            Some((t, ts, rest)) => {
+                                if resumed && last.is_some_and(|l| t <= l) {
+                                    continue;
+                                }
+                                resumed = false;
+                                writeln!(bw, "{rest}").map_err(|e| e.to_string())?;
+                                last = Some(t);
+                                state.since = Some(ts.to_string());
+                                lost = None;
+                            }
+                            // Said by ssh or docker, not the container.
+                            None => {
+                                if said.is_none() && !line.trim().is_empty() {
+                                    said = Some(line.trim().to_string());
+                                }
+                                writeln!(bw, "{line}").map_err(|e| e.to_string())?;
+                            }
                         }
-                        writeln!(log, "{line}").map_err(|e| e.to_string())?;
                     }
-                },
+                    if check_at.elapsed() < Duration::from_millis(200) {
+                        continue;
+                    }
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            let _ = log.flush();
+            check_at = Instant::now();
+            let _ = bw.flush();
             if saved.elapsed() > Duration::from_secs(5) {
                 save(state);
                 saved = Instant::now();
             }
             if !stopping && stop.exists() {
                 stopping = true;
-                writeln!(log, "switchyard: stopping {}", p.container).map_err(|e| e.to_string())?;
+                writeln!(bw, "switchyard: stopping {}", p.container).map_err(|e| e.to_string())?;
+                let _ = bw.flush();
+                drop(bw);
                 let script = format!("{d} stop -t 10 {} >/dev/null", p.container);
                 let _ = call(sh(&script), None, Some(log), false, None, Some(SHORT));
+                bw = std::io::BufWriter::with_capacity(16 * 1024, &mut *log);
             }
         }
+        let _ = bw.flush();
+        drop(bw);
         for t in pumps {
             let _ = t.join();
         }
@@ -967,7 +1039,7 @@ mod tests {
         std::fs::write(
             &fake,
             format!(
-                "#!/bin/sh\ncase \"$1 $2\" in\n  'ps -q') echo abc ;;\n  'ps -a') echo 'yard-17 running' ;;\n  stats*) echo x >> '{c}'; [ \"$(wc -l < '{c}')\" -gt \"$FAILS\" ] && echo 'yard-17 150.00% 1GiB / 4GiB' && exit 0; echo EOF >&2; exit 1 ;;\nesac\n",
+                "#!/bin/sh\ncase \"$1 $2\" in\n  'ps -q') echo abc ;;\n  'ps -a') echo 'abc yard-17 running' ;;\n  stats*) echo x >> '{c}'; [ \"$(wc -l < '{c}')\" -gt \"$FAILS\" ] && echo 'yard-17 150.00% 1GiB / 4GiB' && exit 0; echo EOF >&2; exit 1 ;;\nesac\n",
                 c = calls.display()
             ),
         )

@@ -83,9 +83,10 @@ impl Stager {
         let prev = std::fs::read_link(&last).ok().map(|t| work.join("last").join(t));
         let mut want = vec![];
         let mut open = Open { key: key.to_string(), ..Default::default() };
+        let mut verified_dirs = std::collections::HashSet::<String>::new();
         for (i, f) in files.into_iter().enumerate() {
             let to = dir.join(&f.path);
-            self.parents(&dir, &f.path)?;
+            self.parents(&dir, &f.path, &mut verified_dirs)?;
             if let Some(target) = &f.link {
                 symlink(target, &to).map_err(|e| format!("{}: {e}", f.path))?;
                 self.own(&to);
@@ -107,11 +108,22 @@ impl Stager {
     }
 
     /// Creates the folders above `path` in `dir`, none of them a link.
-    fn parents(&self, dir: &Path, path: &str) -> Result<(), String> {
+    fn parents(&self, dir: &Path, path: &str, verified: &mut std::collections::HashSet<String>) -> Result<(), String> {
+        let Some((parent, _)) = path.rsplit_once('/') else { return Ok(()) };
+        if verified.contains(parent) {
+            return Ok(());
+        }
         let mut at = dir.to_path_buf();
-        let parts: Vec<&str> = path.split('/').collect();
-        for p in &parts[..parts.len().saturating_sub(1)] {
+        let mut rel = String::with_capacity(parent.len());
+        for p in parent.split('/') {
+            if !rel.is_empty() {
+                rel.push('/');
+            }
+            rel.push_str(p);
             at.push(p);
+            if verified.contains(&rel) {
+                continue;
+            }
             match std::fs::symlink_metadata(&at) {
                 Ok(m) if m.file_type().is_dir() => {}
                 Ok(_) => return Err(format!("{path}: {} is not a folder", at.strip_prefix(dir).unwrap_or(&at).display())),
@@ -120,6 +132,7 @@ impl Stager {
                     self.own(&at);
                 }
             }
+            verified.insert(rel.clone());
         }
         Ok(())
     }
@@ -208,7 +221,8 @@ impl Stager {
             if std::fs::symlink_metadata(base.join(o)).is_err() {
                 continue;
             }
-            n += walk(&base, o, send)?;
+            let mut buf = vec![0u8; CHUNK];
+            n += walk(&base, o, &mut buf, send)?;
         }
         Ok(n)
     }
@@ -226,7 +240,7 @@ fn entry_ok(p: &str) -> bool {
 }
 
 /// Sends `path` under `base`, a file, link or folder, as chunks.
-fn walk(base: &Path, path: &str, send: &mut dyn FnMut(Chunk) -> bool) -> Result<usize, String> {
+fn walk(base: &Path, path: &str, buf: &mut [u8], send: &mut dyn FnMut(Chunk) -> bool) -> Result<usize, String> {
     let full = base.join(path);
     let m = std::fs::symlink_metadata(&full).map_err(|e| format!("{path}: {e}"))?;
     let gone = || "the link went away".to_string();
@@ -248,7 +262,7 @@ fn walk(base: &Path, path: &str, send: &mut dyn FnMut(Chunk) -> bool) -> Result<
         }
         let mut n = 0;
         for name in names {
-            n += walk(base, &format!("{path}/{name}"), send)?;
+            n += walk(base, &format!("{path}/{name}"), buf, send)?;
         }
         return Ok(n);
     }
@@ -258,7 +272,6 @@ fn walk(base: &Path, path: &str, send: &mut dyn FnMut(Chunk) -> bool) -> Result<
     use std::io::Read;
     let mut f = std::fs::File::open(&full).map_err(|e| format!("{path}: {e}"))?;
     let (mode, mtime) = (mode(&m), mtime_ns(&m));
-    let mut buf = vec![0u8; CHUNK];
     let mut first = true;
     loop {
         let mut got = 0;

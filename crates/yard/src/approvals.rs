@@ -105,8 +105,9 @@ impl Approvals {
 
     /// Takes over the schedules an older version ran: on its first start those
     /// of every manifest that parses, and of the others (`broken`) when they do.
-    pub fn take_over(&mut self, tasks: &[TaskDef], broken: &[PathBuf], shell: &[String], at: f64) {
-        let due = |t: &&TaskDef| t.origin == Origin::Repo && t.schedule.is_some();
+    pub fn take_over<'a>(&mut self, tasks: impl IntoIterator<Item = &'a TaskDef>, broken: &[PathBuf], shell: &[String], at: f64) {
+        let tasks: Vec<&TaskDef> = tasks.into_iter().collect();
+        let due = |t: &&&TaskDef| t.origin == Origin::Repo && t.schedule.is_some();
         if self.upgrading {
             for t in tasks.iter().filter(due).filter(|t| !broken.contains(&t.source)) {
                 self.approved.insert(t.id.clone(), Approved { what: what(t, shell), at });

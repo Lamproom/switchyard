@@ -2887,10 +2887,17 @@ rm)
     [ -f "$S/c/$name/cpid" ] && kill -KILL "$(cat "$S/c/$name/cpid")" 2>/dev/null
     rm -rf "$S/c/$name"; echo "$name" >> "$S/removed"; done ;;
 ps)
-  q=0; owner=""
-  while [ $# -gt 0 ]; do case "$1" in -q) q=1; shift ;; -a) shift ;; --filter) owner="${2#label=}"; shift 2 ;; *) shift 2 ;; esac; done
+  q=0; owner=""; fmt=""
+  while [ $# -gt 0 ]; do case "$1" in -q) q=1; shift ;; -a) shift ;; --filter) owner="${2#label=}"; shift 2 ;; -f|--format) fmt="$2"; shift 2 ;; *) shift 2 ;; esac; done
   for n in $(mine "$owner"); do
-    if [ $q = 1 ]; then [ "$(state "$n")" = running ] && echo "$n"; else echo "$n $(state "$n")"; fi
+    if [ $q = 1 ]; then
+      [ "$(state "$n")" = running ] && echo "$n"
+    else
+      case "$fmt" in
+        *".ID"*) echo "$n $n $(state "$n")" ;;
+        *) echo "$n $(state "$n")" ;;
+      esac
+    fi
   done ;;
 stats)
   for a in "$@"; do case "$a" in yard-*) echo "$a 50.00% 10MiB / 1GiB" ;; esac; done ;;

@@ -25,17 +25,30 @@ pub struct MemInfo {
 
 #[cfg(target_os = "linux")]
 pub fn meminfo() -> MemInfo {
+    use std::io::Read;
     let mut m = MemInfo::default();
-    if let Ok(t) = std::fs::read_to_string("/proc/meminfo") {
-        for l in t.lines() {
-            let mut it = l.split_whitespace();
-            let (Some(k), Some(v)) = (it.next(), it.next()) else { continue };
-            let v: u64 = v.parse().unwrap_or(0) * 1024;
-            match k {
-                "MemTotal:" => m.total = v,
-                "MemAvailable:" => m.available = v,
-                _ => {}
+    let mut got_total = false;
+    let mut got_avail = false;
+    let Ok(mut f) = std::fs::File::open("/proc/meminfo") else { return m };
+    let mut buf = [0u8; 512];
+    let Ok(n) = f.read(&mut buf) else { return m };
+    let text = std::str::from_utf8(&buf[..n]).unwrap_or("");
+    for l in text.lines() {
+        let mut it = l.split_whitespace();
+        let (Some(k), Some(v)) = (it.next(), it.next()) else { continue };
+        match k {
+            "MemTotal:" => {
+                m.total = v.parse::<u64>().unwrap_or(0) * 1024;
+                got_total = true;
             }
+            "MemAvailable:" => {
+                m.available = v.parse::<u64>().unwrap_or(0) * 1024;
+                got_avail = true;
+            }
+            _ => {}
+        }
+        if got_total && got_avail {
+            break;
         }
     }
     m
@@ -43,8 +56,12 @@ pub fn meminfo() -> MemInfo {
 
 #[cfg(not(target_os = "linux"))]
 pub fn meminfo() -> MemInfo {
-    let Ok(mut s) = sysinfo::System::new() else { return MemInfo::default() };
-    s.refresh_memory();
+    use std::sync::{Mutex, OnceLock};
+    static SYS: OnceLock<Mutex<Option<sysinfo::System>>> = OnceLock::new();
+    let cell = SYS.get_or_init(|| Mutex::new(sysinfo::System::new().ok()));
+    let Ok(mut guard) = cell.lock() else { return MemInfo::default() };
+    let Some(s) = guard.as_mut() else { return MemInfo::default() };
+    s.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
     MemInfo { total: s.total_memory(), available: s.available_memory() }
 }
 
@@ -266,10 +283,8 @@ pub(crate) fn packed_ref(commondir: &Path, target_ref: &str) -> Option<String> {
     None
 }
 
-/// Reads HEAD's abbreviated commit and branch straight from `.git` files
-/// without spawning `git`, walking ancestors so subdirectories work too.
-pub(crate) fn git_head_fast(dir: &Path) -> Option<yard_core::history::GitRef> {
-    let (gitdir, commondir) = dir.ancestors().find_map(resolve_git_dirs)?;
+/// Reads HEAD's abbreviated commit and branch straight from resolved `.git` dirs.
+pub(crate) fn git_head_from_dirs(gitdir: &Path, commondir: &Path) -> Option<yard_core::history::GitRef> {
     let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
     let head = head.trim();
     if let Some(target) = head.strip_prefix("ref:") {
@@ -281,7 +296,7 @@ pub(crate) fn git_head_fast(dir: &Path) -> Option<yard_core::history::GitRef> {
         let sha = std::fs::read_to_string(gitdir.join(target))
             .ok()
             .or_else(|| (gitdir != commondir).then(|| std::fs::read_to_string(commondir.join(target)).ok()).flatten())
-            .or_else(|| packed_ref(&commondir, target))?;
+            .or_else(|| packed_ref(commondir, target))?;
         let sha = sha.trim();
         if sha.len() < 7 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
@@ -292,6 +307,27 @@ pub(crate) fn git_head_fast(dir: &Path) -> Option<yard_core::history::GitRef> {
         return Some(yard_core::history::GitRef { sha: head[..7].to_string(), branch: "detached".into(), dirty: 0 });
     }
     None
+}
+
+/// Finds `(root, gitdir, commondir)` in-process without spawning `git`,
+/// returning `None` if `dir` is inside a `.git` metadata directory.
+pub(crate) fn git_root_dirs_fast(dir: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    if dir.components().any(|c| c.as_os_str() == ".git") {
+        return None;
+    }
+    for anc in dir.ancestors() {
+        if let Some((gitdir, commondir)) = resolve_git_dirs(anc) {
+            return Some((anc.to_path_buf(), gitdir, commondir));
+        }
+    }
+    None
+}
+
+/// Reads HEAD's abbreviated commit and branch straight from `.git` files
+/// without spawning `git`, walking ancestors so subdirectories work too.
+pub(crate) fn git_head_fast(dir: &Path) -> Option<yard_core::history::GitRef> {
+    let (gitdir, commondir) = dir.ancestors().find_map(resolve_git_dirs)?;
+    git_head_from_dirs(&gitdir, &commondir)
 }
 
 /// The git repository `dir` is in: its top folder.

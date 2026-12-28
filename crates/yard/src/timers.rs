@@ -116,38 +116,74 @@ fn show(scope: Scope, props: &str, units: &[String]) -> BTreeMap<String, BTreeMa
     out.map(|o| parse_show(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default()
 }
 
-/// Reads every watched timer, `(id, timer unit name)`, from the user manager
-/// first and the system manager for the rest. Two or four `systemctl`
-/// processes per read, however many timers there are.
+/// Reads every watched timer, `(id, timer unit name, cached scope)`, querying
+/// the cached scope first and probing the other scope only when unknown or no
+/// longer loaded.
 #[cfg(target_os = "linux")]
-pub fn read(watch: &[(String, String)]) -> Vec<TimerState> {
+pub fn read(watch: &[(String, String, Option<Scope>)]) -> Vec<TimerState> {
     let unit = |name: &str| format!("{name}.timer");
-    let mut out = vec![];
-    let mut rest: Vec<(String, String)> = watch.to_vec();
-    for scope in [Scope::User, Scope::System] {
-        let names: Vec<String> = rest.iter().map(|(_, n)| unit(n)).collect();
+    let mut out = Vec::with_capacity(watch.len());
+    let mut user_first: Vec<(String, String)> = Vec::new();
+    let mut sys_first: Vec<(String, String)> = Vec::new();
+    let mut unknown: Vec<(String, String)> = Vec::new();
+    for (id, name, cached) in watch {
+        match cached {
+            Some(Scope::User) => user_first.push((id.clone(), name.clone())),
+            Some(Scope::System) => sys_first.push((id.clone(), name.clone())),
+            None => unknown.push((id.clone(), name.clone())),
+        }
+    }
+    let query_scope = |scope: Scope, items: &[(String, String)]| -> (Vec<TimerState>, Vec<(String, String)>) {
+        if items.is_empty() {
+            return (vec![], vec![]);
+        }
+        let names: Vec<String> = items.iter().map(|(_, n)| unit(n)).collect();
         let timers = show(scope, TIMER_PROPS, &names);
-        let found: Vec<(String, String)> = rest
-            .iter()
-            .filter(|(_, n)| timers.get(&unit(n)).is_some_and(|t| t.get("LoadState").is_some_and(|l| l == "loaded")))
-            .cloned()
-            .collect();
+        let mut found = Vec::new();
+        let mut missing = Vec::new();
+        for item in items {
+            if timers.get(&unit(&item.1)).is_some_and(|t| t.get("LoadState").is_some_and(|l| l == "loaded")) {
+                found.push(item.clone());
+            } else {
+                missing.push(item.clone());
+            }
+        }
         let services: Vec<String> =
             found.iter().filter_map(|(_, n)| timers.get(&unit(n))?.get("Unit").cloned()).filter(|s| !s.is_empty()).collect();
         let svc = show(scope, SERVICE_PROPS, &services);
+        let mut states = Vec::with_capacity(found.len());
         for (id, n) in &found {
             let t = &timers[&unit(n)];
-            out.push(state(id, scope, t, t.get("Unit").and_then(|u| svc.get(u))));
+            states.push(state(id, scope, t, t.get("Unit").and_then(|u| svc.get(u))));
         }
-        rest.retain(|r| !found.contains(r));
+        (states, missing)
+    };
+    let mut user_batch = user_first;
+    user_batch.extend(unknown);
+    let (u_states, u_miss) = query_scope(Scope::User, &user_batch);
+    out.extend(u_states);
+    let mut sys_batch = sys_first;
+    sys_batch.extend(u_miss);
+    let (s_states, s_miss) = query_scope(Scope::System, &sys_batch);
+    out.extend(s_states);
+    // Retry any timer that vanished from System in User in case it moved scopes.
+    let retry_user: Vec<(String, String)> =
+        s_miss.into_iter().filter(|(id, _)| watch.iter().any(|(wid, _, cached)| wid == id && *cached == Some(Scope::System))).collect();
+    if !retry_user.is_empty() {
+        let (r_states, r_miss) = query_scope(Scope::User, &retry_user);
+        out.extend(r_states);
+        out.extend(r_miss.into_iter().map(|(id, _)| TimerState { id, ..Default::default() }));
     }
-    out.extend(rest.into_iter().map(|(id, _)| TimerState { id, ..Default::default() }));
+    // Preserve missing timers that were probed in User -> System order.
+    let seen: std::collections::HashSet<&str> = out.iter().map(|s| s.id.as_str()).collect();
+    let missing_ids: Vec<String> = watch.iter().filter(|(id, _, _)| !seen.contains(id.as_str())).map(|(id, _, _)| id.clone()).collect();
+    out.extend(missing_ids.into_iter().map(|id| TimerState { id, ..Default::default() }));
     out
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn read(watch: &[(String, String)]) -> Vec<TimerState> {
-    watch.iter().map(|(id, _)| TimerState { id: id.clone(), ..Default::default() }).collect()
+pub fn read(watch: &[(String, String, Option<Scope>)]) -> Vec<TimerState> {
+    watch.iter().map(|(id, _, _)| TimerState { id: id.clone(), ..Default::default() }).collect()
 }
 
 /// The service's journal between two times, as plain lines.

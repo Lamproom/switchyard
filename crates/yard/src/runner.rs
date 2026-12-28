@@ -3,9 +3,9 @@
 
 use crate::spec::RunSpec;
 use anyhow::{Context, Result};
-use regex::Regex;
+use regex::RegexSet;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::Instant;
@@ -146,13 +146,14 @@ fn run_program(argv: &[String], out: File, err: File) -> std::io::Result<ExitSta
     }
     #[cfg(unix)]
     {
-        let (out2, err2) = (out.try_clone()?, err.try_clone()?);
-        match start(prog.as_ref(), args, out, err) {
+        let out_dup = out.try_clone()?;
+        let err_dup = err.try_clone()?;
+        match start(prog.as_ref(), args, out_dup, err_dup) {
             // A script with no #! line: a shell would read it itself.
             Err(e) if e.raw_os_error() == Some(libc::ENOEXEC) => {
                 let script = crate::supervise::which(prog).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| prog.clone());
                 let args: Vec<String> = std::iter::once(script).chain(args.iter().cloned()).collect();
-                start("sh".as_ref(), &args, out2, err2)
+                start("sh".as_ref(), &args, out, err)
             }
             r => r,
         }
@@ -230,12 +231,34 @@ fn in_container(
     Err(std::io::Error::other("a task with image runs on Linux or macOS"))
 }
 
+fn send_progress(conn: &mut Option<(yard_core::transport::Stream, BufReader<yard_core::transport::Stream>)>, req: &Request) {
+    let Ok(line) = serde_json::to_string(req) else { return };
+    for _ in 0..2 {
+        if conn.is_none() {
+            let Ok(w) = yard_core::protocol::connect() else { return };
+            let _ = w.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            let _ = w.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+            let Ok(r) = w.try_clone() else { return };
+            *conn = Some((w, BufReader::new(r)));
+        }
+        if let Some((w, r)) = conn.as_mut() {
+            let ok = w.write_all(line.as_bytes()).and_then(|()| w.write_all(b"\n")).and_then(|()| w.flush()).is_ok();
+            let mut reply = String::new();
+            if ok && r.read_line(&mut reply).is_ok_and(|n| n > 0) {
+                return;
+            }
+            *conn = None;
+        }
+    }
+}
+
 pub fn build(path: &str) -> Result<i32> {
     let spec = load(path, "build")?;
     if let Some(r) = spec.remote.clone() {
         return crate::remote::run(&spec, &r, path);
     }
     let mut log = open_log(&spec)?;
+    let mut daemon_conn = None;
     let started = Instant::now();
     let total = spec.steps.len();
     for (i, step) in spec.steps.iter().enumerate() {
@@ -249,7 +272,7 @@ pub fn build(path: &str) -> Result<i32> {
             let suffix = if attempt > 1 { format!(" (try {attempt} of {attempts})") } else { String::new() };
             writeln!(log, "===== step {n}/{total}: {}{suffix} =====", step.name)?;
             log.flush()?;
-            let _ = request(&Request::Progress { run: spec.run, index: n, total, name: step.name.clone(), attempt });
+            send_progress(&mut daemon_conn, &Request::Progress { run: spec.run, index: n, total, name: step.name.clone(), attempt });
             let out = log.try_clone()?;
             let err = log.try_clone()?;
             let status = match (&spec.container, &step.argv) {
@@ -305,7 +328,7 @@ pub fn build(path: &str) -> Result<i32> {
 }
 
 struct WatchRule {
-    re: Regex,
+    re: regex::Regex,
     title: String,
     urgency: String,
     throttle: u64,
@@ -318,19 +341,31 @@ pub fn launch(path: &str) -> Result<i32> {
     let cmd = spec.run_cmd.clone().unwrap_or_default();
     writeln!(log, "===== run: {cmd} =====")?;
     log.flush()?;
-    let mut rules: Vec<WatchRule> = spec
-        .watch
-        .iter()
-        .filter_map(|w| {
-            Some(WatchRule {
-                re: Regex::new(&w.pattern).ok()?,
-                title: w.title.clone(),
-                urgency: w.urgency.clone(),
-                throttle: w.throttle,
-                last: None,
-            })
-        })
-        .collect();
+    let mut patterns: Vec<String> = Vec::new();
+    let mut rules: Vec<WatchRule> = Vec::new();
+    for w in &spec.watch {
+        match regex::Regex::new(&w.pattern) {
+            Ok(re) => {
+                patterns.push(w.pattern.clone());
+                rules.push(WatchRule { re, title: w.title.clone(), urgency: w.urgency.clone(), throttle: w.throttle, last: None });
+            }
+            Err(e) => {
+                let _ = writeln!(log, "switchyard: bad watch pattern {:?}: {e}", w.pattern);
+            }
+        }
+    }
+    let rule_set = if patterns.is_empty() {
+        None
+    } else {
+        match RegexSet::new(&patterns) {
+            Ok(rs) => Some(rs),
+            Err(e) => {
+                let _ = writeln!(log, "switchyard: watch regex set fell back to individual rules: {e}");
+                None
+            }
+        }
+    };
+    // Always pipe stdout/stderr so background children hold EOF like before.
     let mut child = spec
         .shell_command(&cmd)
         .stdin(Stdio::null())
@@ -358,33 +393,64 @@ pub fn launch(path: &str) -> Result<i32> {
     };
     let out = pump(Box::new(child.stdout.take().expect("piped stdout")), tx.clone());
     let err = pump(Box::new(child.stderr.take().expect("piped stderr")), tx);
-    for buf in rx {
-        log.write_all(&buf)?;
-        if !buf.ends_with(b"\n") {
-            log.write_all(b"\n")?;
-        }
-        log.flush()?;
-        if rules.is_empty() {
-            continue;
-        }
-        let line = String::from_utf8_lossy(&buf);
-        let line = yard_core::errors::strip_ansi(line.trim_end());
-        for r in rules.iter_mut() {
-            if !r.re.is_match(&line) {
-                continue;
+    let code = {
+        let mut bw = BufWriter::with_capacity(16 * 1024, &mut log);
+        let check_watch = |buf: &[u8], rules: &mut [WatchRule], rule_set: Option<&RegexSet>| {
+            // Skip ANSI stripping and regex matching when every rule is still throttled.
+            if rules.iter().all(|r| r.last.is_some_and(|t| t.elapsed().as_secs() < r.throttle)) {
+                return;
             }
-            if r.last.is_some_and(|t| t.elapsed().as_secs() < r.throttle) {
-                continue;
+            let raw = String::from_utf8_lossy(buf);
+            let line = yard_core::errors::strip_ansi_cow(raw.trim_end());
+            if let Some(rs) = rule_set {
+                for idx in rs.matches(&line) {
+                    let r = &mut rules[idx];
+                    if r.last.is_some_and(|t| t.elapsed().as_secs() < r.throttle) {
+                        continue;
+                    }
+                    r.last = Some(Instant::now());
+                    crate::sys::notify(&format!("{} {}", spec.label, r.title), &line, &r.urgency);
+                }
+            } else {
+                for r in rules.iter_mut() {
+                    if r.last.is_some_and(|t| t.elapsed().as_secs() < r.throttle) || !r.re.is_match(&line) {
+                        continue;
+                    }
+                    r.last = Some(Instant::now());
+                    crate::sys::notify(&format!("{} {}", spec.label, r.title), &line, &r.urgency);
+                }
             }
-            r.last = Some(Instant::now());
-            crate::sys::notify(&format!("{} {}", spec.label, r.title), &line, &r.urgency);
+        };
+        while let Ok(first) = rx.recv() {
+            bw.write_all(&first)?;
+            if !first.ends_with(b"\n") {
+                bw.write_all(b"\n")?;
+            }
+            if !rules.is_empty() {
+                check_watch(&first, &mut rules, rule_set.as_ref());
+            }
+            // Drain already-queued lines before flushing to reduce write/flush syscalls.
+            let mut drained = 0usize;
+            while drained < 256 {
+                let Ok(buf) = rx.try_recv() else { break };
+                bw.write_all(&buf)?;
+                if !buf.ends_with(b"\n") {
+                    bw.write_all(b"\n")?;
+                }
+                if !rules.is_empty() {
+                    check_watch(&buf, &mut rules, rule_set.as_ref());
+                }
+                drained += 1;
+            }
+            bw.flush()?;
         }
-    }
-    let _ = out.join();
-    let _ = err.join();
-    let code = match child.wait() {
-        Ok(s) => code_of(s),
-        Err(_) => 1,
+        drop(bw);
+        let _ = out.join();
+        let _ = err.join();
+        match child.wait() {
+            Ok(s) => code_of(s),
+            Err(_) => 1,
+        }
     };
     writeln!(log, "===== run ended · exit {code} =====")?;
     log.flush()?;

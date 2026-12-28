@@ -27,8 +27,61 @@ pub fn socket_path(cfg: &Config) -> Option<PathBuf> {
     None
 }
 
+/// Zero-allocation comparison of two JSON values ignoring top-level `"now"`
+/// and `"host.uptime"`.
+pub(super) fn value_eq_ignore_clock(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Object(oa), Value::Object(ob)) => {
+            for (k, va) in oa {
+                if k == "now" {
+                    continue;
+                }
+                let Some(vb) = ob.get(k) else { return false };
+                if k == "host" {
+                    if !obj_eq_ignore_key(va, vb, "uptime") {
+                        return false;
+                    }
+                } else if va != vb {
+                    return false;
+                }
+            }
+            for k in ob.keys() {
+                if k != "now" && !oa.contains_key(k) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => a == b,
+    }
+}
+
+fn obj_eq_ignore_key(a: &Value, b: &Value, skip: &str) -> bool {
+    match (a, b) {
+        (Value::Object(oa), Value::Object(ob)) => {
+            for (k, va) in oa {
+                if k == skip {
+                    continue;
+                }
+                let Some(vb) = ob.get(k) else { return false };
+                if va != vb {
+                    return false;
+                }
+            }
+            for k in ob.keys() {
+                if k != skip && !oa.contains_key(k) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => a == b,
+    }
+}
+
 /// Removes top-level `"now"` and `"host.uptime"` so clock and uptime ticks do
 /// not look like state changes.
+#[cfg(test)]
 pub(super) fn strip_now(v: &Value) -> Value {
     let mut out = v.clone();
     if let Some(obj) = out.as_object_mut() {
@@ -184,9 +237,9 @@ fn watch_loop(shared: Arc<(Mutex<(Option<PathBuf>, u64)>, Condvar)>, tx: Sender<
                     break;
                 }
                 Ok(_) => {
-                    if let Ok(v) = serde_json::from_str::<Value>(&buf) {
+                    if let Ok(mut v) = serde_json::from_str::<Value>(&buf) {
                         if v.get("event").and_then(Value::as_str) == Some("lamp") {
-                            if let Some(view) = v.get("view").cloned() {
+                            if let Some(view) = v.as_object_mut().and_then(|o| o.remove("view")) {
                                 had_health = true;
                                 let _ = tx.send(Msg::Health(Some(view)));
                                 let _ = tx.send(Msg::Wake);
@@ -220,7 +273,7 @@ impl Daemon {
     #[cfg(unix)]
     pub(super) fn health_event(&mut self, next: Option<Value>) {
         let same = match (&self.health, &next) {
-            (Some(a), Some(b)) => strip_now(a) == strip_now(b),
+            (Some(a), Some(b)) => value_eq_ignore_clock(a, b),
             (None, None) => true,
             _ => false,
         };

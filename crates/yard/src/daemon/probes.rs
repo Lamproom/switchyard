@@ -50,16 +50,22 @@ impl Daemon {
         self.phours = load_json(&hours_file()).unwrap_or_default();
         self.trim_hours(t);
         self.phours_saved = hour_start(t);
-        // The newest changes, as many as the summary shows.
-        let text = std::fs::read_to_string(changes_file()).unwrap_or_default();
-        let mut recent: Vec<Change> = text
-            .lines()
-            .rev()
-            .take(CHANGES * 4)
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .filter(|c: &Change| c.at >= t - CHANGE_SECS)
-            .collect();
-        recent.truncate(CHANGES);
+        // The newest changes, as many as the summary shows, read backwards.
+        let mut recent: Vec<Change> = Vec::new();
+        let mut seen = 0usize;
+        crate::runlog::for_each_line_rev(&changes_file(), |l| {
+            if seen >= CHANGES * 4 || recent.len() >= CHANGES {
+                return false;
+            }
+            seen += 1;
+            if let Ok(c) = serde_json::from_str::<Change>(l) {
+                if c.at < t - CHANGE_SECS {
+                    return false;
+                }
+                recent.push(c);
+            }
+            true
+        });
         recent.reverse();
         self.pchanges = recent;
     }
@@ -133,7 +139,11 @@ impl Daemon {
             }
             st.busy = true;
             st.next = t + def.every;
-            let (def, tx, shell, env) = (def.clone(), self.tx.clone(), self.shell.clone(), self.base_env.clone());
+            let needs_env = !matches!(def.check, Check::Tcp { .. });
+            let needs_shell = matches!(def.check, Check::Cmd { .. });
+            let (def, tx) = (def.clone(), self.tx.clone());
+            let shell = if needs_shell { self.shell.clone() } else { vec![] };
+            let env = if needs_env { self.base_env.clone() } else { BTreeMap::new() };
             std::thread::spawn(move || {
                 let r = run_check(&def, &shell, &env);
                 let _ = tx.send(Msg::ProbeChecked(def.id.clone(), r));
@@ -400,7 +410,12 @@ fn http(url: &str, keyword: Option<&str>, cert_days: Option<u32>, limit: Duratio
     } else {
         "/dev/null"
     };
-    c.args(["-sS", "-v", "--max-time", &format!("{:.0}", limit.as_secs_f64().max(1.0)), "-o", sink, "-w", "\n%{http_code}", url]);
+    let max_time = format!("{:.0}", limit.as_secs_f64().max(1.0));
+    c.arg("-sS");
+    if cert_days.is_some() {
+        c.arg("-v");
+    }
+    c.args(["--max-time", &max_time, "-o", sink, "-w", "\n%{http_code}", url]);
     c.envs(env);
     let (code, out, err) = limited(c, limit + Duration::from_secs(2))?;
     if code != Some(0) {
@@ -455,10 +470,14 @@ fn limited(mut c: Command, limit: Duration) -> Result<(Option<i32>, String, Stri
     let out = read(child.stdout.take().map(|o| Box::new(o) as Box<dyn Read + Send>));
     let err = read(child.stderr.take().map(|e| Box::new(e) as Box<dyn Read + Send>));
     let start = Instant::now();
+    let mut backoff = Duration::from_millis(1);
     let code = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s.code(),
-            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) if start.elapsed() < limit => {
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_millis(50));
+            }
             _ => {
                 #[cfg(unix)]
                 unsafe {

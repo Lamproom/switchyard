@@ -261,7 +261,7 @@ mod linux {
     pub struct ConfigWatch {
         active: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
-        plan: Arc<Mutex<Option<HashMap<PathBuf, DirRule>>>>,
+        plan_cfg: Arc<Mutex<Option<Config>>>,
         cmd_wr: i32,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -270,19 +270,19 @@ mod linux {
         pub fn start(on_change: impl Fn() + Send + 'static, on_signal: impl Fn() + Send + 'static) -> ConfigWatch {
             let active = Arc::new(AtomicBool::new(false));
             let stop = Arc::new(AtomicBool::new(false));
-            let plan = Arc::new(Mutex::new(None));
+            let plan_cfg = Arc::new(Mutex::new(None::<Config>));
             let inotify_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
             if inotify_fd < 0 {
-                return ConfigWatch { active, stop, plan, cmd_wr: -1, thread: None };
+                return ConfigWatch { active, stop, plan_cfg, cmd_wr: -1, thread: None };
             }
             let (Some((cmd_rd, cmd_wr)), Some((sig_rd, _sig_wr))) = (pipe_nonblock(), sig_pipe()) else {
                 unsafe {
                     libc::close(inotify_fd);
                 }
-                return ConfigWatch { active, stop, plan, cmd_wr: -1, thread: None };
+                return ConfigWatch { active, stop, plan_cfg, cmd_wr: -1, thread: None };
             };
             active.store(true, Ordering::Release);
-            let (active_t, stop_t, plan_t) = (active.clone(), stop.clone(), plan.clone());
+            let (active_t, stop_t, plan_t) = (active.clone(), stop.clone(), plan_cfg.clone());
             let thread = std::thread::Builder::new().name("yard-watch".into()).spawn(move || {
                 let mut cur: HashMap<i32, (PathBuf, DirRule)> = HashMap::new();
                 let mut buf = EventBuf([0u8; 8192]);
@@ -358,7 +358,8 @@ mod linux {
                         if stop_t.load(Ordering::Acquire) {
                             break;
                         }
-                        if let Some(next) = plan_t.lock().ok().and_then(|mut g| g.take()) {
+                        if let Some(cfg) = plan_t.lock().ok().and_then(|mut g| g.take()) {
+                            let next = build_plan(&cfg);
                             if !sync_watches(inotify_fd, &next, &mut cur) {
                                 active_t.store(false, Ordering::Release);
                                 on_change();
@@ -373,7 +374,7 @@ mod linux {
                 }
             });
             match thread {
-                Ok(h) => ConfigWatch { active, stop, plan, cmd_wr, thread: Some(h) },
+                Ok(h) => ConfigWatch { active, stop, plan_cfg, cmd_wr, thread: Some(h) },
                 Err(_) => {
                     active.store(false, Ordering::Release);
                     unsafe {
@@ -381,7 +382,7 @@ mod linux {
                         libc::close(cmd_rd);
                         libc::close(cmd_wr);
                     }
-                    ConfigWatch { active, stop, plan, cmd_wr: -1, thread: None }
+                    ConfigWatch { active, stop, plan_cfg, cmd_wr: -1, thread: None }
                 }
             }
         }
@@ -390,8 +391,8 @@ mod linux {
             if !self.is_active() {
                 return;
             }
-            if let Ok(mut g) = self.plan.lock() {
-                *g = Some(build_plan(cfg));
+            if let Ok(mut g) = self.plan_cfg.lock() {
+                *g = Some(cfg.clone());
             }
             if self.cmd_wr >= 0 {
                 signal_fd(self.cmd_wr);

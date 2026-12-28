@@ -229,14 +229,17 @@ pub mod systemd {
             let st = self.state.entry(h.name.clone()).or_default();
             if st.cgroup.is_none() && st.tries < 4 {
                 st.tries += 1;
-                st.cgroup = sys::cgroup_path(&h.name);
+                // Probe the standard slice path directly before falling back to `systemctl show`.
+                st.cgroup = direct_cgroup_path(&h.name).or_else(|| sys::cgroup_path(&h.name));
             }
             let Some(cg) = st.cgroup.clone() else { return Usage::default() };
             if !sys::cgroup_alive(&cg) {
                 return Usage::default();
             }
             let mem = sys::read_u64(&cg.join("memory.current"));
-            st.oom |= sys::cgroup_oom(&cg);
+            if !st.oom {
+                st.oom = sys::cgroup_oom(&cg);
+            }
             let mut cpu = None;
             if let Some(u) = sys::cpu_usage_usec(&cg) {
                 let now = Instant::now();
@@ -283,21 +286,88 @@ pub mod systemd {
 
         fn forget(&mut self, h: &Handle, failed: bool) {
             self.state.remove(&h.name);
-            let reset = |unit: &str| {
-                let mut c = Command::new("systemctl");
-                c.args(sys::scope_args()).args(["reset-failed", unit]);
-                let _ = sys::spawn_detached(c);
-            };
             if failed {
-                reset(&h.name);
+                queue_reset(h.name.clone(), Duration::ZERO);
             }
             // A good phase that left something ignoring SIGTERM ends as failed
             // too, once systemd has waited out TimeoutStopSec and killed it.
-            let unit = h.name.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(STOP_SECS + 5));
-                reset(&unit);
+            queue_reset(h.name.clone(), Duration::from_secs(STOP_SECS + 5));
+        }
+    }
+
+    fn direct_cgroup_path(unit: &str) -> Option<PathBuf> {
+        static BASE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        let base = BASE.get_or_init(|| {
+            if sys::system_scope() {
+                return Some(PathBuf::from("/sys/fs/cgroup/system.slice"));
+            }
+            let cg = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+            let rel = cg.lines().find_map(|l| l.strip_prefix("0::"))?.trim();
+            // e.g. /user.slice/user-1000.slice/user@1000.service/app.slice/...
+            let idx = rel.find("/user@")?;
+            let after_user = &rel[idx + 1..];
+            let slash = after_user.find('/')?;
+            let slice_root = &rel[..idx + 1 + slash];
+            Some(PathBuf::from("/sys/fs/cgroup").join(slice_root.trim_start_matches('/')).join("app.slice"))
+        });
+        let full = unit.strip_suffix(".service").map_or_else(|| format!("{unit}.service"), |_| unit.to_string());
+        let p = base.as_ref()?.join(full);
+        p.is_dir().then_some(p)
+    }
+
+    /// Single background thread batching `systemctl reset-failed` calls so
+    /// bursts of short `yard exec` runs spawn zero per-run sleeping threads.
+    fn queue_reset(unit: String, delay: Duration) {
+        use std::sync::{Arc, Condvar, Mutex, OnceLock};
+        type Queue = Arc<(Mutex<Vec<(Instant, String)>>, Condvar)>;
+        static Q: OnceLock<Queue> = OnceLock::new();
+        let q = Q.get_or_init(|| {
+            let q = Arc::new((Mutex::new(Vec::<(Instant, String)>::new()), Condvar::new()));
+            let worker_q = Arc::clone(&q);
+            let _ = std::thread::Builder::new().name("yard-reset".into()).spawn(move || loop {
+                let (mu, cv) = &*worker_q;
+                let due_units: Vec<String> = {
+                    let mut g = mu.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        let now_i = Instant::now();
+                        if g.is_empty() {
+                            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
+                        let earliest = g.iter().map(|(at, _)| *at).min().unwrap();
+                        if earliest > now_i {
+                            let (ng, _) = cv.wait_timeout(g, earliest - now_i).unwrap_or_else(|e| e.into_inner());
+                            g = ng;
+                            continue;
+                        }
+                        let mut ready = Vec::new();
+                        let mut keep = Vec::new();
+                        for (at, u) in g.drain(..) {
+                            if at <= now_i {
+                                ready.push(u);
+                            } else {
+                                keep.push((at, u));
+                            }
+                        }
+                        *g = keep;
+                        ready.sort();
+                        ready.dedup();
+                        break ready;
+                    }
+                };
+                if !due_units.is_empty() {
+                    let mut c = Command::new("systemctl");
+                    c.args(sys::scope_args()).arg("reset-failed").args(&due_units);
+                    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+                    let _ = c.status();
+                }
             });
+            q
+        });
+        let (mu, cv) = &**q;
+        if let Ok(mut g) = mu.lock() {
+            g.push((Instant::now() + delay, unit));
+            cv.notify_one();
         }
     }
 }
@@ -314,9 +384,25 @@ impl Tree {
         Tree { sys: sysinfo::System::new().ok() }
     }
 
+    #[cfg(unix)]
     fn refresh(&mut self) {
         if let Some(s) = self.sys.as_mut() {
-            s.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+            s.refresh_processes_specifics(
+                sysinfo::ProcessesToUpdate::All,
+                true,
+                sysinfo::ProcessRefreshKind::nothing().with_memory().with_cpu(),
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    fn refresh_pids(&mut self, pids: &[sysinfo::Pid]) {
+        if let Some(s) = self.sys.as_mut() {
+            s.refresh_processes_specifics(
+                sysinfo::ProcessesToUpdate::Some(pids),
+                false,
+                sysinfo::ProcessRefreshKind::nothing().with_memory(),
+            );
         }
     }
 
@@ -391,16 +477,22 @@ pub mod who {
     /// Names this boot; another boot's process numbers mean nothing in it.
     #[cfg(target_os = "linux")]
     pub fn boot() -> Option<String> {
-        std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok().map(|s| s.trim().to_string())
+        static BOOT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        BOOT.get_or_init(|| std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok().map(|s| s.trim().to_string())).clone()
     }
 
     #[cfg(target_os = "macos")]
     pub fn boot() -> Option<String> {
-        let mut buf = [0u8; 64];
-        let mut len = buf.len();
-        let r =
-            unsafe { libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), buf.as_mut_ptr() as *mut _, &mut len, std::ptr::null_mut(), 0) };
-        (r == 0).then(|| String::from_utf8_lossy(&buf[..len]).trim_end_matches('\0').to_string())
+        static BOOT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        BOOT.get_or_init(|| {
+            let mut buf = [0u8; 64];
+            let mut len = buf.len();
+            let r = unsafe {
+                libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), buf.as_mut_ptr() as *mut _, &mut len, std::ptr::null_mut(), 0)
+            };
+            (r == 0).then(|| String::from_utf8_lossy(&buf[..len]).trim_end_matches('\0').to_string())
+        })
+        .clone()
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -841,11 +933,13 @@ pub mod job {
                 cpu = Some(((busy - prev) as f64 / wall * 100.0) as f32);
             }
             st.cpu_prev = Some((busy, now));
+            let job_pids = pids(job);
             if self.last_refresh.is_none_or(|t| t.elapsed().as_millis() > 500) {
-                self.tree.refresh();
+                let spids: Vec<sysinfo::Pid> = job_pids.iter().map(|&p| sysinfo::Pid::from_u32(p)).collect();
+                self.tree.refresh_pids(&spids);
                 self.last_refresh = Some(now);
             }
-            let mem: u64 = pids(job).into_iter().filter_map(|p| self.tree.memory_of(p)).sum();
+            let mem: u64 = job_pids.into_iter().filter_map(|p| self.tree.memory_of(p)).sum();
             Usage { alive: true, mem: (mem > 0).then_some(mem), cpu }
         }
 

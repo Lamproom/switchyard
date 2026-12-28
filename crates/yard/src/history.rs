@@ -260,7 +260,6 @@ fn earlier(path: &Path) -> Option<BadState> {
 /// while. The newest text wins, and one like the last is not written again.
 pub struct Saver {
     tx: Option<Sender<String>>,
-    last: String,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -268,27 +267,29 @@ impl Saver {
     pub fn new(path: PathBuf) -> Saver {
         let (tx, rx) = channel::<String>();
         let thread = std::thread::spawn(move || {
+            let mut last = String::new();
             while let Ok(mut text) = rx.recv() {
                 while let Ok(newer) = rx.try_recv() {
                     text = newer;
                 }
+                if text == last {
+                    continue;
+                }
                 if let Err(e) = write_whole(&path, &text) {
                     eprintln!("switchyard: could not write {}: {e}", path.display());
+                } else {
+                    last = text;
                 }
             }
         });
-        Saver { tx: Some(tx), last: String::new(), thread: Some(thread) }
+        Saver { tx: Some(tx), thread: Some(thread) }
     }
 
     pub fn save(&mut self, h: &History) {
-        let Ok(text) = serde_json::to_string_pretty(h) else { return };
-        if text == self.last {
-            return;
-        }
+        let Ok(text) = serde_json::to_string(h) else { return };
         if let Some(tx) = &self.tx {
-            let _ = tx.send(text.clone());
+            let _ = tx.send(text);
         }
-        self.last = text;
     }
 
     /// Waits until everything is on disk.
@@ -380,10 +381,35 @@ impl History {
         }
         let Some((family, _)) = id.split_once('~') else { return (default, MemFrom::Default) };
         let prefix = format!("{family}~");
-        let like: Vec<&TaskHist> = self.tasks.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(_, t)| t).collect();
-        let peaks: Vec<u64> = like.iter().flat_map(|t| t.mems.iter().copied()).collect();
-        let kill = like.iter().filter_map(|t| t.mem_kill.as_ref().map(|k| k.cap)).max();
-        match learn_mem(&peaks, kill, default) {
+        let mut peaks: [u64; 64] = [0; 64];
+        let mut count = 0usize;
+        let mut most = 0u64;
+        let mut kill: Option<u64> = None;
+        let mut overflow: Option<Vec<u64>> = None;
+        for (_, t) in self.tasks.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)) {
+            if let Some(k) = t.mem_kill.as_ref() {
+                kill = Some(kill.map_or(k.cap, |prev| prev.max(k.cap)));
+            }
+            for &m in &t.mems {
+                if m > most {
+                    most = m;
+                }
+                if let Some(v) = overflow.as_mut() {
+                    v.push(m);
+                } else if count < peaks.len() {
+                    peaks[count] = m;
+                } else {
+                    let mut v = Vec::with_capacity(128);
+                    v.extend_from_slice(&peaks);
+                    v.push(m);
+                    overflow = Some(v);
+                }
+                count += 1;
+            }
+        }
+        let _ = most;
+        let slice = overflow.as_deref().unwrap_or(&peaks[..count]);
+        match learn_mem(slice, kill, default) {
             (b, MemFrom::Learned { runs, most, .. }) => (b, MemFrom::Learned { runs, most, like: true }),
             other => other,
         }
@@ -406,12 +432,19 @@ impl History {
     /// slower beside the others, at idle CPU weight. Memory is what kills, and
     /// it is still counted at its most.
     pub fn typical_cores(&self, id: &str) -> Option<f32> {
-        let mut c = self.tasks.get(id)?.cpus.clone();
-        if c.is_empty() {
+        let src = &self.tasks.get(id)?.cpus;
+        let n = src.len();
+        if n == 0 {
             return None;
         }
+        if n <= 16 {
+            let mut buf = [0.0f32; 16];
+            buf[..n].copy_from_slice(src);
+            buf[..n].sort_by(f32::total_cmp);
+            return Some(if n % 2 == 1 { buf[n / 2] } else { (buf[n / 2 - 1] + buf[n / 2]) / 2.0 });
+        }
+        let mut c = src.clone();
         c.sort_by(f32::total_cmp);
-        let n = c.len();
         Some(if n % 2 == 1 { c[n / 2] } else { (c[n / 2 - 1] + c[n / 2]) / 2.0 })
     }
 
@@ -465,7 +498,9 @@ impl History {
     }
 
     pub fn frecency(&self, id: &str, now: f64) -> f64 {
-        self.tasks.get(id).map(|t| t.runs.iter().map(|r| 0.5f64.powf(((now - r) / 86400.0).max(0.0) / HALF_LIFE_DAYS)).sum()).unwrap_or(0.0)
+        let Some(t) = self.tasks.get(id) else { return 0.0 };
+        let inv = -1.0 / (86400.0 * HALF_LIFE_DAYS);
+        t.runs.iter().map(|r| ((now - r).max(0.0) * inv).exp2()).sum()
     }
 
     pub fn last_used(&self, id: &str) -> Option<f64> {
@@ -473,13 +508,19 @@ impl History {
     }
 
     pub fn typical(&self, id: &str) -> Option<f64> {
-        let t = self.tasks.get(id)?;
-        if t.durations.is_empty() {
+        let src = &self.tasks.get(id)?.durations;
+        let n = src.len();
+        if n == 0 {
             return None;
         }
-        let mut d = t.durations.clone();
-        d.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        Some(d[d.len() / 2])
+        let mid = n / 2;
+        if n <= 16 {
+            let mut buf = [0.0f64; 16];
+            buf[..n].copy_from_slice(src);
+            return Some(*buf[..n].select_nth_unstable_by(mid, f64::total_cmp).1);
+        }
+        let mut d = src.clone();
+        Some(*d.select_nth_unstable_by(mid, f64::total_cmp).1)
     }
 }
 
@@ -513,8 +554,8 @@ mod tests {
         let mut s = Saver::new(f.clone());
         s.save(&h);
         s.save(&h);
-        assert!(s.last.contains("\"a\""));
         s.finish();
+        assert!(std::fs::read_to_string(&f).unwrap().contains("\"a\""));
         assert!(std::fs::metadata(&f).unwrap().modified().unwrap() >= before);
         let _ = std::fs::remove_dir_all(&d);
     }

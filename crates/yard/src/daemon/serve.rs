@@ -68,7 +68,7 @@ impl Daemon {
             gpu: job.gpu,
         };
         let repo = job.repo.clone();
-        let taken = |id: &str| self.tasks.iter().any(|t| t.id == id) || self.rt.get(id).is_some_and(|r| r.phase.active());
+        let taken = |id: &str| self.def(id).is_some() || self.rt.get(id).is_some_and(|r| r.phase.active());
         let copy = (1..).find(|n| !taken(&manifest::exec_id(&job.argv, &repo, *n))).unwrap_or(1);
         let run = self.take_run_id();
         let x = manifest::Exec { dir, argv: job.argv.clone(), repo, copy, run, mem: Some(job.mem), env };
@@ -77,7 +77,7 @@ impl Daemon {
         def.description = format!("{} · from {}", def.description, job.from);
         def.place = Some(Placement { lanes: vec![SERVED.into()], remote, root, skipped: vec![], served: Some(Box::new(job)) });
         let id = def.id.clone();
-        self.tasks.push(def);
+        self.push_task(def);
         self.rt.insert(id.clone(), TaskRt { since: now(), ..Default::default() });
         // Nobody here follows it: the sender asks after it, and it goes on
         // whether or not the sender is there.
@@ -87,38 +87,64 @@ impl Daemon {
     }
 
     /// How a served run stands: its log from `offset`, and its end once that
-    /// is all read.
-    pub(super) fn serve_poll(&self, run: u64, offset: u64) -> Reply {
-        let Some(view) = self.run_view(run) else {
-            return Reply::err(format!("no run {run} here"));
-        };
-        let log = view.ended.as_ref().and_then(|e| e.log.clone()).filter(|l| Path::new(l).exists()).unwrap_or(view.log.clone());
-        let (bytes, len) = read_from(Path::new(&log), offset);
-        let next = offset + bytes.len() as u64;
-        let end = view.ended.as_ref().filter(|_| next >= len).map(|e| ServedEnd {
-            code: e.code,
-            oom: self.served_oom.contains(&run) || e.message.as_deref().is_some_and(|m| m.contains("memory cap")),
-            message: e.message.clone(),
+    /// is all read. Runs file I/O, `runlog::find` fallback, and base64
+    /// encoding on the worker pool so the event loop is never stalled.
+    pub(super) fn serve_poll(&self, run: u64, offset: u64, mut stream: Stream) {
+        let live = self.live_view(run);
+        let oom_hint = self.served_oom.contains(&run);
+        self.workers.spawn(move || {
+            let Some(view) = live.or_else(|| {
+                let rec = crate::runlog::find(run)?;
+                Some(RunView {
+                    run,
+                    task: rec.task,
+                    phase: Phase::Idle,
+                    message: None,
+                    log: rec.log.clone().unwrap_or_default(),
+                    ended: Some(RunEnd { outcome: rec.outcome, code: rec.code, message: rec.message, log: rec.log }),
+                })
+            }) else {
+                write_reply(&mut stream, Reply::err(format!("no run {run} here")));
+                return;
+            };
+            let (bytes, len) = match view.ended.as_ref().and_then(|e| e.log.as_deref()) {
+                Some(ended_log) => match read_from_opt(Path::new(ended_log), offset) {
+                    Some(res) => res,
+                    None => read_from(Path::new(&view.log), offset),
+                },
+                None => read_from(Path::new(&view.log), offset),
+            };
+            let next = offset + bytes.len() as u64;
+            let end = view.ended.as_ref().filter(|_| next >= len).map(|e| ServedEnd {
+                code: e.code,
+                oom: oom_hint || e.message.as_deref().is_some_and(|m| m.contains("memory cap")),
+                message: e.message.clone(),
+            });
+            let phase = match (&view.ended, view.phase) {
+                (Some(_), _) => "done",
+                (None, Phase::Queued) => "queued",
+                (None, Phase::Waiting) => "waiting",
+                (None, _) => "building",
+            };
+            let served = ServedPoll { phase: phase.into(), message: view.message, log: yard_core::serve::b64(&bytes), offset: next, end };
+            write_reply(&mut stream, Reply { served: Some(Box::new(served)), ..Reply::ok() });
         });
-        let phase = match (&view.ended, view.phase) {
-            (Some(_), _) => "done",
-            (None, Phase::Queued) => "queued",
-            (None, Phase::Waiting) => "waiting",
-            (None, _) => "building",
-        };
-        let served = ServedPoll { phase: phase.into(), message: view.message, log: yard_core::serve::b64(&bytes), offset: next, end };
-        Reply { served: Some(Box::new(served)), ..Reply::ok() }
     }
+}
+
+fn read_from_opt(path: &Path, offset: u64) -> Option<(Vec<u8>, u64)> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if offset >= len || f.seek(SeekFrom::Start(offset)).is_err() {
+        return Some((vec![], len));
+    }
+    let cap = (len - offset).min(LOG_CHUNK) as usize;
+    let mut buf = Vec::with_capacity(cap);
+    let _ = f.take(LOG_CHUNK).read_to_end(&mut buf);
+    Some((buf, len))
 }
 
 /// Up to `LOG_CHUNK` bytes of `path` from `offset`, and how long it is.
 fn read_from(path: &Path, offset: u64) -> (Vec<u8>, u64) {
-    let Ok(mut f) = std::fs::File::open(path) else { return (vec![], 0) };
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    if offset >= len || f.seek(SeekFrom::Start(offset)).is_err() {
-        return (vec![], len);
-    }
-    let mut buf = vec![];
-    let _ = f.take(LOG_CHUNK).read_to_end(&mut buf);
-    (buf, len)
+    read_from_opt(path, offset).unwrap_or((vec![], 0))
 }

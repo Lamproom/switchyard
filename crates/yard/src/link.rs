@@ -6,11 +6,12 @@
 //! daemon hears of it. See "Links" in docs/design.md.
 
 use anyhow::Result;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use yard_core::protocol::{request, Reply, Request, SubKind, VERSION};
+use yard_core::protocol::{Reply, Request, SubKind, VERSION};
 use yard_core::serve::{Chunk, ChunkLine, LinkVerb};
+use yard_core::transport::Stream;
 
 /// How a link's answer begins when this machine's daemon could not be asked
 /// (it is restarting, say): the link is up, but as good as down.
@@ -120,15 +121,34 @@ impl RhWatcher {
 }
 
 #[cfg(unix)]
+fn cached_rh_socket() -> Option<std::path::PathBuf> {
+    static SOCK: std::sync::OnceLock<Mutex<Option<(std::time::SystemTime, Option<std::path::PathBuf>)>>> = std::sync::OnceLock::new();
+    let cfg_path = yard_core::paths::config_file();
+    let mtime = std::fs::metadata(&cfg_path).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+    let mu = SOCK.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = mu.lock() {
+        if let Some((t, ref p)) = *g {
+            if t == mtime {
+                return p.clone();
+            }
+        }
+    }
+    let (cfg, _) = yard_core::config::Config::load();
+    let p = crate::daemon::roundhouse_socket(&cfg);
+    if let Ok(mut g) = mu.lock() {
+        *g = Some((mtime, p.clone()));
+    }
+    p
+}
+
+#[cfg(unix)]
 fn rh_call_local(req: &serde_json::Value) -> Reply {
-    use std::io::BufReader;
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
     if !rh_call_allowed(req) {
         return Reply::err("only ping, snapshot and trend may be called on roundhouse");
     }
-    let (cfg, _) = yard_core::config::Config::load();
-    let Some(path) = crate::daemon::roundhouse_socket(&cfg) else {
+    let Some(path) = cached_rh_socket() else {
         return Reply::err("roundhouse socket path is not configured");
     };
     let mut s = match UnixStream::connect(&path) {
@@ -161,15 +181,13 @@ fn rh_call_local(req: &serde_json::Value) -> Reply {
 }
 
 #[cfg(unix)]
-fn start_rh_watch(out: Arc<Mutex<std::io::Stdout>>) -> RhWatcher {
-    use std::io::BufReader;
+fn start_rh_watch(out: Arc<Mutex<BufWriter<std::io::Stdout>>>) -> RhWatcher {
     use std::os::unix::net::UnixStream;
     let stop = Arc::new(AtomicBool::new(false));
     let stream_slot: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
     let w = RhWatcher { stop: stop.clone(), stream: stream_slot.clone() };
     std::thread::spawn(move || {
-        let (cfg, _) = yard_core::config::Config::load();
-        let Some(path) = crate::daemon::roundhouse_socket(&cfg) else { return };
+        let Some(path) = cached_rh_socket() else { return };
         let Ok(mut s) = UnixStream::connect(&path) else { return };
         if s.write_all(br#"{"cmd":"subscribe","kind":"remote_board"}"#).and_then(|()| s.write_all(b"\n")).and_then(|()| s.flush()).is_err()
         {
@@ -207,8 +225,36 @@ fn start_rh_watch(out: Arc<Mutex<std::io::Stdout>>) -> RhWatcher {
 }
 
 #[cfg(not(unix))]
-fn start_rh_watch(_out: Arc<Mutex<std::io::Stdout>>) -> RhWatcher {
+fn start_rh_watch(_out: Arc<Mutex<BufWriter<std::io::Stdout>>>) -> RhWatcher {
     RhWatcher { stop: Arc::new(AtomicBool::new(true)) }
+}
+
+struct DaemonConn {
+    write: Stream,
+    reader: BufReader<Stream>,
+    buf: String,
+}
+
+impl DaemonConn {
+    fn open() -> std::io::Result<Self> {
+        let write = yard_core::protocol::connect().map_err(|e| std::io::Error::other(e.to_string()))?;
+        let _ = write.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+        let _ = write.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+        let read = write.try_clone()?;
+        Ok(DaemonConn { write, reader: BufReader::with_capacity(64 * 1024, read), buf: String::new() })
+    }
+
+    fn forward_raw(&mut self, line: &str) -> std::io::Result<&str> {
+        self.write.write_all(line.as_bytes())?;
+        self.write.write_all(b"\n")?;
+        self.write.flush()?;
+        self.buf.clear();
+        let n = self.reader.read_line(&mut self.buf)?;
+        if n == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "daemon closed connection"));
+        }
+        Ok(self.buf.trim_end_matches(['\r', '\n']))
+    }
 }
 
 /// Runs until the other end hangs up.
@@ -218,20 +264,28 @@ pub fn serve(args: &[String]) -> Result<i32> {
         [a] if a == "--attended" => true,
         _ => anyhow::bail!("usage: yard link [--attended]"),
     };
-    let out = Arc::new(Mutex::new(std::io::stdout()));
-    let say = |out: &Arc<Mutex<std::io::Stdout>>, line: &str| -> bool {
+    let out = Arc::new(Mutex::new(BufWriter::with_capacity(64 * 1024, std::io::stdout())));
+    let say = |out: &Arc<Mutex<BufWriter<std::io::Stdout>>>, line: &str| -> bool {
         let Ok(mut o) = out.lock() else { return false };
         o.write_all(line.as_bytes()).and_then(|()| o.write_all(b"\n")).and_then(|()| o.flush()).is_ok()
     };
     let err = |m: String| serde_json::to_string(&Reply { version: Some(VERSION), ..Reply::err(m) }).unwrap_or_default();
     let mut stager = None;
     let mut rh_watch: Option<RhWatcher> = None;
-    for line in std::io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
+    let mut daemon: Option<DaemonConn> = None;
+    let mut stdin = BufReader::with_capacity(256 * 1024, std::io::stdin().lock());
+    let mut line_buf = String::with_capacity(4096);
+    loop {
+        line_buf.clear();
+        match stdin.read_line(&mut line_buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let line = line_buf.trim_end_matches(['\r', '\n']);
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(v) = LinkVerb::decode(&line) {
+        if let Some(v) = LinkVerb::decode(line) {
             let reply = if attended {
                 serve_verb(v, &mut stager, &mut |l: &str| say(&out, l))
             } else {
@@ -244,7 +298,7 @@ pub fn serve(args: &[String]) -> Result<i32> {
             }
             continue;
         }
-        let req: Request = match serde_json::from_str(&line) {
+        let req: Request = match serde_json::from_str(line) {
             Ok(r) => r,
             Err(e) => {
                 if !say(&out, &err(format!("bad request: {e}"))) {
@@ -301,11 +355,63 @@ pub fn serve(args: &[String]) -> Result<i32> {
             }
             continue;
         }
-        let reply = match request(&req) {
-            Ok(r) => serde_json::to_string(&r).unwrap_or_default(),
-            Err(e) => err(format!("{NO_DAEMON}: {e}")),
+        // Forward the validated serialized request and retry only read-only ones.
+        let forward_line = match serde_json::to_string(&req) {
+            Ok(s) => s,
+            Err(e) => {
+                if !say(&out, &err(format!("could not encode request: {e}"))) {
+                    break;
+                }
+                continue;
+            }
         };
-        if !say(&out, &reply) {
+        let idempotent = matches!(
+            req,
+            Request::Ping
+                | Request::Status
+                | Request::Snapshot
+                | Request::Summary { .. }
+                | Request::History { .. }
+                | Request::Log { .. }
+                | Request::Inspection
+                | Request::Shelf
+                | Request::ServePoll { .. }
+                | Request::Runs { .. }
+                | Request::RhCall { .. }
+        );
+        let max_attempts = if idempotent { 2 } else { 1 };
+        let mut ok_write = true;
+        let mut last_err = None;
+        let mut sent = false;
+        for _attempt in 0..max_attempts {
+            if daemon.is_none() {
+                match DaemonConn::open() {
+                    Ok(c) => daemon = Some(c),
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(conn) = daemon.as_mut() {
+                match conn.forward_raw(&forward_line) {
+                    Ok(raw) => {
+                        ok_write = say(&out, raw);
+                        sent = true;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        daemon = None;
+                    }
+                }
+            }
+        }
+        if !sent {
+            let msg = last_err.map(|e| format!("{NO_DAEMON}: {e}")).unwrap_or_else(|| NO_DAEMON.into());
+            ok_write = say(&out, &err(msg));
+        }
+        if !ok_write {
             break;
         }
     }

@@ -40,17 +40,28 @@ pub struct ExecFrom {
 }
 
 impl ExecFrom {
-    pub fn of(dir: &Path) -> ExecFrom {
-        let root = sys::git_root(dir);
+    pub fn of(dir: &Path, skip_remote: bool) -> ExecFrom {
+        let fast = sys::git_root_dirs_fast(dir);
+        let (root, head) = match &fast {
+            Some((r, g, c)) => (Some(r.clone()), sys::git_head_from_dirs(g, c)),
+            None => {
+                let r = sys::git_root(dir);
+                let h = r.as_deref().and_then(|_| sys::git_head_fast(dir));
+                (r, h)
+            }
+        };
         let repo = match &root {
             Some(r) => sys::repo_name(r),
             None => dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "root".into()),
         };
-        let remote = match &root {
-            Some(r) => manifest::read_remote(r),
-            None => Ok(None),
+        let remote = if skip_remote {
+            Ok(None)
+        } else {
+            match &root {
+                Some(r) => manifest::read_remote(r),
+                None => Ok(None),
+            }
         };
-        let head = root.as_deref().and_then(|_| sys::git_head_fast(dir));
         ExecFrom { repo, root, remote, head }
     }
 }
@@ -348,7 +359,13 @@ impl Daemon {
     /// The first of a job's lanes with room. One a job ahead waits for is
     /// held; a place being reached makes it wait rather than pass it over.
     /// A lane found full (not held) is noted in `full`, for the boards.
-    pub(super) fn pick_lane(&mut self, def: &TaskDef, lanes: &[String], held: &std::collections::HashSet<String>) -> Pick {
+    pub(super) fn pick_lane(
+        &mut self,
+        def: &TaskDef,
+        lanes: &[String],
+        held: &std::collections::HashSet<String>,
+        mem_cache: &mut Option<sys::MemInfo>,
+    ) -> Pick {
         let said: Vec<String> = def.place.as_ref().map(|p| p.skipped.clone()).unwrap_or_default();
         let placed = def.place.is_some();
         // Taken in order and only as far as needed: asking a lane may start
@@ -360,7 +377,8 @@ impl Daemon {
                 let room = if held {
                     Room::Full
                 } else if lane == HERE {
-                    this.here_room(def)
+                    let mem = *mem_cache.get_or_insert_with(sys::meminfo);
+                    this.here_room(def, mem)
                 } else {
                     this.place_room(lane, def)
                 };
@@ -395,8 +413,8 @@ impl Daemon {
     /// link is up, it takes execs, it has what the job needs, and by the
     /// line's own rules its jobs (with this machine's that it has not shown
     /// yet) and the head fit its `max_jobs`, cores and memory.
-    fn peer_room(&mut self, name: &str, head: &TaskDef) -> Room {
-        let Some(cfg) = self.places.iter().find(|p| p.name == name).cloned() else {
+    fn peer_room(&self, name: &str, head: &TaskDef) -> Room {
+        let Some(cfg) = self.places.iter().find(|p| p.name == name) else {
             return Room::Down("not in the config".into());
         };
         // Its attended link failed a moment ago (no grant, say).
@@ -417,13 +435,13 @@ impl Daemon {
             ("up", _) => {}
             (_, why) => return Room::Down(if why.is_empty() { "unreachable".into() } else { why.to_string() }),
         }
-        let Some(v) = peer.serve().cloned() else {
+        let Some(v) = peer.serve() else {
             return Room::Down("takes no execs: no [serve] in its config".into());
         };
         if v.state == "down" {
             return Room::Down(v.reason.clone().unwrap_or_else(|| "its Docker is down".into()));
         }
-        if let Some(why) = head.place.as_ref().and_then(|p| lacks(&v, &p.remote)) {
+        if let Some(why) = head.place.as_ref().and_then(|p| lacks(v, &p.remote)) {
             return Room::Down(why);
         }
         // This machine's jobs it has not shown yet: started since it last said.
@@ -455,7 +473,7 @@ impl Daemon {
         let typical = |id: &str| self.history.typical_cores(&self.stats_of(id));
         let unseen_cores = unseen.iter().map(|j| typical(j)).sum::<Option<f32>>();
         let unseen_mem = unseen.iter().map(|j| self.line_mem(j).0).sum::<u64>();
-        let (load, used) = place_load(&v, unseen_cores, unseen_mem);
+        let (load, used) = place_load(v, unseen_cores, unseen_mem);
         let ask = self.mem_ask(head).0;
         fits(v.cores, v.mem, load, used, typical(&head.id).unwrap_or(0.0), v.mem.map_or(ask, |m| ask.min(m)))
     }
