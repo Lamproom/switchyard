@@ -172,6 +172,14 @@ run = "{beat}"
         c.env("SWITCHYARD_CONFIG_DIR", self.root.join("config"))
             .env("SWITCHYARD_STATE_DIR", self.root.join("state"))
             .env("SWITCHYARD_RUNTIME_DIR", self.root.join("run"));
+        // The sandbox daemon shares the desktop's session bus, so a stub
+        // notify-send keeps its runs off the real notification daemon.
+        #[cfg(unix)]
+        {
+            let path = self.path.clone().or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
+            c.env("PATH", format!("{}:{path}", self.quiet_bin().display()));
+        }
+        #[cfg(windows)]
         if let Some(p) = &self.path {
             c.env("PATH", p);
         }
@@ -179,6 +187,20 @@ run = "{beat}"
             c.env(k, v);
         }
         c
+    }
+
+    /// A folder holding a `notify-send` that does nothing.
+    #[cfg(unix)]
+    fn quiet_bin(&self) -> PathBuf {
+        let bin = self.root.join("quiet-bin");
+        let stub = bin.join("notify-send");
+        if !stub.exists() {
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        bin
     }
 
     fn start(&mut self) {
