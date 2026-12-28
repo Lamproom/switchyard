@@ -34,6 +34,7 @@ struct CarW {
     left: gtk::Label,
     right: gtk::Label,
     bar: gtk::LevelBar,
+    last: RefCell<(String, String, String, String, bool, String, Option<i64>)>,
 }
 
 pub struct LineView {
@@ -67,6 +68,9 @@ pub struct LineView {
     full: Cell<bool>,
     /// Minute bucket of the last idle render, to skip redundant 500ms ticks.
     last_idle_minute: Cell<Option<i64>>,
+    last_head_key: RefCell<(String, String, bool, i64, bool)>,
+    last_tl_key: RefCell<(String, String, String, i32)>,
+    tl_dirty: Cell<bool>,
     on_open: OpenFn,
 }
 
@@ -89,6 +93,7 @@ impl LineView {
         let gauge = widgets::meter(0.0, false);
         gauge.add_css_class("caution");
         gauge.set_size_request(90, -1);
+        gauge.set_visible(false);
         let text = widgets::label("", &["dim"]);
         text.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let seg = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -166,6 +171,9 @@ impl LineView {
             has_timeline: Cell::new(false),
             full: Cell::new(false),
             last_idle_minute: Cell::new(None),
+            last_head_key: RefCell::new((String::new(), String::new(), false, -1, false)),
+            last_tl_key: RefCell::new((String::new(), String::new(), String::new(), -1)),
+            tl_dirty: Cell::new(true),
             on_open,
         });
         v.wire();
@@ -254,10 +262,15 @@ impl LineView {
         let on = self.detail.get();
         let depots = self.has_depots.get();
         let train = full || !on;
+        let show_tl = if full { self.has_timeline.get() } else { on };
         self.seg.set_visible(!full);
         self.cars_scroll.set_visible(train && !self.idle.get() && !depots);
         self.depots.root.set_visible(train && depots);
-        self.timeline.set_visible(if full { self.has_timeline.get() } else { on });
+        self.timeline.set_visible(show_tl);
+        if show_tl && self.tl_dirty.replace(false) {
+            let p = self.plan.borrow();
+            self.flush_timeline(&p);
+        }
         for (b, active) in [(&self.train_btn, !on), (&self.tl_btn, on)] {
             let pressed = if active { gtk::AccessibleTristate::True } else { gtk::AccessibleTristate::False };
             b.update_state(&[gtk::accessible::State::Pressed(pressed)]);
@@ -319,38 +332,79 @@ impl LineView {
         let summary = plan.summary();
         let join = |a: String| if summary.is_empty() { a } else { format!("{a} · {summary}") };
         let head = || plan.cars.first().map(|c| c.what.clone()).unwrap_or_default();
-        if plan.idle() {
-            self.label.set_text(MAIN_LINE);
-            self.gauge.set_visible(false);
-            self.set_stats(&plan.idle_summary());
+        let (title_s, stats_s, meter_frac) = if plan.idle() {
+            (MAIN_LINE.to_string(), plan.idle_summary(), None)
         } else if m.current.is_some() {
             let used = m.current_mem.unwrap_or(0);
-            self.label.set_text("Main line");
-            widgets::set_meter(&self.gauge, used as f64 / m.cap.max(1) as f64, false);
-            self.gauge.set_visible(true);
-            self.set_stats(&join(format!("{} of {}", human(used), human(m.cap))));
+            ("Main line".to_string(), join(format!("{} of {}", human(used), human(m.cap))), Some(used as f64 / m.cap.max(1) as f64))
         } else if m.waiting_memory {
-            self.label.set_text(&format!("Main line: {} waiting for memory", head()));
-            widgets::set_meter(&self.gauge, 1.0 - (m.mem_available as f64 / m.mem_total.max(1) as f64), false);
-            self.gauge.set_visible(true);
-            self.set_stats(&join(format!("needs {} free, {} available", human(m.min_free), human(m.mem_available))));
+            (
+                format!("Main line: {} waiting for memory", head()),
+                join(format!("needs {} free, {} available", human(m.min_free), human(m.mem_available))),
+                Some(1.0 - (m.mem_available as f64 / m.mem_total.max(1) as f64)),
+            )
         } else {
-            self.label.set_text(&format!("Main line: {} next", head()));
-            self.gauge.set_visible(false);
-            self.set_stats(&summary);
+            (format!("Main line: {} next", head()), summary, None)
+        };
+        let frac_bucket = meter_frac.map(|f| (f * 200.0).round() as i64).unwrap_or(-1);
+        let head_key = (title_s, stats_s, meter_frac.is_some(), frac_bucket, plan.idle());
+        {
+            let mut prev = self.last_head_key.borrow_mut();
+            if *prev != head_key {
+                if prev.0 != head_key.0 {
+                    self.label.set_text(&head_key.0);
+                }
+                if prev.1 != head_key.1 {
+                    self.set_stats(&head_key.1);
+                }
+                if prev.2 != head_key.2 {
+                    self.gauge.set_visible(head_key.2);
+                }
+                if let Some(f) = meter_frac {
+                    if prev.3 != head_key.3 {
+                        widgets::set_meter(&self.gauge, f, false);
+                    }
+                }
+                *prev = head_key;
+            }
         }
         if depots {
             self.depots.update(&plan);
         } else {
             self.render_cars(&plan.cars);
         }
-        self.stats.set_text(&plan.stats());
-        self.notice.set_text(&plan.notices.join("\n"));
-        self.notice.set_visible(!plan.notices.is_empty());
-        self.legend.set_text(&if plan.tracks.is_empty() { rows_legend() } else { TRACKS_LEGEND.to_string() });
-        let h = if plan.tracks.is_empty() { AXIS_H + plan.rows.len() as f64 * ROW_H + 4.0 } else { crate::depotview::height(&plan) };
-        self.chart.set_content_height(h as i32);
+        let tl_visible = if self.full.get() { drawn } else { self.detail.get() };
+        if tl_visible {
+            self.tl_dirty.set(false);
+            self.flush_timeline(&plan);
+        } else {
+            self.tl_dirty.set(true);
+        }
         *self.plan.borrow_mut() = plan;
+    }
+
+    fn flush_timeline(&self, plan: &Plan) {
+        let stats = plan.stats();
+        let notice = plan.notices.join("\n");
+        let legend = if plan.tracks.is_empty() { rows_legend() } else { TRACKS_LEGEND.to_string() };
+        let h =
+            (if plan.tracks.is_empty() { AXIS_H + plan.rows.len() as f64 * ROW_H + 4.0 } else { crate::depotview::height(plan) }) as i32;
+        let key = (stats, notice, legend, h);
+        let mut prev = self.last_tl_key.borrow_mut();
+        if prev.0 != key.0 {
+            self.stats.set_text(&key.0);
+        }
+        if prev.1 != key.1 {
+            self.notice.set_text(&key.1);
+            self.notice.set_visible(!key.1.is_empty());
+        }
+        if prev.2 != key.2 {
+            self.legend.set_text(&key.2);
+        }
+        if prev.3 != key.3 {
+            self.chart.set_content_height(key.3);
+        }
+        *prev = key;
         self.chart.queue_draw();
     }
 
@@ -379,20 +433,51 @@ impl LineView {
             *self.car_key.borrow_mut() = key;
         }
         for (c, w) in cars.iter().zip(self.car_ws.borrow().iter()) {
-            w.what.set_text(&c.what);
-            w.sub.set_text(&c.subtitle());
+            let sub = c.subtitle();
             let (l, r) = c.meta();
-            w.left.set_text(&l);
-            w.right.set_text(&r);
-            if c.long_wait() {
-                w.root.add_css_class("long");
-            } else {
-                w.root.remove_css_class("long");
+            let long = c.long_wait();
+            let detail = c.detail();
+            let prog = c.progress();
+            let pb = prog.map(|f| (f * 200.0).round() as i64);
+            let mut prev = w.last.borrow_mut();
+            if prev.0 != c.what {
+                w.what.set_text(&c.what);
+                prev.0.clone_from(&c.what);
             }
-            w.root.set_tooltip_text(Some(&format!("{}\nclick for its log", c.detail())));
-            w.root.update_property(&[gtk::accessible::Property::Label(&c.detail())]);
-            w.bar.set_visible(c.progress().is_some());
-            widgets::set_meter(&w.bar, c.progress().unwrap_or(0.0), false);
+            if prev.1 != sub {
+                w.sub.set_text(&sub);
+                prev.1 = sub;
+            }
+            if prev.2 != l {
+                w.left.set_text(&l);
+                prev.2 = l;
+            }
+            if prev.3 != r {
+                w.right.set_text(&r);
+                prev.3 = r;
+            }
+            if prev.4 != long {
+                if long {
+                    w.root.add_css_class("long");
+                } else {
+                    w.root.remove_css_class("long");
+                }
+                prev.4 = long;
+            }
+            if prev.5 != detail {
+                w.root.set_tooltip_text(Some(&format!("{detail}\nclick for its log")));
+                w.root.update_property(&[gtk::accessible::Property::Label(&detail)]);
+                prev.5 = detail;
+            }
+            if prev.6 != pb {
+                if prev.6.is_some() != pb.is_some() {
+                    w.bar.set_visible(pb.is_some());
+                }
+                if let Some(f) = prog {
+                    widgets::set_meter(&w.bar, f, false);
+                }
+                prev.6 = pb;
+            }
         }
     }
 
@@ -438,7 +523,15 @@ impl LineView {
             }
         });
         root.add_controller(click);
-        CarW { root, what, sub, left, right, bar }
+        CarW {
+            root,
+            what,
+            sub,
+            left,
+            right,
+            bar,
+            last: RefCell::new((String::new(), String::new(), String::new(), String::new(), false, String::new(), None)),
+        }
     }
 }
 

@@ -14,7 +14,6 @@ pub struct LogView {
     lamp: gtk::Label,
     name: gtk::Label,
     message: gtk::Label,
-    path: gtk::Label,
     text: gtk::TextView,
     scroller: gtk::ScrolledWindow,
     pub copy_btn: gtk::Button,
@@ -26,6 +25,8 @@ pub struct LogView {
     pub task: RefCell<Option<String>>,
     pub follow: Cell<bool>,
     tail: RefCell<LogTail>,
+    scroll_mark: RefCell<Option<gtk::TextMark>>,
+    last_head: RefCell<Option<(bar_anchor::widgets::Status, String, String, bool, bool, Option<u32>, bool, bool, bool)>>,
 }
 
 fn button(label: &str) -> gtk::Button {
@@ -87,11 +88,6 @@ impl LogView {
         scroller.set_vexpand(true);
         scroller.add_css_class("well");
 
-        let path = gtk::Label::new(None);
-        path.add_css_class("dim");
-        path.set_xalign(0.0);
-        path.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-
         // Wraps on a narrow panel.
         let actions = gtk::FlowBox::new();
         actions.set_selection_mode(gtk::SelectionMode::None);
@@ -121,7 +117,6 @@ impl LogView {
             lamp,
             name,
             message,
-            path,
             text,
             scroller,
             copy_btn,
@@ -133,24 +128,17 @@ impl LogView {
             task: RefCell::new(None),
             follow: Cell::new(false),
             tail: RefCell::new(LogTail::default()),
+            scroll_mark: RefCell::new(None),
+            last_head: RefCell::new(None),
         }
     }
 
     pub fn update_head(&self, v: &TaskView) {
-        set_status(&self.lamp, crate::tile::status_of(v));
-        self.name.set_text(&v.label);
+        let tone = crate::tile::status_of(v);
         let now = crate::board::now_corrected();
         let failure = yard_core::status::failure(v);
-        self.message.set_text(&failure.clone().unwrap_or_else(|| yard_core::status::status_line(v, now)));
-        if failure.is_some() {
-            self.message.add_css_class("stop");
-        } else {
-            self.message.remove_css_class("stop");
-        }
-        match &v.machine {
-            Some(m) => self.path.set_text(&format!("on {m}")),
-            None => self.path.set_text(&v.log),
-        }
+        let is_fail = failure.is_some();
+        let msg = failure.unwrap_or_else(|| yard_core::status::status_line(v, now));
         // A run can fail while its log is open.
         if self.task.borrow().as_deref() == Some(v.id.as_str())
             && self.tail.borrow_mut().set_error(v.error.as_ref().map(|e| e.text.as_str()))
@@ -158,29 +146,78 @@ impl LogView {
             self.highlight(0);
         }
         let has_err = v.error.is_some();
-        relabel(&self.copy_btn, if has_err { "y  copy error" } else { "y  copy tail" });
-        if has_err {
-            self.copy_btn.add_css_class("danger");
-        } else {
-            self.copy_btn.remove_css_class("danger");
+        let err_line = v.error.as_ref().and_then(|e| e.line);
+        let show_ack = v.phase == Phase::Failed;
+        let show_open = v.machine.is_none();
+        let follow = self.follow.get();
+        let key = (tone, v.label.clone(), msg, is_fail, has_err, err_line, show_ack, show_open, follow);
+        let prev = self.last_head.borrow();
+        if prev.as_ref() == Some(&key) {
+            return;
         }
-        let loc = v.error.as_ref().and_then(|e| e.line.map(|l| (e.file.clone(), l)));
-        match loc {
-            Some((_, l)) => relabel(&self.open_btn, &format!("e  open :{l}")),
-            None => relabel(&self.open_btn, "e  open repo"),
+        let prev_ref = prev.as_ref();
+        if prev_ref.is_none_or(|p| p.0 != key.0) {
+            set_status(&self.lamp, key.0);
         }
-        if let Some(c) = self.ack_btn.parent() {
-            c.set_visible(v.phase == Phase::Failed);
+        if prev_ref.is_none_or(|p| p.1 != key.1) {
+            self.name.set_text(&key.1);
+        }
+        if prev_ref.is_none_or(|p| p.2 != key.2) {
+            self.message.set_text(&key.2);
+        }
+        if prev_ref.is_none_or(|p| p.3 != key.3) {
+            if key.3 {
+                self.message.add_css_class("stop");
+            } else {
+                self.message.remove_css_class("stop");
+            }
+        }
+        if prev_ref.is_none_or(|p| p.4 != key.4) {
+            relabel(&self.copy_btn, if key.4 { "y  copy error" } else { "y  copy tail" });
+            if key.4 {
+                self.copy_btn.add_css_class("danger");
+            } else {
+                self.copy_btn.remove_css_class("danger");
+            }
+        }
+        if prev_ref.is_none_or(|p| p.5 != key.5) {
+            match key.5 {
+                Some(l) => relabel(&self.open_btn, &format!("e  open :{l}")),
+                None => relabel(&self.open_btn, "e  open repo"),
+            }
+        }
+        if prev_ref.is_none_or(|p| p.6 != key.6) {
+            if let Some(c) = self.ack_btn.parent() {
+                c.set_visible(key.6);
+            }
         }
         // Another machine's repo is not here to open.
-        if let Some(c) = self.open_btn.parent() {
-            c.set_visible(v.machine.is_none());
+        if prev_ref.is_none_or(|p| p.7 != key.7) {
+            if let Some(c) = self.open_btn.parent() {
+                c.set_visible(key.7);
+            }
         }
-        if self.follow.get() {
-            self.follow_btn.add_css_class("active");
-        } else {
-            self.follow_btn.remove_css_class("active");
+        if prev_ref.is_none_or(|p| p.8 != key.8) {
+            if key.8 {
+                self.follow_btn.add_css_class("active");
+            } else {
+                self.follow_btn.remove_css_class("active");
+            }
         }
+        drop(prev);
+        *self.last_head.borrow_mut() = Some(key);
+    }
+
+    /// Clears the loaded log buffer when the drawer stays hidden.
+    pub fn clear_cache(&self) {
+        if let Some(old) = self.scroll_mark.borrow_mut().take() {
+            if !old.is_deleted() {
+                self.text.buffer().delete_mark(&old);
+            }
+        }
+        *self.tail.borrow_mut() = LogTail::default();
+        self.text.buffer().set_text("");
+        *self.last_head.borrow_mut() = None;
     }
 
     /// Loads a task's log and scrolls to its first error.
@@ -238,11 +275,21 @@ impl LogView {
 
     fn scroll_to_line(&self, line: usize) {
         let buf = self.text.buffer();
+        if let Some(old) = self.scroll_mark.borrow_mut().take() {
+            if !old.is_deleted() {
+                buf.delete_mark(&old);
+            }
+        }
         let Some(iter) = buf.iter_at_line(line.saturating_sub(3) as i32) else { return };
         let mark = buf.create_mark(None, &iter, true);
+        *self.scroll_mark.borrow_mut() = Some(mark.clone());
         let tv = self.text.clone();
+        let buf_cb = buf.clone();
         gtk::glib::idle_add_local_once(move || {
-            tv.scroll_to_mark(&mark, 0.0, true, 0.0, 0.0);
+            if !mark.is_deleted() {
+                tv.scroll_to_mark(&mark, 0.0, true, 0.0, 0.0);
+                buf_cb.delete_mark(&mark);
+            }
         });
     }
 
@@ -307,8 +354,12 @@ impl LogView {
     }
 
     pub fn toggle_follow(&self) {
-        self.follow.set(!self.follow.get());
-        if self.follow.get() {
+        let on = !self.follow.get();
+        self.follow.set(on);
+        if let Some(head) = self.last_head.borrow_mut().as_mut() {
+            head.8 = on;
+        }
+        if on {
             self.follow_btn.add_css_class("active");
             self.scroll_to_end();
         } else {

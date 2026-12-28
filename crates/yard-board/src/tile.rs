@@ -42,6 +42,16 @@ fn place_status(state: &str) -> Status {
     }
 }
 
+#[derive(Clone, Copy)]
+struct AnimState {
+    phase: Phase,
+    overdue: bool,
+    typical: Option<f64>,
+    since: f64,
+    hold: f64,
+    pulse: f64,
+}
+
 pub struct Tile {
     pub id: String,
     pub spring: Spring,
@@ -56,10 +66,8 @@ pub struct Tile {
     badges: gtk::Box,
     /// The task's own target as a chip ("web ●", "deck 23▼").
     places: gtk::Box,
-    pub view: RefCell<TaskView>,
-    /// 0..1 while a hold-to-confirm press is in progress.
-    pub hold: Cell<f64>,
-    pub pulse: Cell<f64>,
+    anim: Cell<AnimState>,
+    last_prog_bucket: Cell<i64>,
     last_tone: Cell<Option<Status>>,
     last_flags: Cell<(bool, bool, bool, bool)>,
     last_lamp: Cell<Option<(Phase, bool, Status)>>,
@@ -159,9 +167,15 @@ impl Tile {
             spark,
             badges,
             places,
-            view: RefCell::new(view.clone()),
-            hold: Cell::new(0.0),
-            pulse: Cell::new(0.0),
+            anim: Cell::new(AnimState {
+                phase: view.phase,
+                overdue: status::overdue(view).is_some(),
+                typical: view.typical,
+                since: view.since,
+                hold: 0.0,
+                pulse: 0.0,
+            }),
+            last_prog_bucket: Cell::new(i64::MIN),
             last_tone: Cell::new(None),
             last_flags: Cell::new((false, false, false, false)),
             last_lamp: Cell::new(None),
@@ -185,15 +199,15 @@ impl Tile {
         let weak = Rc::downgrade(self);
         self.lamp.set_draw_func(move |area, cr, w, h| {
             let Some(t) = weak.upgrade() else { return };
-            let phase = t.view.borrow().phase;
+            let st = t.anim.get();
+            let phase = st.phase;
             let (r, g, b, _) = rgba(area);
             let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
             let rad = 4.6;
-            let pulse = t.pulse.get();
+            let pulse = st.pulse;
             let lit = !matches!(phase, Phase::Idle);
             let alpha = if matches!(phase, Phase::Building | Phase::Waiting) { 0.55 + 0.45 * pulse } else { 1.0 };
-            let overdue = status::overdue(&t.view.borrow()).is_some();
-            if overdue {
+            if st.overdue {
                 // A shape of its own: not red, and not the amber of a build.
                 cr.set_source_rgba(r, g, b, 1.0);
                 cr.move_to(cx, cy - rad - 0.4);
@@ -219,7 +233,7 @@ impl Tile {
                 cr.arc(cx, cy, rad, 0.0, 2.0 * PI);
                 let _ = cr.fill();
             }
-            let hold = t.hold.get();
+            let hold = st.hold;
             if hold > 0.0 {
                 cr.set_source_rgba(r, g, b, 1.0);
                 cr.set_line_width(2.0);
@@ -262,13 +276,22 @@ impl Tile {
     }
 
     fn progress_fraction(&self) -> Option<f64> {
-        let v = self.view.borrow();
+        let st = self.anim.get();
         let now = crate::board::now_corrected();
-        let typical = v.typical?;
+        let typical = st.typical?;
         if typical <= 1.0 {
             return None;
         }
-        Some(((now - v.since) / typical).clamp(0.02, 0.97))
+        Some(((now - st.since) / typical).clamp(0.02, 0.97))
+    }
+
+    pub fn set_hold(&self, p: f64) {
+        let mut st = self.anim.get();
+        if (st.hold - p).abs() > f64::EPSILON {
+            st.hold = p;
+            self.anim.set(st);
+            self.lamp.queue_draw();
+        }
     }
 
     pub fn widget(&self) -> &Spring {
@@ -303,31 +326,48 @@ impl Tile {
     }
 
     pub fn animating(&self) -> bool {
-        matches!(self.view.borrow().phase, Phase::Building | Phase::Waiting) || self.hold.get() > 0.0
+        let st = self.anim.get();
+        matches!(st.phase, Phase::Building | Phase::Waiting) || st.hold > 0.0
     }
 
     /// Advances the pulse and redraws animated parts. Returns true while the
     /// tile has something moving.
     pub fn animate(&self) -> bool {
-        let phase = self.view.borrow().phase;
-        let moving = matches!(phase, Phase::Building | Phase::Waiting) || self.hold.get() > 0.0;
+        let mut st = self.anim.get();
+        let moving = matches!(st.phase, Phase::Building | Phase::Waiting) || st.hold > 0.0;
+        let now_us = glib::monotonic_time();
         if moving {
-            let t = glib::monotonic_time() as f64 / 1e6;
-            self.pulse.set(0.5 + 0.5 * (t * std::f64::consts::TAU / 1.4).sin());
+            let t = now_us as f64 / 1e6;
+            st.pulse = 0.5 + 0.5 * (t * std::f64::consts::TAU / 1.4).sin();
+            self.anim.set(st);
             self.lamp.queue_draw();
         }
         if self.progress.is_visible() {
-            self.progress.queue_draw();
+            // Indeterminate progress slides continuously; determinate bars tick at 2 Hz.
+            let determinate = st.typical.is_some_and(|t| t > 1.0);
+            if !determinate {
+                self.progress.queue_draw();
+            } else {
+                let bucket = now_us / 500_000;
+                if self.last_prog_bucket.replace(bucket) != bucket {
+                    self.progress.queue_draw();
+                }
+            }
         }
         moving
     }
 
-    pub fn redraw_lamp(&self) {
-        self.lamp.queue_draw();
-    }
-
     pub fn update(&self, v: &TaskView, now: f64) {
-        *self.view.borrow_mut() = v.clone();
+        let overdue = status::overdue(v).is_some();
+        let prev_anim = self.anim.get();
+        self.anim.set(AnimState {
+            phase: v.phase,
+            overdue,
+            typical: v.typical,
+            since: v.since,
+            hold: prev_anim.hold,
+            pulse: prev_anim.pulse,
+        });
         let tone = status_of(v);
         if self.last_tone.replace(Some(tone)) != Some(tone) {
             set_status(&self.root, tone);
@@ -379,7 +419,7 @@ impl Tile {
             self.status.set_text(&status_line);
             *self.last_status.borrow_mut() = status_line;
         }
-        let tip = tooltip(v);
+        let tip = tooltip(v, now);
         if *self.last_tooltip.borrow() != tip {
             self.root.set_tooltip_text(Some(&tip));
             *self.last_tooltip.borrow_mut() = tip;
@@ -393,20 +433,30 @@ impl Tile {
         let building = v.phase == Phase::Building;
         if self.progress.is_visible() != building {
             self.progress.set_visible(building);
+            if building {
+                self.last_prog_bucket.set(i64::MIN);
+            }
         }
         let show_spark = matches!(v.phase, Phase::Building | Phase::Running) && v.mem_history.len() >= 2;
         if self.spark.widget().is_visible() != show_spark {
             self.spark.widget().set_visible(show_spark);
         }
-        if *self.last_mem.borrow() != v.mem_history {
+        if show_spark && *self.last_mem.borrow() != v.mem_history {
             let mem: Vec<f64> = v.mem_history.iter().map(|m| *m as f64).collect();
             self.spark.set(&mem, None);
             *self.last_mem.borrow_mut() = v.mem_history.clone();
+        } else if !show_spark && !self.last_mem.borrow().is_empty() {
+            self.last_mem.borrow_mut().clear();
         }
-        if building {
+        if building
+            && (!bar_anchor::motion::animations_enabled()
+                || prev_anim.typical != v.typical
+                || prev_anim.since != v.since
+                || prev_anim.phase != v.phase)
+        {
             self.progress.queue_draw();
         }
-        let lamp_key = (v.phase, status::overdue(v).is_some(), tone);
+        let lamp_key = (v.phase, overdue, tone);
         if self.last_lamp.replace(Some(lamp_key)) != Some(lamp_key) {
             self.lamp.queue_draw();
         }
@@ -496,15 +546,12 @@ impl Tile {
     }
 }
 
-fn tooltip(v: &TaskView) -> String {
+fn tooltip(v: &TaskView, now: f64) -> String {
     let mut lines = vec![yard_core::status::name(v)];
     if v.machine.is_some() {
         // What it last heard, and how to act on it from here.
         if let Some(at) = v.unreachable {
-            lines.push(format!(
-                "unreachable since {}: this is what it last showed",
-                yard_core::schedule::next_label(at, crate::board::now_corrected())
-            ));
+            lines.push(format!("unreachable since {}: this is what it last showed", yard_core::schedule::next_label(at, now)));
         }
         if let Some(s) = &v.schedule {
             lines.push(format!("runs {s}"));

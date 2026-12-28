@@ -4,7 +4,7 @@
 
 use bar_anchor::widgets::{self, set_status};
 use gtk::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use yard_core::model::{Snapshot, TaskView};
 use yard_core::overview::{self, Need, NeedKind};
@@ -23,6 +23,27 @@ pub enum Action {
 
 type ActFn = Rc<RefCell<Option<Box<dyn Fn(Action)>>>>;
 
+struct NeedW {
+    root: gtk::Box,
+    what: gtk::Label,
+    why: gtk::Label,
+    last: RefCell<(String, String)>,
+}
+
+struct ComingW {
+    root: gtk::Box,
+    when: gtk::Label,
+    what: gtk::Label,
+    last: RefCell<(String, String, Option<String>)>,
+}
+
+struct PinW {
+    lamp: gtk::Label,
+    name: gtk::Label,
+    last_status: Cell<bar_anchor::widgets::Status>,
+    last_label: RefCell<String>,
+}
+
 pub struct OverviewView {
     pub root: gtk::ScrolledWindow,
     needs_box: gtk::Box,
@@ -32,8 +53,12 @@ pub struct OverviewView {
     pinned_box: gtk::Box,
     pinned: gtk::FlowBox,
     quiet: gtk::Label,
-    /// What is drawn, so a snapshot that changes nothing rebuilds nothing.
-    shown: RefCell<Vec<String>>,
+    needs_key: RefCell<Vec<(String, NeedKind)>>,
+    coming_key: RefCell<Vec<String>>,
+    pinned_key: RefCell<Vec<(char, String)>>,
+    needs_ws: RefCell<Vec<NeedW>>,
+    coming_ws: RefCell<Vec<ComingW>>,
+    pinned_ws: RefCell<Vec<PinW>>,
     on_action: ActFn,
 }
 
@@ -49,12 +74,14 @@ impl OverviewView {
         let needs_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
         needs_box.append(&section("NEEDS YOU"));
         needs_box.append(&needs);
+        needs_box.set_visible(false);
 
         let coming = gtk::Box::new(gtk::Orientation::Vertical, 3);
         let coming_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
         coming_box.append(&section("COMING UP"));
         coming_box.append(&coming);
         coming_box.set_hexpand(true);
+        coming_box.set_visible(false);
 
         let pinned = gtk::FlowBox::new();
         pinned.set_selection_mode(gtk::SelectionMode::None);
@@ -67,6 +94,7 @@ impl OverviewView {
         pinned_box.append(&section("PINNED"));
         pinned_box.append(&pinned);
         pinned_box.set_hexpand(true);
+        pinned_box.set_visible(false);
 
         let lower = gtk::Box::new(gtk::Orientation::Horizontal, 16);
         lower.set_homogeneous(true);
@@ -98,7 +126,12 @@ impl OverviewView {
             pinned_box,
             pinned,
             quiet,
-            shown: RefCell::new(vec![]),
+            needs_key: RefCell::new(vec![]),
+            coming_key: RefCell::new(vec![]),
+            pinned_key: RefCell::new(vec![]),
+            needs_ws: RefCell::new(vec![]),
+            coming_ws: RefCell::new(vec![]),
+            pinned_ws: RefCell::new(vec![]),
             on_action: Rc::new(RefCell::new(None)),
         })
     }
@@ -114,50 +147,115 @@ impl OverviewView {
         let pinned = overview::pinned(s);
         let hints: Vec<(char, String)> = pinned.iter().map(|(c, t)| (*c, t.id.clone())).collect();
 
-        let mut key: Vec<String> = needs.iter().map(|n| format!("n{}\u{1f}{}\u{1f}{}", n.id, n.label, n.why)).collect();
-        key.extend(coming.iter().map(|t| format!("c{}\u{1f}{}\u{1f}{:?}", t.id, yard_core::status::name(t), t.next_label)));
-        key.extend(pinned.iter().map(|(c, t)| format!("p{c}{}\u{1f}{}\u{1f}{:?}", t.id, t.label, crate::tile::status_of(t))));
-        if *self.shown.borrow() == key {
-            return hints;
+        let nkey: Vec<(String, NeedKind)> = needs.iter().map(|n| (n.id.clone(), n.kind)).collect();
+        if *self.needs_key.borrow() != nkey {
+            widgets::clear(&self.needs);
+            let ws: Vec<NeedW> = needs.iter().map(|n| self.need_row(n)).collect();
+            for w in &ws {
+                self.needs.append(&w.root);
+            }
+            *self.needs_ws.borrow_mut() = ws;
+            *self.needs_key.borrow_mut() = nkey;
+            self.needs_box.set_visible(!needs.is_empty());
+        } else {
+            for (n, w) in needs.iter().zip(self.needs_ws.borrow().iter()) {
+                let mut last = w.last.borrow_mut();
+                let label_changed = last.0 != n.label;
+                let why_changed = last.1 != n.why;
+                if label_changed {
+                    w.what.set_text(&n.label);
+                    last.0.clone_from(&n.label);
+                }
+                if why_changed {
+                    w.why.set_text(&n.why);
+                    w.root.set_tooltip_text(Some(&n.why));
+                    last.1.clone_from(&n.why);
+                }
+                if label_changed || why_changed {
+                    w.root.update_property(&[gtk::accessible::Property::Label(&format!("{}, {}: {}", n.label, n.why, n.action()))]);
+                }
+            }
         }
-        *self.shown.borrow_mut() = key;
 
-        widgets::clear(&self.needs);
-        for n in &needs {
-            self.needs.append(&self.need_row(n));
+        let ckey: Vec<String> = coming.iter().map(|t| t.id.clone()).collect();
+        if *self.coming_key.borrow() != ckey {
+            widgets::clear(&self.coming);
+            let mut ws = vec![];
+            for t in &coming {
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+                let when_s = t.next_label.as_deref().unwrap_or("").to_string();
+                let when = widgets::label(&when_s, &["overview-when"]);
+                when.set_width_chars(9);
+                let name = yard_core::status::name(t);
+                let what = widgets::label(&name, &[]);
+                what.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                what.set_hexpand(true);
+                row.append(&when);
+                row.append(&what);
+                row.set_tooltip_text(t.schedule.as_deref());
+                self.coming.append(&row);
+                ws.push(ComingW { root: row, when, what, last: RefCell::new((when_s, name, t.schedule.clone())) });
+            }
+            *self.coming_ws.borrow_mut() = ws;
+            *self.coming_key.borrow_mut() = ckey;
+            self.coming_box.set_visible(!coming.is_empty());
+        } else {
+            for (t, w) in coming.iter().zip(self.coming_ws.borrow().iter()) {
+                let when_s = t.next_label.as_deref().unwrap_or("");
+                let name = yard_core::status::name(t);
+                let mut last = w.last.borrow_mut();
+                if last.0 != when_s {
+                    w.when.set_text(when_s);
+                    last.0 = when_s.to_string();
+                }
+                if last.1 != name {
+                    w.what.set_text(&name);
+                    last.1 = name;
+                }
+                if last.2 != t.schedule {
+                    w.root.set_tooltip_text(t.schedule.as_deref());
+                    last.2.clone_from(&t.schedule);
+                }
+            }
         }
-        self.needs_box.set_visible(!needs.is_empty());
 
-        widgets::clear(&self.coming);
-        for t in &coming {
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-            let when = widgets::label(t.next_label.as_deref().unwrap_or(""), &["overview-when"]);
-            when.set_width_chars(9);
-            let what = widgets::label(&yard_core::status::name(t), &[]);
-            what.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            what.set_hexpand(true);
-            row.append(&when);
-            row.append(&what);
-            row.set_tooltip_text(t.schedule.as_deref());
-            self.coming.append(&row);
+        if *self.pinned_key.borrow() != hints {
+            while let Some(c) = self.pinned.first_child() {
+                self.pinned.remove(&c);
+            }
+            let mut ws = vec![];
+            for (c, t) in &pinned {
+                let (w, pw) = self.pin_button(*c, t);
+                self.pinned.append(&w);
+                ws.push(pw);
+            }
+            *self.pinned_ws.borrow_mut() = ws;
+            *self.pinned_key.borrow_mut() = hints.clone();
+            self.pinned_box.set_visible(!pinned.is_empty());
+            // Half the width beside the schedule, all of it alone.
+            self.pinned.set_max_children_per_line(if coming.is_empty() { 6 } else { 3 });
+        } else {
+            for ((_, t), pw) in pinned.iter().zip(self.pinned_ws.borrow().iter()) {
+                let st = crate::tile::status_of(t);
+                if pw.last_status.replace(st) != st {
+                    set_status(&pw.lamp, st);
+                }
+                if *pw.last_label.borrow() != t.label {
+                    pw.name.set_text(&t.label);
+                    *pw.last_label.borrow_mut() = t.label.clone();
+                }
+            }
+            let cols = if coming.is_empty() { 6 } else { 3 };
+            if self.pinned.max_children_per_line() != cols {
+                self.pinned.set_max_children_per_line(cols);
+            }
         }
-        self.coming_box.set_visible(!coming.is_empty());
-
-        while let Some(c) = self.pinned.first_child() {
-            self.pinned.remove(&c);
-        }
-        for (c, t) in &pinned {
-            self.pinned.append(&self.pin_button(*c, t));
-        }
-        self.pinned_box.set_visible(!pinned.is_empty());
-        // Half the width beside the schedule, all of it alone.
-        self.pinned.set_max_children_per_line(if coming.is_empty() { 6 } else { 3 });
 
         self.quiet.set_visible(needs.is_empty() && pinned.is_empty());
         hints
     }
 
-    fn need_row(&self, n: &Need) -> gtk::Widget {
+    fn need_row(&self, n: &Need) -> NeedW {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         row.add_css_class("need");
         let class = match n.kind {
@@ -201,15 +299,16 @@ impl OverviewView {
             }
         });
         row.add_controller(click);
-        row.upcast()
+        NeedW { root: row, what, why, last: RefCell::new((n.label.clone(), n.why.clone())) }
     }
 
-    fn pin_button(&self, c: char, t: &TaskView) -> gtk::Widget {
+    fn pin_button(&self, c: char, t: &TaskView) -> (gtk::Widget, PinW) {
         let (id, label) = (t.id.as_str(), t.label.as_str());
         let b = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         b.add_css_class("pin");
+        let st = crate::tile::status_of(t);
         let lamp = widgets::label("●", &["lamp"]);
-        set_status(&lamp, crate::tile::status_of(t));
+        set_status(&lamp, st);
         let hint = widgets::label(&c.to_string(), &["hint"]);
         let name = widgets::label(label, &[]);
         name.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -238,6 +337,6 @@ impl OverviewView {
             }
         });
         b.add_controller(click);
-        b.upcast()
+        (b.upcast(), PinW { lamp, name, last_status: Cell::new(st), last_label: RefCell::new(label.to_string()) })
     }
 }

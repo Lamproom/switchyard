@@ -28,10 +28,12 @@ const APP_CSS: &str = include_str!("style.css");
 pub enum Msg {
     /// Another app's drawer opened: close this one.
     OtherDrawerOpened,
+    /// A coalesced snapshot is waiting in the shared slot.
+    SnapshotReady,
     Event(Event),
     Connected,
     Disconnected,
-    Reply(Reply),
+    Reply(Box<Reply>),
     Shelf(ShelfData),
     History(yard_core::protocol::HistoryData),
     Inspection(yard_core::inspect::InspectionData),
@@ -170,6 +172,8 @@ pub struct Board {
     footer: Footer,
     menu_holder: gtk::Box,
     tx: async_channel::Sender<Msg>,
+    pending_snap: std::sync::Arc<std::sync::Mutex<Option<Snapshot>>>,
+    ipc_tx: std::sync::mpsc::Sender<(Request, bool)>,
 
     snap: RefCell<Option<Snapshot>>,
     tiles: RefCell<HashMap<String, Rc<Tile>>>,
@@ -180,6 +184,11 @@ pub struct Board {
     chips: gtk::FlowBox,
     /// What the chip row shows, so it is rebuilt only when that changes.
     chips_shown: RefCell<Vec<String>>,
+    last_problems_key: RefCell<Vec<(String, String)>>,
+    last_standing_notice: RefCell<Option<String>>,
+    suppress_search: Cell<bool>,
+    hide_clear_timer: RefCell<Option<glib::SourceId>>,
+    shelf_debounce: RefCell<Option<glib::SourceId>>,
     mode: RefCell<Mode>,
     /// The selected tile's task.
     selected: RefCell<Option<String>>,
@@ -198,8 +207,31 @@ pub struct Board {
     connected: Cell<bool>,
 }
 
+/// Requests that may block on git or remote peers go off the serial IPC lane.
+fn is_slow_req(req: &Request) -> bool {
+    match req {
+        Request::InspectAct { .. } | Request::InspectRefresh => true,
+        Request::Run { id, .. } | Request::Stop { id, .. } | Request::Ack { id: Some(id), .. } => id.contains('.'),
+        _ => false,
+    }
+}
+
 impl Board {
-    pub fn new(app: &gtk::Application, tx: async_channel::Sender<Msg>) -> Rc<Board> {
+    pub fn new(
+        app: &gtk::Application,
+        tx: async_channel::Sender<Msg>,
+        pending_snap: std::sync::Arc<std::sync::Mutex<Option<Snapshot>>>,
+    ) -> Rc<Board> {
+        let (ipc_tx, ipc_rx) = std::sync::mpsc::channel::<(Request, bool)>();
+        let ipc_reply_tx = tx.clone();
+        let _ = std::thread::Builder::new().name("yard-board-ipc".into()).spawn(move || {
+            for (req, report) in ipc_rx {
+                let r = yard_core::protocol::request(&req).unwrap_or_else(|e| Reply::err(format!("{e:#}")));
+                if report && !(r.ok && r.message.is_none()) {
+                    let _ = ipc_reply_tx.send_blocking(Msg::Reply(Box::new(r)));
+                }
+            }
+        });
         // ---- header
         // More tabs than fit scroll, by wheel and to the active one.
         let tabs = Tabs::new(&[], true);
@@ -282,6 +314,7 @@ impl Board {
         stack.set_transition_type(gtk::StackTransitionType::SlideUpDown);
         stack.set_transition_duration(if animations_enabled() { 220 } else { 0 });
         stack.set_vhomogeneous(false);
+        stack.set_hhomogeneous(false);
         stack.set_interpolate_size(true);
         stack.add_named(&grid_page, Some("grid"));
         stack.add_named(&log.root, Some("log"));
@@ -365,12 +398,19 @@ impl Board {
             footer,
             menu_holder,
             tx,
+            pending_snap,
+            ipc_tx,
             snap: RefCell::new(None),
             tiles: RefCell::new(HashMap::new()),
             order: RefCell::new(vec![]),
             picked: RefCell::new(None),
             chips,
             chips_shown: RefCell::new(vec![]),
+            last_problems_key: RefCell::new(vec![]),
+            last_standing_notice: RefCell::new(None),
+            suppress_search: Cell::new(false),
+            hide_clear_timer: RefCell::new(None),
+            shelf_debounce: RefCell::new(None),
             mode: RefCell::new(Mode::Grid),
             selected: RefCell::new(None),
             hints: RefCell::new(vec![]),
@@ -430,6 +470,12 @@ impl Board {
                 b.close_menu();
             }
         });
+        let w = Rc::downgrade(self);
+        self.drawer.on_hidden(move || {
+            if let Some(b) = w.upgrade() {
+                b.schedule_cache_clear();
+            }
+        });
         // Clocks and the log's follow, only while open; the 16ms animation
         // timer runs only while something actually moves or is held.
         let w = Rc::downgrade(self);
@@ -484,6 +530,9 @@ impl Board {
         let w = Rc::downgrade(self);
         self.search.connect_changed(move |e| {
             if let Some(b) = w.upgrade() {
+                if b.suppress_search.get() {
+                    return;
+                }
                 // The "/" that focused the box can arrive as text too.
                 let t = e.text();
                 if t.starts_with('/') {
@@ -498,7 +547,7 @@ impl Board {
                 *b.selected.borrow_mut() = None;
                 if *b.mode.borrow() == Mode::Shelf {
                     b.shelf_list.unselect_all();
-                    b.render_shelf();
+                    b.schedule_shelf_render();
                 } else {
                     b.set_mode(Mode::Grid);
                     b.render_grid(false);
@@ -540,9 +589,68 @@ impl Board {
 
     // ------------------------------------------------------------- messages
 
+    fn schedule_cache_clear(self: &Rc<Self>) {
+        if let Some(old) = self.hide_clear_timer.borrow_mut().take() {
+            old.remove();
+        }
+        let w = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_secs(30), move || {
+            let Some(b) = w.upgrade() else { return };
+            *b.hide_clear_timer.borrow_mut() = None;
+            if b.drawer.is_open() {
+                return;
+            }
+            b.history.clear_cache();
+            b.inspect.clear_cache();
+            b.log.clear_cache();
+            *b.shelf.borrow_mut() = None;
+            b.history_rev.set(u64::MAX);
+            b.inspect_rev.set(u64::MAX);
+        });
+        *self.hide_clear_timer.borrow_mut() = Some(id);
+    }
+
+    fn cancel_cache_clear(&self) {
+        if let Some(old) = self.hide_clear_timer.borrow_mut().take() {
+            old.remove();
+        }
+    }
+
+    fn flush_shelf_render(self: &Rc<Self>) {
+        if let Some(old) = self.shelf_debounce.borrow_mut().take() {
+            old.remove();
+            if *self.mode.borrow() == Mode::Shelf {
+                self.render_shelf();
+            }
+        }
+    }
+
+    fn schedule_shelf_render(self: &Rc<Self>) {
+        if let Some(old) = self.shelf_debounce.borrow_mut().take() {
+            old.remove();
+        }
+        let w = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_millis(50), move || {
+            let Some(b) = w.upgrade() else { return };
+            *b.shelf_debounce.borrow_mut() = None;
+            if *b.mode.borrow() == Mode::Shelf {
+                b.render_shelf();
+            }
+        });
+        *self.shelf_debounce.borrow_mut() = Some(id);
+    }
+
+    fn drain_pending_snap(self: &Rc<Self>) {
+        let s = self.pending_snap.lock().ok().and_then(|mut g| g.take());
+        if let Some(s) = s {
+            self.apply_snapshot(s);
+        }
+    }
+
     pub fn handle(self: &Rc<Self>, msg: Msg) {
         match msg {
             Msg::OtherDrawerOpened => self.hide(Close::OtherDrawer),
+            Msg::SnapshotReady => self.drain_pending_snap(),
             Msg::Connected => {
                 self.set_connected(true);
                 self.drawer.reconnected();
@@ -571,20 +679,23 @@ impl Board {
                     self.render_shelf();
                 }
             }
-            Msg::Event(ev) => match ev {
-                Event::Snapshot(s) => self.apply_snapshot(*s),
-                Event::Show { anchor } => self.show(anchor),
-                Event::Hide => self.hide(Close::Asked),
-                Event::Toggle { anchor } => match self.drawer.toggle(true) {
-                    ToggleAction::Hide => self.hide(Close::Asked),
-                    ToggleAction::Open | ToggleAction::Switch => self.show(anchor),
-                    ToggleAction::Ignore => {}
-                },
-                Event::Bar(_) | Event::RhSnapshot { .. } | Event::Undecoded { state: false } => {}
-                Event::Undecoded { state: true } => {
-                    self.notice.set_standing(Some(("The daemon sent something this board cannot read: restart the board.", Tone::Error)))
+            Msg::Event(ev) => {
+                self.drain_pending_snap();
+                match ev {
+                    Event::Snapshot(s) => self.apply_snapshot(*s),
+                    Event::Show { anchor } => self.show(anchor),
+                    Event::Hide => self.hide(Close::Asked),
+                    Event::Toggle { anchor } => match self.drawer.toggle(true) {
+                        ToggleAction::Hide => self.hide(Close::Asked),
+                        ToggleAction::Open | ToggleAction::Switch => self.show(anchor),
+                        ToggleAction::Ignore => {}
+                    },
+                    Event::Bar(_) | Event::RhSnapshot { .. } | Event::Undecoded { state: false } => {}
+                    Event::Undecoded { state: true } => self
+                        .notice
+                        .set_standing(Some(("The daemon sent something this board cannot read: restart the board.", Tone::Error))),
                 }
-            },
+            }
         }
     }
 
@@ -615,21 +726,22 @@ impl Board {
         if !self.online() {
             return false;
         }
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let r = yard_core::protocol::request(&req).unwrap_or_else(|e| Reply::err(format!("{e:#}")));
-            let quiet = r.ok && r.message.is_none();
-            if !quiet {
-                let _ = tx.send_blocking(Msg::Reply(r));
-            }
-        });
+        if is_slow_req(&req) {
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let r = yard_core::protocol::request(&req).unwrap_or_else(|e| Reply::err(format!("{e:#}")));
+                if !(r.ok && r.message.is_none()) {
+                    let _ = tx.send_blocking(Msg::Reply(Box::new(r)));
+                }
+            });
+        } else {
+            let _ = self.ipc_tx.send((req, true));
+        }
         true
     }
 
     fn send_quiet(&self, req: Request) {
-        std::thread::spawn(move || {
-            let _ = yard_core::protocol::request(&req);
-        });
+        let _ = self.ipc_tx.send((req, false));
     }
 
     fn apply_snapshot(self: &Rc<Self>, s: Snapshot) {
@@ -658,15 +770,18 @@ impl Board {
     }
 
     fn sync_snapshot_state(&self) {
-        let (notice, ids, inspection_gone) = {
+        let (notice, inspection_gone) = {
             let snap = self.snap.borrow();
             let Some(s) = snap.as_ref() else { return };
             let notice = yard_core::protocol::mismatch(s.version, "the board").map(|m| capitalize(&m) + ".");
-            let ids: Vec<String> = s.tasks.iter().map(|t| t.id.clone()).collect();
-            (notice, ids, s.inspection.is_none())
+            let ids: std::collections::HashSet<&str> = s.tasks.iter().map(|t| t.id.as_str()).collect();
+            self.tiles.borrow_mut().retain(|k, _| ids.contains(k.as_str()));
+            (notice, s.inspection.is_none())
         };
-        self.notice.set_standing(notice.as_deref().map(|n| (n, Tone::Error)));
-        self.tiles.borrow_mut().retain(|k, _| ids.iter().any(|id| id == k));
+        if *self.last_standing_notice.borrow() != notice {
+            self.notice.set_standing(notice.as_deref().map(|n| (n, Tone::Error)));
+            *self.last_standing_notice.borrow_mut() = notice;
+        }
         if inspection_gone && *self.mode.borrow() == Mode::Inspection {
             self.set_mode(Mode::Grid);
         }
@@ -821,9 +936,13 @@ impl Board {
     // ------------------------------------------------------------- show/hide
 
     fn show(self: &Rc<Self>, anchor: Option<Anchor>) {
+        self.cancel_cache_clear();
         let opening = self.drawer.open(anchor, |opening| {
             self.close_menu();
+            self.suppress_search.set(true);
             self.search.set_text("");
+            self.suppress_search.set(false);
+            self.inspect.set_filter("");
             *self.selected.borrow_mut() = None;
             self.let_go();
             if self.dirty_render.replace(false) {
@@ -848,6 +967,9 @@ impl Board {
                 }
             }
             self.sync_revs();
+            if *self.mode.borrow() == Mode::Shelf && self.shelf.borrow().is_none() {
+                self.fetch_shelf();
+            }
             self.render(opening == Opening::Fresh);
         });
         self.ensure_anim_timer();
@@ -876,11 +998,17 @@ impl Board {
         self.drawer.close(why);
     }
 
+    fn grid_shown(&self) -> bool {
+        *self.mode.borrow() == Mode::Grid && self.flow.is_visible()
+    }
+
     fn needs_anim(&self) -> bool {
         self.hold.borrow().is_some()
             || self.press.borrow().is_some()
             || self.inspect.has_hold()
-            || (animations_enabled() && self.order.borrow().iter().any(|id| self.tiles.borrow().get(id).is_some_and(|t| t.animating())))
+            || (animations_enabled()
+                && self.grid_shown()
+                && self.order.borrow().iter().any(|id| self.tiles.borrow().get(id).is_some_and(|t| t.animating())))
     }
 
     fn ensure_anim_timer(self: &Rc<Self>) {
@@ -907,7 +1035,7 @@ impl Board {
     fn anim_tick(self: &Rc<Self>) -> glib::ControlFlow {
         self.in_anim.set(true);
         let anim = animations_enabled();
-        if anim {
+        if anim && self.grid_shown() {
             for id in self.order.borrow().iter() {
                 if let Some(t) = self.tiles.borrow().get(id) {
                     t.animate();
@@ -953,11 +1081,25 @@ impl Board {
         {
             let snap = self.snap.borrow();
             if let Some(s) = snap.as_ref() {
-                let tiles = self.tiles.borrow();
-                for id in self.order.borrow().iter() {
-                    if let (Some(t), Some(v)) = (tiles.get(id), s.tasks.iter().find(|x| &x.id == id)) {
-                        if v.phase.active() || v.phase == Phase::Failed {
-                            t.update(v, now);
+                if self.grid_shown() {
+                    let tiles = self.tiles.borrow();
+                    let order = self.order.borrow();
+                    if order.len() > 8 {
+                        let by_id: HashMap<&str, &TaskView> = s.tasks.iter().map(|x| (x.id.as_str(), x)).collect();
+                        for id in order.iter() {
+                            if let (Some(t), Some(v)) = (tiles.get(id), by_id.get(id.as_str()).copied()) {
+                                if v.phase.active() || v.phase == Phase::Failed {
+                                    t.update(v, now);
+                                }
+                            }
+                        }
+                    } else {
+                        for id in order.iter() {
+                            if let (Some(t), Some(v)) = (tiles.get(id), s.tasks.iter().find(|x| &x.id == id)) {
+                                if v.phase.active() || v.phase == Phase::Failed {
+                                    t.update(v, now);
+                                }
+                            }
                         }
                     }
                 }
@@ -1017,7 +1159,6 @@ impl Board {
                 if let Some(v) = self.task(&id) {
                     self.log.update_head(&v);
                 }
-                self.render_grid(false);
             }
         }
         self.render_recent();
@@ -1067,6 +1208,17 @@ impl Board {
         }
     }
 
+    fn fetch_shelf(&self) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if let Ok(r) = yard_core::protocol::request(&Request::Shelf) {
+                if let Some(d) = r.shelf {
+                    let _ = tx.send_blocking(Msg::Shelf(d));
+                }
+            }
+        });
+    }
+
     fn select_tab(self: &Rc<Self>, kind: TabKind) {
         self.close_menu();
         self.let_go();
@@ -1082,19 +1234,11 @@ impl Board {
             self.set_mode(Mode::Shelf);
             // Refetch on every open so edited key binds show; the last copy
             // renders until the reply lands.
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                if let Ok(r) = yard_core::protocol::request(&Request::Shelf) {
-                    if let Some(d) = r.shelf {
-                        let _ = tx.send_blocking(Msg::Shelf(d));
-                    }
-                }
-            });
+            self.fetch_shelf();
             self.render_shelf();
         } else if kind == TabKind::Tasks {
             *self.selected.borrow_mut() = None;
             self.set_mode(Mode::Grid);
-            *self.order.borrow_mut() = vec![];
             self.render_grid(true);
         }
         self.render_tabs();
@@ -1105,6 +1249,11 @@ impl Board {
     fn render_problems(&self) {
         let snap = self.snap.borrow();
         let Some(s) = snap.as_ref() else { return };
+        let key: Vec<(String, String)> = s.problems.iter().map(|p| (p.file.clone(), p.message.clone())).collect();
+        if *self.last_problems_key.borrow() == key {
+            return;
+        }
+        *self.last_problems_key.borrow_mut() = key;
         if s.problems.is_empty() {
             self.problems.set_visible(false);
             return;
@@ -1130,20 +1279,6 @@ impl Board {
         if let Some(s) = self.snap.borrow().as_ref() {
             self.line.update(s, now_corrected());
         }
-    }
-
-    fn visible_tasks(&self) -> Vec<TaskView> {
-        let snap = self.snap.borrow();
-        let Some(s) = snap.as_ref() else { return vec![] };
-        let q = self.search.text().to_string();
-        let list = if q.is_empty() {
-            let chips = grid::chips(s);
-            let picked = self.picked.borrow_mut().get_or_insert_with(|| grid::first_chip(&chips).into_iter().collect()).clone();
-            grid::chip_order(s, &chips, &picked)
-        } else {
-            grid::search_order(s, &q)
-        };
-        list.into_iter().cloned().collect()
     }
 
     fn tile_for(self: &Rc<Self>, v: &TaskView) -> Rc<Tile> {
@@ -1216,11 +1351,7 @@ impl Board {
 
     /// The Tasks tab's chips: "All", each `[[tab]]`, then loose tags. Hidden
     /// while a filter searches every task, or when there is nothing to pick.
-    fn render_chips(self: &Rc<Self>) {
-        let chips = match self.snap.borrow().as_ref() {
-            Some(s) => grid::chips(s),
-            None => return,
-        };
+    fn render_chips_with(self: &Rc<Self>, chips: &[grid::Chip]) {
         let picked = self.picked.borrow().clone().unwrap_or_default();
         let (total, red) = self
             .snap
@@ -1314,8 +1445,13 @@ impl Board {
     }
 
     fn render_grid(self: &Rc<Self>, animate: bool) {
-        self.render_chips();
-        let monitors = self.search.text().is_empty() && self.picked.borrow().as_deref().is_some_and(grid::monitors_picked);
+        let chips = match self.snap.borrow().as_ref() {
+            Some(s) => grid::chips(s),
+            None => return,
+        };
+        self.render_chips_with(&chips);
+        let q = self.search.text().to_string();
+        let monitors = q.is_empty() && self.picked.borrow().as_deref().is_some_and(grid::monitors_picked);
         self.monitors.root.set_visible(monitors);
         self.flow.set_visible(!monitors);
         if monitors {
@@ -1331,7 +1467,17 @@ impl Board {
             }
             return;
         }
-        let list = self.visible_tasks();
+        let list: Vec<TaskView> = {
+            let snap = self.snap.borrow();
+            let Some(s) = snap.as_ref() else { return };
+            let raw = if q.is_empty() {
+                let picked = self.picked.borrow_mut().get_or_insert_with(|| grid::first_chip(&chips).into_iter().collect()).clone();
+                grid::chip_order(s, &chips, &picked)
+            } else {
+                grid::search_order(s, &q)
+            };
+            raw.into_iter().cloned().collect()
+        };
         let ids: Vec<String> = list.iter().map(|t| t.id.clone()).collect();
         let now = now_corrected();
         let changed = *self.order.borrow() != ids;
@@ -1357,12 +1503,13 @@ impl Board {
         {
             let mut sel = self.selected.borrow_mut();
             if sel.as_ref().is_none_or(|s| !ids.contains(s)) {
-                *sel = if self.search.text().is_empty() { None } else { ids.first().cloned() };
+                *sel = if q.is_empty() { None } else { ids.first().cloned() };
             }
         }
         let selected = self.selected.borrow().clone();
         // Hints in display order.
         let mut hints = vec![];
+        let do_stagger = q.is_empty() && (changed || animate) && self.drawer.is_open();
         for (i, v) in list.iter().enumerate() {
             let t = self.tile_for(v);
             t.update(v, now);
@@ -1372,7 +1519,7 @@ impl Board {
                 hints.push((c, v.id.clone()));
             }
             t.set_selected(selected.as_ref() == Some(&v.id));
-            if (changed || animate) && self.drawer.is_open() {
+            if do_stagger {
                 t.spring.play_in(if animate { motion::stagger(i) } else { i as u32 * 18 });
             }
         }
@@ -1510,8 +1657,10 @@ impl Board {
         }
         let mut rows = vec![];
         let q = self.search.text().to_string();
-        let snap = self.snap.borrow().clone();
+        let snap = self.snap.borrow();
+        let shelf = self.shelf.borrow();
         let now = now_corrected();
+        const SHELF_CAP: usize = 150;
         let section = |list: &gtk::ListBox, text: &str| {
             let l = widgets::label(text, &["section"]);
             let row = gtk::ListBoxRow::new();
@@ -1545,52 +1694,86 @@ impl Board {
             list.append(&row);
         };
         let mut headers = 0;
-        let shelf = self.shelf.borrow().clone();
         let shelved: Vec<&TaskView> = snap.iter().flat_map(|s| &s.tasks).filter(|t| t.shelf || t.stale).collect();
         let task_hay = |t: &&TaskView| format!("{} {}", t.label, t.description);
         // One floor for every section, so an exact hit in one hides the
         // scattered matches in all of them.
         let min = floor(shelved.iter().map(task_hay).chain(shelf.iter().flat_map(|d| d.tools.iter().chain(&d.binds)).map(shelf_hay)), &q);
         let tasks = rank(&shelved, &q, min, task_hay);
+        let mut emitted = 0usize;
+        let mut hidden = 0usize;
+        let empty_q = q.trim().is_empty();
+        let tasks_cap = if empty_q { SHELF_CAP / 3 } else { SHELF_CAP };
         if !tasks.is_empty() {
-            section(&self.shelf_list, "TASKS");
-            rows.push(ShelfRow::Header);
-            headers += 1;
-            for t in tasks {
-                item(&self.shelf_list, &t.label, &yard_core::status::status_line(t, now), "");
-                rows.push(ShelfRow::Task(t.id.clone()));
+            let total_t = tasks.len();
+            let take_t = total_t.min(tasks_cap).min(SHELF_CAP - emitted);
+            if take_t > 0 {
+                section(&self.shelf_list, "TASKS");
+                rows.push(ShelfRow::Header);
+                headers += 1;
+                for t in tasks.into_iter().take(take_t) {
+                    item(&self.shelf_list, &t.label, &yard_core::status::status_line(t, now), "");
+                    rows.push(ShelfRow::Task(t.id.clone()));
+                    emitted += 1;
+                }
             }
+            hidden += total_t.saturating_sub(take_t);
         }
-        match &shelf {
+        match shelf.as_ref() {
             None => {
                 section(&self.shelf_list, "loading tools…");
                 rows.push(ShelfRow::Header);
             }
             Some(d) => {
                 let tools = ranked(&d.tools, &q, min);
-                if !tools.is_empty() {
-                    section(&self.shelf_list, "TOOLS");
-                    rows.push(ShelfRow::Header);
-                    headers += 1;
-                    for t in tools {
-                        item(&self.shelf_list, &t.name, &t.desc, "");
-                        rows.push(ShelfRow::Tool(t.name.clone()));
-                    }
-                }
                 let binds = ranked(&d.binds, &q, min);
-                if !binds.is_empty() {
-                    section(&self.shelf_list, "KEY BINDS");
-                    rows.push(ShelfRow::Header);
-                    headers += 1;
-                    for t in binds {
-                        let (what, tags) = split_tags(&t.desc);
-                        item(&self.shelf_list, &t.name, what, tags);
-                        rows.push(ShelfRow::Bind(t.name.clone()));
+                let reserve_binds = if empty_q { binds.len().min(30) } else { 0 };
+                if !tools.is_empty() {
+                    let total_tools = tools.len();
+                    let room = SHELF_CAP.saturating_sub(emitted).saturating_sub(reserve_binds);
+                    let take_tools = total_tools.min(room);
+                    if take_tools > 0 {
+                        section(&self.shelf_list, "TOOLS");
+                        rows.push(ShelfRow::Header);
+                        headers += 1;
+                        for t in tools.into_iter().take(take_tools) {
+                            item(&self.shelf_list, &t.name, &t.desc, "");
+                            rows.push(ShelfRow::Tool(t.name.clone()));
+                            emitted += 1;
+                        }
                     }
+                    hidden += total_tools.saturating_sub(take_tools);
+                }
+                if !binds.is_empty() {
+                    let total_binds = binds.len();
+                    let take_binds = total_binds.min(SHELF_CAP.saturating_sub(emitted));
+                    if take_binds > 0 {
+                        section(&self.shelf_list, "KEY BINDS");
+                        rows.push(ShelfRow::Header);
+                        headers += 1;
+                        for t in binds.into_iter().take(take_binds) {
+                            let (what, tags) = split_tags(&t.desc);
+                            item(&self.shelf_list, &t.name, what, tags);
+                            rows.push(ShelfRow::Bind(t.name.clone()));
+                        }
+                    }
+                    hidden += total_binds.saturating_sub(take_binds);
                 }
             }
         }
-        if headers == 0 && shelf.is_some() {
+        if hidden > 0 {
+            let more = widgets::label(&format!("… and {hidden} more; type to filter"), &["dim", "section"]);
+            let row = gtk::ListBoxRow::new();
+            row.set_child(Some(&more));
+            row.set_selectable(false);
+            row.set_activatable(false);
+            self.shelf_list.append(&row);
+            rows.push(ShelfRow::Header);
+        }
+        let shelf_loaded = shelf.is_some();
+        drop(shelf);
+        drop(snap);
+        if headers == 0 && shelf_loaded {
             section(&self.shelf_list, "The Shelf is empty. Tools come from [[shelf.tool]] or shelf.tools = \"pacman\".");
             rows.push(ShelfRow::Header);
         }
@@ -1701,8 +1884,7 @@ impl Board {
             }
             None => {
                 if let Some(t) = self.tiles.borrow().get(&h.id) {
-                    t.hold.set(p);
-                    t.redraw_lamp();
+                    t.set_hold(p);
                 }
             }
         }
@@ -2298,7 +2480,8 @@ impl Board {
         let ctx =
             Ctx { page: self.page(), focus: self.focus(), line: self.line_switch(), log_ready: self.log_guard.get().ready(Instant::now()) };
         let act = keys::act(ctx, translate(p.key), mods, p.fresh);
-        if std::env::var_os("SWITCHYARD_DEBUG").is_some() {
+        static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *DEBUG.get_or_init(|| std::env::var_os("SWITCHYARD_DEBUG").is_some()) {
             eprintln!("key {:?} state {state:?} fresh {} {:?} {:?} -> {act:?}", p.key.name(), p.fresh, ctx.page, ctx.focus);
         }
         act
@@ -2449,7 +2632,10 @@ impl Board {
                 }
             }
             Act::ListMove(d) => match self.page() {
-                Page::Shelf => self.shelf_move(d),
+                Page::Shelf => {
+                    self.flush_shelf_render();
+                    self.shelf_move(d);
+                }
                 Page::History => self.history.move_sel(d),
                 Page::Inspection => {
                     self.inspect.cancel_hold();
@@ -2483,6 +2669,7 @@ impl Board {
                 }
             }
             Act::ShelfRun | Act::ShelfMan => {
+                self.flush_shelf_render();
                 let i = self.shelf_list.selected_row().map(|r| r.index());
                 if let Some(i) = i {
                     self.activate_shelf_row(i, act == Act::ShelfMan);
@@ -2545,9 +2732,19 @@ impl Board {
     fn columns(&self) -> usize {
         let mut tops = vec![];
         let mut c = self.flow.first_child();
+        let mut first_y: Option<f64> = None;
         while let Some(w) = c {
             if let Some(b) = w.compute_bounds(&self.flow) {
-                tops.push(b.y() as f64);
+                let y = b.y() as f64;
+                if let Some(fy) = first_y {
+                    if (y - fy).abs() >= 1.0 {
+                        tops.push(y);
+                        break;
+                    }
+                } else {
+                    first_y = Some(y);
+                }
+                tops.push(y);
             }
             c = w.next_sibling();
         }

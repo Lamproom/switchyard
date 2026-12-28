@@ -124,18 +124,62 @@ impl Depots {
     }
 
     pub fn update(&self, p: &Plan) {
-        let key: Vec<String> = p.depots.iter().map(depot_key).chain(p.stranded.iter().map(|s| format!("wait {}", s.id))).collect();
-        if *self.key.borrow() != key {
-            self.rebuild(p);
-            *self.key.borrow_mut() = key;
+        let depot_keys: Vec<String> = p.depots.iter().map(depot_key).collect();
+        let plat_keys: Vec<String> = p.stranded.iter().map(|s| format!("wait {}", s.id)).collect();
+        let mut combined = depot_keys.clone();
+        combined.extend(plat_keys.iter().cloned());
+        if *self.key.borrow() != combined {
+            let old_depots_len = self.depots.borrow().len();
+            let old_plats_len = self.plats.borrow().len();
+            let old_cols = old_depots_len.clamp(1, COLUMNS);
+            let new_cols = p.depots.len().clamp(1, COLUMNS);
+            let old_keys = self.key.borrow();
+            let can_patch_depots = old_depots_len == p.depots.len()
+                && old_cols == new_cols
+                && old_plats_len == p.stranded.len()
+                && old_keys.len() == combined.len()
+                && old_keys[old_depots_len..] == plat_keys[..];
+            if can_patch_depots {
+                let mut ws = self.depots.borrow_mut();
+                for (i, (d, new_k)) in p.depots.iter().zip(&depot_keys).enumerate() {
+                    if old_keys[i] != *new_k {
+                        self.grid.remove(&ws[i].root);
+                        let w = self.depot_widget(d);
+                        self.grid.attach(&w.root, (i % new_cols) as i32, (i / new_cols) as i32, 1, 1);
+                        ws[i] = w;
+                    }
+                }
+            } else {
+                drop(old_keys);
+                self.rebuild(p);
+                *self.key.borrow_mut() = combined;
+                for (d, w) in p.depots.iter().zip(self.depots.borrow().iter()) {
+                    fill_depot(d, w);
+                }
+                for (s, w) in p.stranded.iter().zip(self.plats.borrow().iter()) {
+                    w.waiting.set_text(&s.waiting());
+                    w.why.set_text(&s.why);
+                    w.root.set_tooltip_text(Some(&s.detail));
+                }
+                return;
+            }
+            drop(old_keys);
+            *self.key.borrow_mut() = combined;
         }
         for (d, w) in p.depots.iter().zip(self.depots.borrow().iter()) {
             fill_depot(d, w);
         }
         for (s, w) in p.stranded.iter().zip(self.plats.borrow().iter()) {
-            w.waiting.set_text(&s.waiting());
-            w.why.set_text(&s.why);
-            w.root.set_tooltip_text(Some(&s.detail));
+            let waiting = s.waiting();
+            if w.waiting.text().as_str() != waiting {
+                w.waiting.set_text(&waiting);
+            }
+            if w.why.text().as_str() != s.why {
+                w.why.set_text(&s.why);
+            }
+            if w.root.tooltip_text().as_deref() != Some(s.detail.as_str()) {
+                w.root.set_tooltip_text(Some(&s.detail));
+            }
         }
     }
 
@@ -484,6 +528,7 @@ fn draw_track(p: &Plan, cr: &cairo::Context, x: &impl Fn(f64) -> f64, a: f64, tr
     for d in &tr.downs {
         hatch(cr, ink.stop, x(d.0), x(d.1), top + 3.0, h - 6.0, 5.0);
     }
+    let mut inside_labels: Vec<Option<String>> = Vec::with_capacity(tr.bars.len());
     for b in &tr.bars {
         let mid = p.line_mid(top, b.line);
         let (bt, ht) = (mid - 5.5, 11.0);
@@ -520,17 +565,20 @@ fn draw_track(p: &Plan, cr: &cairo::Context, x: &impl Fn(f64) -> f64, a: f64, tr
             show(cr, r0 + 2.0, mid + 3.5, "◂");
             cr.set_font_size(10.5);
         }
-        if let Some(label) = inside(cr, x, b) {
+        let label = inside(cr, x, b);
+        if let Some(ref lbl) = label {
             cr.select_font_face("monospace", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
             cr.set_font_size(10.0);
             set(cr, ink.ink, 1.0);
-            show(cr, r0 + if clipped { 13.0 } else { 5.0 }, mid + 3.5, &label);
+            show(cr, r0 + if clipped { 13.0 } else { 5.0 }, mid + 3.5, lbl);
             cr.select_font_face("monospace", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
             cr.set_font_size(10.5);
         }
+        inside_labels.push(label);
     }
+    let has_inside = |target: &Bar| tr.bars.iter().zip(&inside_labels).any(|(b, l)| std::ptr::eq(b, target) && l.is_some());
     for line in 0..tr.lines {
-        let Some((end, text)) = tr.tail(line, |b| inside(cr, x, b).is_some()) else { continue };
+        let Some((end, text)) = tr.tail(line, has_inside) else { continue };
         let mid = p.line_mid(top, line);
         let tw = text_w(cr, &text);
         let mut tx = x(end) + 5.0;

@@ -96,18 +96,30 @@ fn sparkline(values: Vec<u32>, labels: Vec<String>) -> gtk::DrawingArea {
     a
 }
 
+struct RepoRow {
+    root: gtk::Box,
+    card_slot: gtk::Box,
+    card_built: Cell<bool>,
+    repo_idx: usize,
+    dir: String,
+    group_idx: Option<usize>,
+}
+
 pub struct InspectView {
     pub root: gtk::Box,
     stats: gtk::Box,
     chips: gtk::FlowBox,
     list: gtk::Box,
     scroller: gtk::ScrolledWindow,
-    data: RefCell<Option<InspectionData>>,
+    data: RefCell<Option<Rc<InspectionData>>>,
     filter: RefCell<String>,
     tag: RefCell<Option<String>>,
     pub selected: Cell<usize>,
+    sel_idx: Cell<Option<usize>>,
     expanded: RefCell<Option<String>>,
-    rows: RefCell<Vec<(gtk::Box, Repo)>>,
+    rows: RefCell<Vec<RepoRow>>,
+    vis_indices: RefCell<Vec<usize>>,
+    group_headers: RefCell<Vec<gtk::Label>>,
     hold: RefCell<Option<Held>>,
     on_action: RefCell<Option<Rc<dyn Fn(Action)>>>,
     on_hold: RefCell<Option<Rc<dyn Fn()>>>,
@@ -145,8 +157,11 @@ impl InspectView {
             filter: RefCell::new(String::new()),
             tag: RefCell::new(None),
             selected: Cell::new(0),
+            sel_idx: Cell::new(None),
             expanded: RefCell::new(None),
             rows: RefCell::new(vec![]),
+            vis_indices: RefCell::new(vec![]),
+            group_headers: RefCell::new(vec![]),
             hold: RefCell::new(None),
             on_action: RefCell::new(None),
             on_hold: RefCell::new(None),
@@ -175,18 +190,39 @@ impl InspectView {
     pub fn set_data(self: &Rc<Self>, d: InspectionData) {
         // The selection follows its repo, wherever the list puts it now.
         let dir = self.selected_dir();
-        *self.data.borrow_mut() = Some(d);
-        if let Some(i) = self.visible().iter().position(|r| Some(&r.dir) == dir.as_ref()) {
-            self.selected.set(i);
-        }
+        *self.data.borrow_mut() = Some(Rc::new(d));
         self.render();
+        if let Some(target) = dir {
+            let rows = self.rows.borrow();
+            if let Some(pos) = self.vis_indices.borrow().iter().position(|&ri| rows[ri].dir == target) {
+                self.selected.set(pos);
+                drop(rows);
+                self.highlight();
+            }
+        }
+    }
+
+    /// Drops cached inspection data and widgets while the drawer stays hidden.
+    pub fn clear_cache(&self) {
+        self.cancel_hold();
+        *self.data.borrow_mut() = None;
+        self.filter.borrow_mut().clear();
+        self.rows.borrow_mut().clear();
+        self.vis_indices.borrow_mut().clear();
+        self.group_headers.borrow_mut().clear();
+        self.sel_idx.set(None);
+        widgets::clear(&self.stats);
+        while let Some(c) = self.chips.first_child() {
+            self.chips.remove(&c);
+        }
+        widgets::clear(&self.list);
     }
 
     pub fn set_filter(self: &Rc<Self>, f: &str) {
         if *self.filter.borrow() != f {
             *self.filter.borrow_mut() = f.to_string();
             self.selected.set(0);
-            self.render();
+            self.apply_filter();
         }
     }
 
@@ -195,37 +231,14 @@ impl InspectView {
         let had = self.tag.borrow_mut().take().is_some();
         if had {
             self.selected.set(0);
-            self.render();
+            self.render_chips();
+            self.apply_filter();
         }
         had
     }
 
-    fn visible(&self) -> Vec<Repo> {
-        let data = self.data.borrow();
-        let Some(d) = data.as_ref() else { return vec![] };
-        let filter = self.filter.borrow().clone();
-        let tag = self.tag.borrow().clone();
-        d.repos
-            .iter()
-            .filter(|r| yard_core::inspect::matches(r, &filter) && tag.as_ref().is_none_or(|t| r.tags.contains(t)))
-            .cloned()
-            .collect()
-    }
-
-    pub fn render(self: &Rc<Self>) {
-        for b in [&self.stats, &self.list] {
-            widgets::clear(b);
-        }
-        while let Some(c) = self.chips.first_child() {
-            self.chips.remove(&c);
-        }
-        let data = self.data.borrow().clone();
-        let Some(d) = data else {
-            self.list.append(&widgets::label("Reading your repos…", &["dim"]));
-            self.rows.borrow_mut().clear();
-            return;
-        };
-
+    fn render_stats(&self, d: &InspectionData) {
+        widgets::clear(&self.stats);
         let stat = |v: &str, k: &str, class: &str| {
             let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
             b.add_css_class("hist-stat");
@@ -248,7 +261,13 @@ impl InspectView {
         self.stats.append(&stat(&tidy.to_string(), "to tidy", if tidy > 0 { "caution" } else { "" }));
         self.stats.append(&stat(&worktrees.to_string(), "merged worktrees", ""));
         self.stats.append(&stat(&human(output), "build output", ""));
+    }
 
+    fn render_chips(self: &Rc<Self>) {
+        while let Some(c) = self.chips.first_child() {
+            self.chips.remove(&c);
+        }
+        let Some(d) = self.data.borrow().clone() else { return };
         let active = self.tag.borrow().clone();
         let mut chip_tags: Vec<String> = vec!["all".into()];
         chip_tags.extend(d.tags.iter().map(|(t, _)| t.clone()));
@@ -265,52 +284,118 @@ impl InspectView {
                 if let Some(v) = w.upgrade() {
                     *v.tag.borrow_mut() = (t != "all").then(|| t.clone());
                     v.selected.set(0);
-                    v.render();
+                    v.render_chips();
+                    v.apply_filter();
                 }
             });
             self.chips.insert(&b, -1);
         }
+    }
 
-        let repos = self.visible();
-        if repos.is_empty() {
-            let text = if d.repos.is_empty() {
-                if d.scanning {
-                    "Reading your repos…"
-                } else {
-                    "No git repos under inspection.roots. Point it at a folder of repos, like \"~/code/*\"."
-                }
+    pub fn render(self: &Rc<Self>) {
+        widgets::clear(&self.list);
+        self.sel_idx.set(None);
+        let data = self.data.borrow().clone();
+        let Some(d) = data else {
+            widgets::clear(&self.stats);
+            while let Some(c) = self.chips.first_child() {
+                self.chips.remove(&c);
+            }
+            self.list.append(&widgets::label("Reading your repos…", &["dim"]));
+            self.rows.borrow_mut().clear();
+            self.vis_indices.borrow_mut().clear();
+            self.group_headers.borrow_mut().clear();
+            return;
+        };
+        self.render_stats(&d);
+        self.render_chips();
+
+        if d.repos.is_empty() {
+            let text = if d.scanning {
+                "Reading your repos…"
             } else {
-                "No repo matches the filter."
+                "No git repos under inspection.roots. Point it at a folder of repos, like \"~/code/*\"."
             };
             let l = widgets::label(text, &["dim"]);
             l.set_wrap(true);
             l.set_margin_top(14);
             self.list.append(&l);
             self.rows.borrow_mut().clear();
+            self.vis_indices.borrow_mut().clear();
+            self.group_headers.borrow_mut().clear();
             return;
         }
         let mut rows = vec![];
+        let mut headers = vec![];
         let mut group: Option<String> = None;
+        let mut cur_group_idx: Option<usize> = None;
         let now = crate::board::now_corrected();
-        for (i, r) in repos.into_iter().enumerate() {
+        for (repo_idx, r) in d.repos.iter().enumerate() {
             if group.as_ref() != Some(&r.group) {
                 group = Some(r.group.clone());
                 if !r.group.is_empty() {
-                    self.list.append(&widgets::label(&r.group.to_uppercase(), &["hist-day"]));
+                    let h = widgets::label(&r.group.to_uppercase(), &["hist-day"]);
+                    self.list.append(&h);
+                    cur_group_idx = Some(headers.len());
+                    headers.push(h);
+                } else {
+                    cur_group_idx = None;
                 }
             }
-            let row = self.repo_row(&r, i, now);
-            self.list.append(&row);
-            rows.push((row, r));
+            let row = self.repo_row(r, repo_idx, cur_group_idx, now);
+            self.list.append(&row.root);
+            rows.push(row);
         }
-        if self.selected.get() >= rows.len() {
-            self.selected.set(rows.len() - 1);
-        }
+        let empty = widgets::label("No repo matches the filter.", &["dim"]);
+        empty.set_wrap(true);
+        empty.set_margin_top(14);
+        empty.set_visible(false);
+        empty.set_widget_name("insp-empty");
+        self.list.append(&empty);
         *self.rows.borrow_mut() = rows;
+        *self.group_headers.borrow_mut() = headers;
+        self.apply_filter();
+    }
+
+    fn apply_filter(&self) {
+        let data = self.data.borrow();
+        let Some(d) = data.as_ref() else { return };
+        let filter = self.filter.borrow();
+        let tag = self.tag.borrow();
+        let rows = self.rows.borrow();
+        let headers = self.group_headers.borrow();
+        let mut group_vis = vec![false; headers.len()];
+        let mut vis = vec![];
+        for (i, row) in rows.iter().enumerate() {
+            let r = &d.repos[row.repo_idx];
+            let show = yard_core::inspect::matches(r, &filter) && tag.as_ref().is_none_or(|t| r.tags.contains(t));
+            row.root.set_visible(show);
+            if show {
+                vis.push(i);
+                if let Some(gi) = row.group_idx {
+                    group_vis[gi] = true;
+                }
+            }
+        }
+        for (h, &show) in headers.iter().zip(&group_vis) {
+            h.set_visible(show);
+        }
+        if let Some(last) = self.list.last_child() {
+            if last.widget_name() == "insp-empty" {
+                last.set_visible(vis.is_empty());
+            }
+        }
+        drop(rows);
+        drop(headers);
+        drop(data);
+        if !vis.is_empty() && self.selected.get() >= vis.len() {
+            self.selected.set(vis.len() - 1);
+        }
+        *self.vis_indices.borrow_mut() = vis;
         self.highlight();
     }
 
-    fn repo_row(self: &Rc<Self>, r: &Repo, idx: usize, now: f64) -> gtk::Box {
+    fn repo_row(self: &Rc<Self>, r: &Repo, repo_idx: usize, group_idx: Option<usize>, now: f64) -> RepoRow {
         let outer = gtk::Box::new(gtk::Orientation::Vertical, 6);
         outer.add_css_class("row");
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -336,19 +421,31 @@ impl InspectView {
         when.set_valign(gtk::Align::Start);
         line.append(&when);
         outer.append(&line);
-        if self.expanded.borrow().as_deref() == Some(r.dir.as_str()) {
-            outer.append(&self.card(r, now));
+        let card_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let is_open = self.expanded.borrow().as_deref() == Some(r.dir.as_str());
+        let card_built = Cell::new(is_open);
+        if is_open {
+            card_slot.append(&self.card(r, now));
         }
+        card_slot.set_visible(is_open);
+        outer.append(&card_slot);
         let click = gtk::GestureClick::new();
         let w = Rc::downgrade(self);
+        let dir = r.dir.clone();
         click.connect_released(move |_, _, _, _| {
             if let Some(v) = w.upgrade() {
-                v.selected.set(idx);
-                v.toggle();
+                let pos = {
+                    let rows = v.rows.borrow();
+                    v.vis_indices.borrow().iter().position(|&ri| rows[ri].dir == dir)
+                };
+                if let Some(pos) = pos {
+                    v.selected.set(pos);
+                    v.toggle();
+                }
             }
         });
         line.add_controller(click);
-        outer
+        RepoRow { root: outer, card_slot, card_built, repo_idx, dir: r.dir.clone(), group_idx }
     }
 
     fn section(title: &str) -> gtk::Box {
@@ -611,15 +708,18 @@ impl InspectView {
 
     /// An action key went down: starts the hold for the open card's action.
     pub fn key_down(&self, c: char, code: u32) {
+        let Some(&ri) = self.vis_indices.borrow().get(self.selected.get()) else { return };
         let rows = self.rows.borrow();
-        let Some((row, repo)) = rows.get(self.selected.get()) else { return };
-        if self.expanded.borrow().as_deref() != Some(repo.dir.as_str()) {
+        let Some(row) = rows.get(ri) else { return };
+        if self.expanded.borrow().as_deref() != Some(row.dir.as_str()) {
             return;
         }
+        let data = self.data.borrow();
+        let Some(repo) = data.as_ref().and_then(|d| d.repos.get(row.repo_idx)) else { return };
         let Some(idx) = repo.actions.iter().position(|a| a.key == c) else { return };
         // The action's bar is the progress bar inside its button, in order.
         let mut bars = vec![];
-        collect_bars(row.upcast_ref(), &mut bars);
+        collect_bars(row.root.upcast_ref(), &mut bars);
         if let Some(bar) = bars.get(idx).cloned() {
             self.start_hold(&repo.dir, repo.actions[idx].kind, Some(code), bar);
         }
@@ -632,12 +732,44 @@ impl InspectView {
     }
 
     pub fn toggle(self: &Rc<Self>) {
-        let dir = self.rows.borrow().get(self.selected.get()).map(|(_, r)| r.dir.clone());
-        {
-            let mut ex = self.expanded.borrow_mut();
-            *ex = if *ex == dir { None } else { dir };
+        let Some(&ri) = self.vis_indices.borrow().get(self.selected.get()) else { return };
+        let (dir, prev_dir) = {
+            let rows = self.rows.borrow();
+            let dir = rows.get(ri).map(|r| r.dir.clone());
+            let prev = self.expanded.borrow().clone();
+            (dir, prev)
+        };
+        let next = if prev_dir == dir { None } else { dir };
+        *self.expanded.borrow_mut() = next.clone();
+        if let Some(prev) = prev_dir.as_deref() {
+            if next.as_deref() != Some(prev) {
+                for r in self.rows.borrow().iter() {
+                    if r.dir == prev {
+                        r.card_slot.set_visible(false);
+                        break;
+                    }
+                }
+            }
         }
-        self.render();
+        if let Some(open_dir) = next.as_deref() {
+            let info = {
+                let rows = self.rows.borrow();
+                rows.get(ri).filter(|r| r.dir == open_dir).map(|r| (r.card_slot.clone(), r.card_built.get(), r.repo_idx))
+            };
+            if let Some((slot, built, repo_idx)) = info {
+                if !built {
+                    let data = self.data.borrow().clone();
+                    if let Some(repo) = data.as_ref().and_then(|d| d.repos.get(repo_idx)) {
+                        slot.append(&self.card(repo, crate::board::now_corrected()));
+                        if let Some(r) = self.rows.borrow().get(ri) {
+                            r.card_built.set(true);
+                        }
+                    }
+                }
+                slot.set_visible(true);
+            }
+        }
+        self.highlight();
         let w = Rc::downgrade(self);
         glib::idle_add_local_once(move || {
             if let Some(v) = w.upgrade() {
@@ -647,7 +779,7 @@ impl InspectView {
     }
 
     pub fn move_sel(&self, d: i32) {
-        let n = self.rows.borrow().len() as i32;
+        let n = self.vis_indices.borrow().len() as i32;
         if n == 0 {
             return;
         }
@@ -657,9 +789,10 @@ impl InspectView {
     }
 
     fn scroll_to_selected(&self) {
+        let Some(&ri) = self.vis_indices.borrow().get(self.selected.get()) else { return };
         let rows = self.rows.borrow();
-        let Some((row, _)) = rows.get(self.selected.get()) else { return };
-        let Some(b) = row.compute_bounds(&self.list) else { return };
+        let Some(row) = rows.get(ri) else { return };
+        let Some(b) = row.root.compute_bounds(&self.list) else { return };
         let adj = self.scroller.vadjustment();
         let (y, h) = (b.y() as f64, b.height() as f64);
         if y < adj.value() {
@@ -670,17 +803,24 @@ impl InspectView {
     }
 
     fn highlight(&self) {
-        for (i, (row, _)) in self.rows.borrow().iter().enumerate() {
-            if i == self.selected.get() {
-                row.add_css_class("selected");
-            } else {
-                row.remove_css_class("selected");
-            }
+        let vis = self.vis_indices.borrow();
+        let rows = self.rows.borrow();
+        let cur_ri = vis.get(self.selected.get()).copied();
+        let prev_ri = self.sel_idx.replace(cur_ri);
+        if prev_ri == cur_ri {
+            return;
+        }
+        if let Some(r) = prev_ri.and_then(|i| rows.get(i)) {
+            r.root.remove_css_class("selected");
+        }
+        if let Some(r) = cur_ri.and_then(|i| rows.get(i)) {
+            r.root.add_css_class("selected");
         }
     }
 
     pub fn selected_dir(&self) -> Option<String> {
-        self.rows.borrow().get(self.selected.get()).map(|(_, r)| r.dir.clone())
+        let &ri = self.vis_indices.borrow().get(self.selected.get())?;
+        self.rows.borrow().get(ri).map(|r| r.dir.clone())
     }
 
     pub fn reset_scroll(&self) {

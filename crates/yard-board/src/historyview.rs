@@ -164,6 +164,16 @@ fn mark_height(m: &str) -> f64 {
     }
 }
 
+const FEED_PAGE: usize = 60;
+
+struct EpisodeRow {
+    root: gtk::Box,
+    more_slot: gtk::Box,
+    more_built: Cell<bool>,
+    key: String,
+    ep: Episode,
+}
+
 pub struct HistoryView {
     pub feed_root: gtk::Box,
     stats: gtk::Box,
@@ -176,14 +186,18 @@ pub struct HistoryView {
     strip_lamp: gtk::Box,
     strip_area: gtk::DrawingArea,
     card: gtk::Box,
-    pub data: RefCell<Option<HistoryData>>,
+    pub data: RefCell<Option<Rc<HistoryData>>>,
     /// Episodes by their key, since a new run shifts every place in the feed.
     expanded: RefCell<BTreeSet<String>>,
     selected: RefCell<Option<String>>,
-    rows: RefCell<Vec<(gtk::Box, Episode)>>,
+    sel_idx: Cell<Option<usize>>,
+    shown_limit: Cell<usize>,
+    rows: RefCell<Vec<EpisodeRow>>,
     pub strip_task: RefCell<Option<String>>,
+    strip_cache: RefCell<Vec<RunRecord>>,
     /// The selected run's number.
     strip_sel: Cell<Option<u64>>,
+    shot_gen: Cell<u64>,
     on_action: RefCell<Option<Rc<dyn Fn(Action)>>>,
 }
 
@@ -239,9 +253,13 @@ impl HistoryView {
             data: RefCell::new(None),
             expanded: RefCell::new(BTreeSet::new()),
             selected: RefCell::new(None),
+            sel_idx: Cell::new(None),
+            shown_limit: Cell::new(FEED_PAGE),
             rows: RefCell::new(vec![]),
             strip_task: RefCell::new(None),
+            strip_cache: RefCell::new(vec![]),
             strip_sel: Cell::new(None),
+            shot_gen: Cell::new(0),
             on_action: RefCell::new(None),
         });
         v.wire();
@@ -284,28 +302,51 @@ impl HistoryView {
 
     pub fn set_data(self: &Rc<Self>, d: HistoryData) {
         yard_core::history::set_local_offset(d.offset);
-        *self.data.borrow_mut() = Some(d);
+        *self.data.borrow_mut() = Some(Rc::new(d));
+        self.rebuild_strip_cache();
         self.render_feed();
         if self.strip_task.borrow().is_some() {
-            let sel = self.strip_pos().or(self.strip_runs().len().checked_sub(1));
+            let sel = self.strip_pos().or(self.strip_cache.borrow().len().checked_sub(1));
             self.select_run(sel);
         }
     }
 
-    fn episodes(&self) -> Vec<(String, Vec<Episode>)> {
-        self.data
-            .borrow()
-            .as_ref()
-            .map(|d| d.days.iter().map(|day| (day.label.clone(), day.episodes.clone())).collect())
-            .unwrap_or_default()
+    /// Drops cached history records and widgets while the drawer stays hidden.
+    pub fn clear_cache(&self) {
+        self.shot_gen.set(self.shot_gen.get().wrapping_add(1));
+        *self.data.borrow_mut() = None;
+        self.strip_cache.borrow_mut().clear();
+        self.rows.borrow_mut().clear();
+        self.sel_idx.set(None);
+        self.shown_limit.set(FEED_PAGE);
+        widgets::clear(&self.stats);
+        widgets::clear(&self.feed);
+        widgets::clear(&self.card);
+    }
+
+    fn rebuild_strip_cache(&self) {
+        let task = self.strip_task.borrow().clone();
+        let data = self.data.borrow();
+        let (Some(task), Some(d)) = (task, data.as_ref()) else {
+            self.strip_cache.borrow_mut().clear();
+            return;
+        };
+        let mut runs: Vec<RunRecord> = d.records.iter().filter(|r| r.task == task && r.outcome != Outcome::Missed).cloned().collect();
+        let start = runs.len().saturating_sub(60);
+        if start > 0 {
+            runs.drain(..start);
+        }
+        *self.strip_cache.borrow_mut() = runs;
     }
 
     pub fn render_feed(self: &Rc<Self>) {
         widgets::clear(&self.stats);
         widgets::clear(&self.feed);
+        self.sel_idx.set(None);
         let data = self.data.borrow().clone();
         let Some(d) = data else {
             self.feed.append(&widgets::label("Loading history…", &["dim"]));
+            self.rows.borrow_mut().clear();
             return;
         };
         let w = &d.week;
@@ -341,21 +382,74 @@ impl HistoryView {
             self.rows.borrow_mut().clear();
             return;
         }
+        let limit = self.shown_limit.get();
+        let total: usize = d.days.iter().map(|day| day.episodes.len()).sum();
+        let mut shown = 0usize;
         let mut rows = vec![];
-        for (day, eps) in self.episodes() {
-            let l = widgets::label(&day, &["hist-day"]);
-            self.feed.append(&l);
-            for e in eps {
-                let row = self.episode_row(&e);
-                self.feed.append(&row);
-                rows.push((row, e));
+        'outer: for day in &d.days {
+            if day.episodes.is_empty() {
+                continue;
             }
+            if shown >= limit {
+                break;
+            }
+            let l = widgets::label(&day.label, &["hist-day"]);
+            self.feed.append(&l);
+            for e in &day.episodes {
+                if shown >= limit {
+                    break 'outer;
+                }
+                let row = self.episode_row(e);
+                self.feed.append(&row.root);
+                rows.push(row);
+                shown += 1;
+            }
+        }
+        if total > shown {
+            let rem = total - shown;
+            let btn = gtk::Button::with_label(&format!(
+                "Show {} more episode{}",
+                rem.min(FEED_PAGE),
+                if rem.min(FEED_PAGE) == 1 { "" } else { "s" }
+            ));
+            btn.set_focusable(false);
+            btn.add_css_class("flat-chip");
+            btn.set_halign(gtk::Align::Center);
+            btn.set_margin_top(8);
+            let w = Rc::downgrade(self);
+            btn.connect_clicked(move |_| {
+                if let Some(v) = w.upgrade() {
+                    v.shown_limit.set(v.shown_limit.get() + FEED_PAGE);
+                    v.render_feed();
+                }
+            });
+            self.feed.append(&btn);
         }
         *self.rows.borrow_mut() = rows;
         self.highlight();
     }
 
-    fn episode_row(self: &Rc<Self>, e: &Episode) -> gtk::Box {
+    fn fill_more(self: &Rc<Self>, more: &gtk::Box, e: &Episode) {
+        more.append(&marks_widget(&e.marks));
+        let det = widgets::label(&e.detail, &["dim"]);
+        det.set_wrap(true);
+        more.append(&det);
+        let btn = gtk::Button::with_label(&format!("o  open {}'s runs", e.who));
+        btn.set_focusable(false);
+        crate::board::name_key_button(&btn, &format!("o  open {}'s runs", e.who));
+        btn.set_halign(gtk::Align::Start);
+        btn.add_css_class("flat-chip");
+        let w = Rc::downgrade(self);
+        let task = e.task.clone();
+        btn.connect_clicked(move |_| {
+            if let Some(v) = w.upgrade() {
+                v.act(Action::OpenStrip(task.clone()));
+            }
+        });
+        more.append(&btn);
+    }
+
+    fn episode_row(self: &Rc<Self>, e: &Episode) -> EpisodeRow {
         let outer = gtk::Box::new(gtk::Orientation::Vertical, 4);
         outer.add_css_class("row");
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -385,28 +479,15 @@ impl HistoryView {
         when.set_valign(gtk::Align::Start);
         line.append(&when);
         outer.append(&line);
-        if self.expanded.borrow().contains(&e.key()) {
-            let more = gtk::Box::new(gtk::Orientation::Vertical, 4);
-            more.set_margin_start(24);
-            more.append(&marks_widget(&e.marks));
-            let det = widgets::label(&e.detail, &["dim"]);
-            det.set_wrap(true);
-            more.append(&det);
-            let btn = gtk::Button::with_label(&format!("o  open {}'s runs", e.who));
-            btn.set_focusable(false);
-            crate::board::name_key_button(&btn, &format!("o  open {}'s runs", e.who));
-            btn.set_halign(gtk::Align::Start);
-            btn.add_css_class("flat-chip");
-            let w = Rc::downgrade(self);
-            let task = e.task.clone();
-            btn.connect_clicked(move |_| {
-                if let Some(v) = w.upgrade() {
-                    v.act(Action::OpenStrip(task.clone()));
-                }
-            });
-            more.append(&btn);
-            outer.append(&more);
+        let more_slot = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        more_slot.set_margin_start(24);
+        let is_open = self.expanded.borrow().contains(&e.key());
+        let more_built = Cell::new(is_open);
+        if is_open {
+            self.fill_more(&more_slot, e);
         }
+        more_slot.set_visible(is_open);
+        outer.append(&more_slot);
         let click = gtk::GestureClick::new();
         let w = Rc::downgrade(self);
         let key = e.key();
@@ -417,19 +498,36 @@ impl HistoryView {
             }
         });
         line.add_controller(click);
-        outer
+        EpisodeRow { root: outer, more_slot, more_built, key: e.key(), ep: e.clone() }
     }
 
     pub fn toggle_selected(self: &Rc<Self>) {
-        let Some(key) = self.rows.borrow().get(self.pos()).map(|(_, e)| e.key()) else { return };
-        {
+        let pos = self.pos();
+        let Some(key) = self.rows.borrow().get(pos).map(|r| r.ep.key()) else { return };
+        let open = {
             let mut ex = self.expanded.borrow_mut();
-            if !ex.remove(&key) {
+            if ex.remove(&key) {
+                false
+            } else {
                 ex.insert(key.clone());
+                true
             }
-        }
+        };
         *self.selected.borrow_mut() = Some(key);
-        self.render_feed();
+        let need_build = {
+            let rows = self.rows.borrow();
+            rows.get(pos).map(|r| (r.more_slot.clone(), r.more_built.get(), r.ep.clone()))
+        };
+        if let Some((slot, built, ep)) = need_build {
+            if open && !built {
+                self.fill_more(&slot, &ep);
+                if let Some(r) = self.rows.borrow().get(pos) {
+                    r.more_built.set(true);
+                }
+            }
+            slot.set_visible(open);
+        }
+        self.highlight();
         let w = Rc::downgrade(self);
         glib::idle_add_local_once(move || {
             if let Some(v) = w.upgrade() {
@@ -441,7 +539,7 @@ impl HistoryView {
     /// The selected episode's place; the first when there is none.
     fn pos(&self) -> usize {
         let sel = self.selected.borrow();
-        self.rows.borrow().iter().position(|(_, e)| Some(e.key()) == *sel).unwrap_or(0)
+        self.rows.borrow().iter().position(|r| Some(r.key.as_str()) == sel.as_deref()).unwrap_or(0)
     }
 
     pub fn move_sel(&self, d: i32) {
@@ -450,31 +548,35 @@ impl HistoryView {
             return;
         }
         let i = (self.pos() as i32 + d).clamp(0, n - 1) as usize;
-        let key = self.rows.borrow()[i].1.key();
+        let key = self.rows.borrow()[i].key.clone();
         *self.selected.borrow_mut() = Some(key);
         self.highlight();
         self.reveal_selected();
     }
 
     fn reveal_selected(&self) {
-        if let Some((row, _)) = self.rows.borrow().get(self.pos()) {
-            crate::board::reveal(&self.feed_scroller, row, &self.feed);
+        if let Some(row) = self.rows.borrow().get(self.pos()) {
+            crate::board::reveal(&self.feed_scroller, &row.root, &self.feed);
         }
     }
 
     fn highlight(&self) {
         let pos = self.pos();
-        for (i, (row, _)) in self.rows.borrow().iter().enumerate() {
-            if i == pos {
-                row.add_css_class("selected");
-            } else {
-                row.remove_css_class("selected");
-            }
+        let rows = self.rows.borrow();
+        let prev = self.sel_idx.replace((!rows.is_empty()).then_some(pos));
+        if prev == Some(pos) && !rows.is_empty() {
+            return;
+        }
+        if let Some(p) = prev.and_then(|i| rows.get(i)) {
+            p.root.remove_css_class("selected");
+        }
+        if let Some(cur) = rows.get(pos) {
+            cur.root.add_css_class("selected");
         }
     }
 
     pub fn selected_task(&self) -> Option<String> {
-        self.rows.borrow().get(self.pos()).map(|(_, e)| e.task.clone())
+        self.rows.borrow().get(self.pos()).map(|r| r.ep.task.clone())
     }
 
     pub fn reset_scroll(&self) {
@@ -483,42 +585,45 @@ impl HistoryView {
 
     // ------------------------------------------------------------- strip
 
-    fn strip_runs(&self) -> Vec<RunRecord> {
-        let task = self.strip_task.borrow().clone();
-        let data = self.data.borrow();
-        let (Some(task), Some(d)) = (task, data.as_ref()) else { return vec![] };
-        // A scheduled run that did not happen has nothing to show for itself.
-        let runs: Vec<RunRecord> = d.records.iter().filter(|r| r.task == task && r.outcome != Outcome::Missed).cloned().collect();
-        let start = runs.len().saturating_sub(60);
-        runs[start..].to_vec()
+    fn strip_runs(&self) -> std::cell::Ref<'_, [RunRecord]> {
+        std::cell::Ref::map(self.strip_cache.borrow(), Vec::as_slice)
     }
 
     pub fn open_strip(self: &Rc<Self>, task: &str) {
         *self.strip_task.borrow_mut() = Some(task.to_string());
-        let runs = self.strip_runs();
-        let label_text = runs.last().map(|r| r.label.clone()).unwrap_or_else(|| task.to_string());
-        self.strip_title.set_text(&label_text);
-        let days = runs.first().map(|r| ((runs.last().unwrap().ended - r.started) / 86400.0).ceil().max(1.0) as u32).unwrap_or(0);
-        self.strip_sub.set_text(&format!("{} runs over {} day{}", runs.len(), days, if days == 1 { "" } else { "s" }));
-        widgets::clear(&self.strip_lamp);
-        let lamp = match runs.last().map(|r| r.outcome) {
-            Some(Outcome::Failed) => Lamp::Stop,
-            Some(_) => Lamp::Go,
-            None => Lamp::Frost,
+        self.rebuild_strip_cache();
+        let (len, label_text, days, lamp, spoken) = {
+            let runs = self.strip_runs();
+            let label_text = runs.last().map(|r| r.label.clone()).unwrap_or_else(|| task.to_string());
+            let days = runs.first().map(|r| ((runs.last().unwrap().ended - r.started) / 86400.0).ceil().max(1.0) as u32).unwrap_or(0);
+            let lamp = match runs.last().map(|r| r.outcome) {
+                Some(Outcome::Failed) => Lamp::Stop,
+                Some(_) => Lamp::Go,
+                None => Lamp::Frost,
+            };
+            let marks: Vec<String> = runs.iter().map(|r| r.mark().to_string()).collect();
+            let spoken = format!("{label_text}: {}", yard_core::history::marks_spoken(&marks));
+            (runs.len(), label_text, days, lamp, spoken)
         };
+        self.strip_title.set_text(&label_text);
+        self.strip_sub.set_text(&format!("{len} runs over {days} day{}", if days == 1 { "" } else { "s" }));
+        widgets::clear(&self.strip_lamp);
         self.strip_lamp.append(&lamp_widget(lamp));
-        let marks: Vec<String> = runs.iter().map(|r| r.mark().to_string()).collect();
-        let spoken = format!("{label_text}: {}", yard_core::history::marks_spoken(&marks));
         self.strip_area.update_property(&[gtk::accessible::Property::Label(&spoken)]);
         let callout = self
-            .episodes()
-            .into_iter()
-            .flat_map(|(_, e)| e)
-            .find(|e| e.task == task && e.chip.as_ref().is_some_and(|(_, k)| k == "warn" || k == "bad"))
-            .map(|e| format!("▲ {} · {}", e.chip.unwrap().0, e.when))
+            .data
+            .borrow()
+            .as_ref()
+            .and_then(|d| {
+                d.days
+                    .iter()
+                    .flat_map(|day| day.episodes.iter())
+                    .find(|e| e.task == task && e.chip.as_ref().is_some_and(|(_, k)| k == "warn" || k == "bad"))
+                    .map(|e| format!("▲ {} · {}", e.chip.as_ref().unwrap().0, e.when))
+            })
             .unwrap_or_default();
         self.strip_callout.set_text(&callout);
-        self.select_run(runs.len().checked_sub(1));
+        self.select_run(len.checked_sub(1));
     }
 
     pub fn step_run(self: &Rc<Self>, d: i32) {
@@ -538,7 +643,7 @@ impl HistoryView {
 
     pub fn selected_run(&self) -> Option<RunRecord> {
         let run = self.strip_sel.get()?;
-        self.strip_runs().into_iter().find(|r| r.run == run)
+        self.strip_runs().iter().find(|r| r.run == run).cloned()
     }
 
     fn select_run(self: &Rc<Self>, i: Option<usize>) {
@@ -624,6 +729,8 @@ impl HistoryView {
     }
 
     fn render_card(self: &Rc<Self>) {
+        // Cancel any in-flight thumbnail decode from the previously selected run.
+        self.shot_gen.set(self.shot_gen.get().wrapping_add(1));
         widgets::clear(&self.card);
         let Some(r) = self.selected_run() else {
             self.card.append(&widgets::label("No runs yet.", &["dim"]));
@@ -773,28 +880,18 @@ impl HistoryView {
         self.card.append(&facts);
 
         if let Some(shot) = &r.shot {
-            let full = Path::new(&shot.path);
-            let exists = full.is_file();
+            let full = Path::new(&shot.path).to_path_buf();
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-            if let Some(p) = shot_preview_path(shot) {
-                if let Ok(tex) = gtk::gdk::Texture::from_filename(&p) {
-                    let pic = gtk::Picture::for_paintable(&tex);
-                    pic.set_content_fit(gtk::ContentFit::Cover);
-                    pic.set_can_shrink(true);
-                    pic.set_size_request(112, 63);
-                    pic.add_css_class("hist-shot-thumb");
-                    row.append(&pic);
-                }
-            }
+            let thumb_slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            row.append(&thumb_slot);
             let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
             text.set_hexpand(true);
             text.set_valign(gtk::Align::Center);
             let title_text = shot.id.map(|id| format!("lineside #{id}")).unwrap_or_else(|| "run shot".into());
             let title = widgets::label(&title_text, &["b"]);
             title.set_xalign(0.0);
-            let name = full.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| yard_core::paths::tilde(full));
-            let sub_text = if exists { name } else { format!("{name} (missing)") };
-            let sub = widgets::label(&sub_text, &["dim"]);
+            let name = full.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| yard_core::paths::tilde(&full));
+            let sub = widgets::label(&name, &["dim"]);
             sub.set_xalign(0.0);
             sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
             text.append(&title);
@@ -805,7 +902,7 @@ impl HistoryView {
             btn.set_focusable(false);
             btn.set_cursor_from_name(Some("pointer"));
             btn.add_css_class("hist-shot");
-            btn.set_tooltip_text(Some(&yard_core::paths::tilde(full)));
+            btn.set_tooltip_text(Some(&yard_core::paths::tilde(&full)));
             btn.update_property(&[gtk::accessible::Property::Label(&format!("open shot {title_text}"))]);
             let w = Rc::downgrade(self);
             let r = r.clone();
@@ -815,6 +912,38 @@ impl HistoryView {
                 }
             });
             self.card.append(&btn);
+            // Load thumbnail bytes off the GTK main thread.
+            let gen = self.shot_gen.get().wrapping_add(1);
+            self.shot_gen.set(gen);
+            let shot_c = shot.clone();
+            let (tx, rx) = async_channel::bounded::<(bool, Option<Vec<u8>>)>(1);
+            std::thread::spawn(move || {
+                let exists = Path::new(&shot_c.path).is_file();
+                let bytes = shot_preview_path(&shot_c).and_then(|p| std::fs::read(p).ok());
+                let _ = tx.send_blocking((exists, bytes));
+            });
+            let w = Rc::downgrade(self);
+            glib::spawn_future_local(async move {
+                let Ok((exists, bytes)) = rx.recv().await else { return };
+                let Some(v) = w.upgrade() else { return };
+                if v.shot_gen.get() != gen {
+                    return;
+                }
+                if !exists {
+                    sub.set_text(&format!("{name} (missing)"));
+                }
+                if let Some(bytes) = bytes {
+                    let gbytes = glib::Bytes::from_owned(bytes);
+                    if let Ok(tex) = gtk::gdk::Texture::from_bytes(&gbytes) {
+                        let pic = gtk::Picture::for_paintable(&tex);
+                        pic.set_content_fit(gtk::ContentFit::Cover);
+                        pic.set_can_shrink(true);
+                        pic.set_size_request(112, 63);
+                        pic.add_css_class("hist-shot-thumb");
+                        thumb_slot.append(&pic);
+                    }
+                }
+            });
         }
 
         let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
