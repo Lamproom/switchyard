@@ -4,6 +4,7 @@
 use crate::draw::*;
 use crate::hist::elide;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Key, Rect, Role, Sense, Stroke, StrokeKind, WidgetInfo};
+use std::rc::Rc;
 use std::time::Instant;
 use yard_core::inspect::{span, ActionKind, InspectionData, Lamp, Repo, Severity};
 use yard_core::model::ago;
@@ -26,12 +27,14 @@ struct Hold {
 
 #[derive(Default)]
 pub struct InspState {
-    pub data: Option<InspectionData>,
+    pub data: Option<Rc<InspectionData>>,
     tag: Option<String>,
     pub selected: usize,
     expanded: Option<String>,
-    /// The visible repos' dirs, in order, as last drawn.
+    /// The visible repos' dirs and indices, cached until data/filter/tag change.
     rows: Vec<String>,
+    vis_indices: Vec<usize>,
+    stats_cache: (usize, usize, usize, u64),
     hold: Option<Hold>,
     scroll_to_selected: bool,
     filter: String,
@@ -111,25 +114,50 @@ impl InspState {
     pub fn set(&mut self, d: InspectionData) {
         // The selection follows its repo, wherever the list puts it now.
         let dir = self.selected_dir();
-        self.data = Some(d);
-        if let Some(i) = self.visible().iter().position(|r| Some(&r.dir) == dir.as_ref()) {
-            self.selected = i;
+        let act_n = d.repos.iter().filter(|r| r.lamp == Lamp::Act).count();
+        let tidy_n = d.repos.iter().filter(|r| r.lamp == Lamp::Tidy).count();
+        let wt: usize = d.repos.iter().map(|r| r.status.worktrees.iter().filter(|w| w.merged && w.dirty == 0).count()).sum();
+        let out: u64 = d.repos.iter().filter_map(|r| r.signals.as_ref()).flat_map(|s| s.output.iter().map(|o| o.bytes)).sum();
+        self.stats_cache = (act_n, tidy_n, wt, out);
+        self.data = Some(Rc::new(d));
+        self.rebuild_visible();
+        if let Some(target) = dir {
+            if let Some(i) = self.rows.iter().position(|r| *r == target) {
+                self.selected = i;
+            }
         }
     }
 
-    fn visible(&self) -> Vec<Repo> {
-        let Some(d) = self.data.as_ref() else { return vec![] };
-        d.repos
-            .iter()
-            .filter(|r| yard_core::inspect::matches(r, &self.filter) && self.tag.as_ref().is_none_or(|t| r.tags.contains(t)))
-            .cloned()
-            .collect()
+    pub fn clear_cache(&mut self) {
+        self.cancel_hold();
+        self.data = None;
+        self.rows.clear();
+        self.vis_indices.clear();
+    }
+
+    fn rebuild_visible(&mut self) {
+        let Some(d) = self.data.as_ref() else {
+            self.rows.clear();
+            self.vis_indices.clear();
+            return;
+        };
+        let mut vis = vec![];
+        let mut rows = vec![];
+        for (i, r) in d.repos.iter().enumerate() {
+            if yard_core::inspect::matches(r, &self.filter) && self.tag.as_ref().is_none_or(|t| r.tags.contains(t)) {
+                vis.push(i);
+                rows.push(r.dir.clone());
+            }
+        }
+        self.vis_indices = vis;
+        self.rows = rows;
     }
 
     pub fn clear_tag(&mut self) -> bool {
         let had = self.tag.take().is_some();
         if had {
             self.selected = 0;
+            self.rebuild_visible();
         }
         had
     }
@@ -201,15 +229,13 @@ impl InspState {
         if self.filter != filter {
             self.filter = filter.to_string();
             self.selected = 0;
+            self.rebuild_visible();
         }
         let Some(d) = self.data.clone() else {
             ui.label(egui::RichText::new("Reading your repos…").color(dim()));
             return None;
         };
-        let act_n = d.repos.iter().filter(|r| r.lamp == Lamp::Act).count();
-        let tidy_n = d.repos.iter().filter(|r| r.lamp == Lamp::Tidy).count();
-        let wt: usize = d.repos.iter().map(|r| r.status.worktrees.iter().filter(|w| w.merged && w.dirty == 0).count()).sum();
-        let out: u64 = d.repos.iter().filter_map(|r| r.signals.as_ref()).flat_map(|s| s.output.iter().map(|o| o.bytes)).sum();
+        let (act_n, tidy_n, wt, out) = self.stats_cache;
         let stats = [
             (act_n.to_string(), "to act on", if act_n > 0 { stop() } else { fg() }),
             (tidy_n.to_string(), "to tidy", if tidy_n > 0 { caution() } else { fg() }),
@@ -229,13 +255,12 @@ impl InspState {
             }
         });
         // Tag chips.
-        let mut tags: Vec<String> = vec!["all".into()];
-        tags.extend(d.tags.iter().map(|(t, _)| t.clone()));
+        let mut tag_changed = false;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-            for t in tags {
-                let on = if t == "all" { self.tag.is_none() } else { self.tag.as_deref() == Some(t.as_str()) };
-                let g = ui.painter().layout_no_wrap(t.clone(), mono(11.0), if on { fg() } else { dim() });
+            for t in std::iter::once("all").chain(d.tags.iter().map(|(t, _)| t.as_str())) {
+                let on = if t == "all" { self.tag.is_none() } else { self.tag.as_deref() == Some(t) };
+                let g = ui.painter().layout_no_wrap(t.to_string(), mono(11.0), if on { fg() } else { dim() });
                 let (r, resp) = ui.allocate_exact_size(g.size() + vec2(16.0, 4.0), Sense::click());
                 let p = ui.painter();
                 if on {
@@ -243,17 +268,19 @@ impl InspState {
                 }
                 p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0, if on { accent() } else { border() }), StrokeKind::Inside);
                 p.galley(r.min + vec2(8.0, 2.0), g, if on || resp.hovered() { fg() } else { dim() });
-                resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, &t));
+                resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, t));
                 if resp.clicked() {
-                    self.tag = (t != "all").then_some(t);
+                    self.tag = (t != "all").then(|| t.to_string());
                     self.selected = 0;
+                    tag_changed = true;
                 }
             }
         });
+        if tag_changed {
+            self.rebuild_visible();
+        }
 
-        let repos = self.visible();
-        self.rows = repos.iter().map(|r| r.dir.clone()).collect();
-        if repos.is_empty() {
+        if self.vis_indices.is_empty() {
             let text = if d.repos.is_empty() {
                 if d.scanning {
                     "Reading your repos…"
@@ -267,18 +294,20 @@ impl InspState {
             ui.label(egui::RichText::new(text).color(dim()));
             return None;
         }
-        if self.selected >= repos.len() {
-            self.selected = repos.len() - 1;
+        if self.selected >= self.vis_indices.len() {
+            self.selected = self.vis_indices.len() - 1;
         }
         let mut action = None;
         let mut clicked = None;
         let h = (max_h - 110.0).max(200.0);
+        let vis = self.vis_indices.clone();
         egui::ScrollArea::vertical().max_height(h).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            let mut group: Option<String> = None;
-            for (i, r) in repos.iter().enumerate() {
-                if group.as_ref() != Some(&r.group) {
-                    group = Some(r.group.clone());
+            let mut group: Option<&str> = None;
+            for (i, &ri) in vis.iter().enumerate() {
+                let r = &d.repos[ri];
+                if group != Some(r.group.as_str()) {
+                    group = Some(r.group.as_str());
                     if !r.group.is_empty() {
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new(r.group.to_uppercase()).font(mono(10.5)).color(dim()));
@@ -293,30 +322,34 @@ impl InspState {
                 let resp = frame.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let (line, line_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-                    let spoken = format!("{}, {}, {}", r.name, lamp_word(r.lamp), r.headline);
-                    line_resp.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, &spoken));
-                    let p = ui.painter();
-                    let y = line.top() + 9.0;
-                    lamp(p, pos2(line.left() + 6.0, y + 4.0), r.lamp);
-                    p.text(
-                        pos2(line.left() + 20.0, y + 4.0),
-                        Align2::LEFT_CENTER,
-                        elide(p, &r.name, mono(12.5), 150.0),
-                        mono(12.5),
-                        bright(),
-                    );
-                    let tx = line.left() + 180.0;
-                    let when = r.status.last_commit.map(|t| span(now - t)).unwrap_or_default();
-                    let wr = p.text(pos2(line.right(), y), Align2::RIGHT_CENTER, when, mono(11.0), dim());
-                    let head_col = if r.lamp == Lamp::Quiet { dim() } else { fg() };
-                    p.text(
-                        pos2(tx, y),
-                        Align2::LEFT_CENTER,
-                        elide(p, &r.headline, mono(12.5), wr.left() - tx - 10.0),
-                        mono(12.5),
-                        head_col,
-                    );
-                    p.text(pos2(tx, y + 17.0), Align2::LEFT_CENTER, elide(p, &r.sub, mono(11.0), line.right() - tx), mono(11.0), dim());
+                    if ui.clip_rect().intersects(line) || line_resp.clicked() {
+                        line_resp.widget_info(|| {
+                            let spoken = format!("{}, {}, {}", r.name, lamp_word(r.lamp), r.headline);
+                            WidgetInfo::selected(Role::Button, true, selected, &spoken)
+                        });
+                        let p = ui.painter();
+                        let y = line.top() + 9.0;
+                        lamp(p, pos2(line.left() + 6.0, y + 4.0), r.lamp);
+                        p.text(
+                            pos2(line.left() + 20.0, y + 4.0),
+                            Align2::LEFT_CENTER,
+                            elide(p, &r.name, mono(12.5), 150.0),
+                            mono(12.5),
+                            bright(),
+                        );
+                        let tx = line.left() + 180.0;
+                        let when = r.status.last_commit.map(|t| span(now - t)).unwrap_or_default();
+                        let wr = p.text(pos2(line.right(), y), Align2::RIGHT_CENTER, when, mono(11.0), dim());
+                        let head_col = if r.lamp == Lamp::Quiet { dim() } else { fg() };
+                        p.text(
+                            pos2(tx, y),
+                            Align2::LEFT_CENTER,
+                            elide(p, &r.headline, mono(12.5), wr.left() - tx - 10.0),
+                            mono(12.5),
+                            head_col,
+                        );
+                        p.text(pos2(tx, y + 17.0), Align2::LEFT_CENTER, elide(p, &r.sub, mono(11.0), line.right() - tx), mono(11.0), dim());
+                    }
                     if line_resp.clicked() {
                         clicked = Some(i);
                     }
@@ -504,15 +537,33 @@ impl InspState {
 
 /// Like `elide`, but keeps the end: the file name matters more than the path.
 fn elide_start(p: &egui::Painter, text: &str, font: egui::FontId, max: f32) -> String {
-    if p.layout_no_wrap(text.to_string(), font.clone(), fg()).size().x <= max {
+    let width = |s: &str| p.layout_no_wrap(s.to_string(), font.clone(), fg()).size().x;
+    if width(text) <= max {
         return text.to_string();
     }
-    let chars: Vec<char> = text.chars().collect();
-    for skip in 1..chars.len() {
-        let t: String = std::iter::once('…').chain(chars[skip..].iter().copied()).collect();
-        if p.layout_no_wrap(t.clone(), font.clone(), fg()).size().x <= max {
-            return t;
+    let boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    if boundaries.len() <= 1 {
+        return text.to_string();
+    }
+    let (mut lo, mut hi, mut best) = (1usize, boundaries.len() - 1, boundaries.len() - 1);
+    let mut scratch = String::with_capacity(text.len() + 4);
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        scratch.clear();
+        scratch.push('…');
+        scratch.push_str(&text[boundaries[mid]..]);
+        if width(&scratch) <= max {
+            best = mid;
+            if mid == 1 {
+                break;
+            }
+            hi = mid - 1;
+        } else {
+            lo = mid + 1;
         }
     }
-    text.to_string()
+    scratch.clear();
+    scratch.push('…');
+    scratch.push_str(&text[boundaries[best]..]);
+    scratch
 }

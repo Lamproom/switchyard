@@ -84,11 +84,12 @@ fn row(ui: &mut egui::Ui, machine: &str, p: &ProbeView, far: bool, now: f64, w: 
         let text = ellipsize(painter, &line, &why_font, w * 0.4);
         painter.text(pos2(rect.right(), y), Align2::RIGHT_CENTER, text, why_font, why_color);
     }
-    let spoken = format!("{machine}: {name}, {line}");
-    resp.widget_info(|| WidgetInfo::labeled(egui::Role::Label, true, &spoken));
-    let mut tip = format!("{}\n{} {}\n{line}", p.id, p.kind, p.target);
-    if p.status == Status::Up && !p.reason.is_empty() {
-        tip.push_str(&format!("\nlast failure: {}", p.reason));
+    resp.widget_info(|| WidgetInfo::labeled(egui::Role::Label, true, format!("{machine}: {name}, {line}")));
+    if resp.hovered() {
+        let mut tip = format!("{}\n{} {}\n{line}", p.id, p.kind, p.target);
+        if p.status == Status::Up && !p.reason.is_empty() {
+            tip.push_str(&format!("\nlast failure: {}", p.reason));
+        }
+        resp.on_hover_text(tip);
     }
-    resp.on_hover_text(tip);
 }

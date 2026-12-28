@@ -2,6 +2,7 @@
 
 use bar_anchor::palette;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind};
+use std::cell::RefCell;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use yard_core::manifest::Confirm;
@@ -10,8 +11,19 @@ use yard_core::status;
 
 const PALETTE_TTL: Duration = Duration::from_secs(1);
 
-/// Active Lamproom palette, cached briefly so 60 fps repaints avoid repeated disk reads.
-pub fn active_palette() -> palette::Palette {
+thread_local! {
+    static FRAME_PALETTE: RefCell<Option<palette::Palette>> = const { RefCell::new(None) };
+}
+
+/// Refreshes the thread-local palette once per frame so draw helpers avoid
+/// locking the global cache or polling `Instant::now()` on every widget.
+pub fn begin_frame() -> palette::Palette {
+    let p = cached_palette();
+    FRAME_PALETTE.with(|slot| *slot.borrow_mut() = Some(p));
+    p
+}
+
+fn cached_palette() -> palette::Palette {
     static CACHE: OnceLock<Mutex<(Instant, palette::Palette)>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new((Instant::now(), palette::active())));
     if let Ok(mut guard) = cache.lock() {
@@ -22,6 +34,11 @@ pub fn active_palette() -> palette::Palette {
     } else {
         palette::active()
     }
+}
+
+/// Active Lamproom palette, cached per frame and TTL-refreshed from disk.
+pub fn active_palette() -> palette::Palette {
+    FRAME_PALETTE.with(|slot| *slot.borrow()).unwrap_or_else(cached_palette)
 }
 
 pub fn color(c: palette::Rgb) -> Color32 {
@@ -198,15 +215,40 @@ pub fn lamp(p: &egui::Painter, c: Pos2, phase: Phase, pulse: f32, hold: f32, opa
 }
 
 pub fn ellipsize(p: &egui::Painter, text: &str, font: &FontId, max: f32) -> String {
+    if max <= 0.0 || text.is_empty() {
+        return String::new();
+    }
     let width = |s: &str| p.layout_no_wrap(s.to_string(), font.clone(), fg()).size().x;
     if width(text) <= max {
         return text.to_string();
     }
-    let mut chars: Vec<char> = text.chars().collect();
-    while !chars.is_empty() && width(&format!("{}…", chars.iter().collect::<String>())) > max {
-        chars.pop();
+    let boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let (mut lo, mut hi, mut best) = (0usize, boundaries.len(), 0usize);
+    let mut scratch = String::with_capacity(text.len() + 4);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let byte_end = if mid == boundaries.len() { text.len() } else { boundaries[mid] };
+        scratch.clear();
+        scratch.push_str(&text[..byte_end]);
+        scratch.push('…');
+        if width(&scratch) <= max {
+            best = byte_end;
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
     }
-    format!("{}…", chars.iter().collect::<String>())
+    scratch.clear();
+    scratch.push_str(&text[..best]);
+    scratch.push('…');
+    scratch
+}
+
+/// Single-pass ellipsized galley using egui's built-in truncation.
+pub fn ellipsize_galley(p: &egui::Painter, text: &str, font: FontId, color: Color32, max: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(text.to_string(), egui::TextFormat { font_id: font, color, ..Default::default() });
+    job.wrap = egui::text::TextWrapping { max_width: max.max(0.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    p.layout_job(job)
 }
 
 pub struct TileLook {
@@ -264,8 +306,8 @@ pub fn draw_tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
     }
     let name_font = FontId::new(13.5, egui::FontFamily::Monospace);
     let hint_w = if look.hint.is_some() { 20.0 } else { 0.0 };
-    let name = ellipsize(p, &v.label, &name_font, inner.width() - 18.0 - hint_w);
-    p.text(pos2(inner.left() + 16.0, y), Align2::LEFT_CENTER, name, name_font, fg().gamma_multiply(o));
+    let name_g = ellipsize_galley(p, &v.label, name_font, fg().gamma_multiply(o), inner.width() - 18.0 - hint_w);
+    p.galley(pos2(inner.left() + 16.0, y - name_g.size().y / 2.0), name_g, fg().gamma_multiply(o));
     if let Some(h) = look.hint {
         let r = Rect::from_center_size(pos2(inner.right() - 7.0, y), vec2(15.0, 16.0));
         // Neutral: amber is for building.
@@ -275,21 +317,18 @@ pub fn draw_tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
     y += 17.0;
     let sub_font = mono(10.5);
     let sub = status::subtitle(v);
-    p.text(pos2(inner.left(), y), Align2::LEFT_CENTER, ellipsize(p, &sub, &sub_font, inner.width()), sub_font, dim().gamma_multiply(o));
+    let sub_c = dim().gamma_multiply(o);
+    let sub_g = ellipsize_galley(p, &sub, sub_font, sub_c, inner.width());
+    p.galley(pos2(inner.left(), y - sub_g.size().y / 2.0), sub_g, sub_c);
     y += 16.0;
     let st_color = match v.phase {
         _ if overdue => fg(),
         Phase::Idle => dim(),
         _ => pc,
     };
-    let st_font = mono(11.5);
-    p.text(
-        pos2(inner.left(), y),
-        Align2::LEFT_CENTER,
-        ellipsize(p, &status::status_line(v, look.now), &st_font, inner.width()),
-        st_font,
-        st_color.gamma_multiply(o),
-    );
+    let st_c = st_color.gamma_multiply(o);
+    let st_g = ellipsize_galley(p, &status::status_line(v, look.now), mono(11.5), st_c, inner.width());
+    p.galley(pos2(inner.left(), y - st_g.size().y / 2.0), st_g, st_c);
     y += 11.0;
     if v.phase == Phase::Building {
         let bar = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), 3.0));
@@ -342,13 +381,12 @@ fn place_color(state: &str) -> Color32 {
 fn place(p: &egui::Painter, inner: Rect, v: &TaskView, o: f32) {
     let Some(t) = status::tile_target(v) else { return };
     let f = mono(10.0);
-    // egui's fonts lack the heavier cross.
-    let text = ellipsize(p, &t.chip().replace('✕', "×"), &f, inner.width() * 0.65 - 10.0);
-    let w = p.layout_no_wrap(text.clone(), f.clone(), fg()).size().x + 10.0;
     let c = place_color(t.state());
+    let g = ellipsize_galley(p, &t.chip().replace('✕', "×"), f, c.gamma_multiply(o), inner.width() * 0.65 - 10.0);
+    let w = g.size().x + 10.0;
     let r = Rect::from_min_size(pos2(inner.right() - w, inner.bottom() - 15.0), vec2(w, 15.0));
     p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, c.gamma_multiply(0.5 * o)), StrokeKind::Inside);
-    p.text(r.center(), Align2::CENTER_CENTER, text, f, c.gamma_multiply(o));
+    p.galley(r.center() - g.size() / 2.0, g, c.gamma_multiply(o));
 }
 
 pub fn spark(p: &egui::Painter, area: Rect, data: &[u64], color: Color32, o: f32) {
@@ -361,12 +399,14 @@ pub fn spark(p: &egui::Painter, area: Rect, data: &[u64], color: Color32, o: f32
         .enumerate()
         .map(|(i, v)| pos2(x0 + step * i as f32, area.bottom() - 1.0 - (*v as f32 / max) * (area.height() - 3.0)))
         .collect();
-    let mut fill = pts.clone();
-    fill.push(pos2(pts.last().unwrap().x, area.bottom()));
+    let last_pt = *pts.last().unwrap();
+    let mut fill = Vec::with_capacity(pts.len() + 2);
+    fill.extend_from_slice(&pts);
+    fill.push(pos2(last_pt.x, area.bottom()));
     fill.push(pos2(pts[0].x, area.bottom()));
     p.add(egui::Shape::convex_polygon(fill, color.gamma_multiply(0.14 * o), Stroke::NONE));
-    p.add(egui::Shape::line(pts.clone(), Stroke::new(1.5, color.gamma_multiply(o))));
-    p.circle_filled(*pts.last().unwrap(), 2.4, color.gamma_multiply(o));
+    p.add(egui::Shape::line(pts, Stroke::new(1.5, color.gamma_multiply(o))));
+    p.circle_filled(last_pt, 2.4, color.gamma_multiply(o));
 }
 
 pub fn gauge(p: &egui::Painter, r: Rect, frac: f32, color: Color32) {

@@ -117,8 +117,10 @@ fn coming_list(ui: &mut egui::Ui, coming: &[&TaskView]) {
         p.text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, &when, mono(12.0), frost());
         let what = crate::draw::ellipsize(p, &yard_core::status::name(t), &mono(12.0), (rect.width() - 84.0).max(20.0));
         p.text(pos2(rect.left() + 80.0, rect.center().y), Align2::LEFT_CENTER, what, mono(12.0), fg());
-        if let Some(sch) = &t.schedule {
-            resp.on_hover_text(sch);
+        if resp.hovered() {
+            if let Some(sch) = &t.schedule {
+                resp.on_hover_text(sch);
+            }
         }
     }
 }

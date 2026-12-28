@@ -168,7 +168,8 @@ fn train(ui: &mut egui::Ui, plan: &Plan) -> Option<String> {
                 let (r, resp) = ui.allocate_exact_size(vec2(CAR_W, CAR_H), Sense::click());
                 car(ui.painter(), r, c, resp.hovered());
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, c.detail()));
-                if resp.on_hover_text(format!("{}\nclick for its log", c.detail())).clicked() {
+                let resp = if resp.hovered() { resp.on_hover_text(format!("{}\nclick for its log", c.detail())) } else { resp };
+                if resp.clicked() {
                     open = Some(c.id.clone());
                 }
             }

@@ -91,7 +91,8 @@ pub fn depots(ui: &mut egui::Ui, plan: &Plan) -> Option<String> {
         let why = draw::ellipsize(p, &s.why, &mono(11.0), (r.right() - 9.0 - x).max(0.0));
         p.text(pos2(r.right() - 9.0, mid), Align2::RIGHT_CENTER, why, mono(11.0), dim());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, s.detail.clone()));
-        if resp.on_hover_text(&s.detail).clicked() {
+        let resp = if resp.hovered() { resp.on_hover_text(&s.detail) } else { resp };
+        if resp.clicked() {
             open = Some(s.id.clone());
         }
     }
@@ -129,11 +130,14 @@ fn depot(ui: &egui::Ui, r: Rect, d: &Depot) -> Option<String> {
     let name = draw::ellipsize(p, &d.name, &mono(12.5), (right - inner.left() - 12.0).max(0.0));
     p.text(pos2(inner.left() + 12.0, head_mid), Align2::LEFT_CENTER, name, mono(12.5), fg());
     let head = Rect::from_min_max(inner.left_top(), pos2(inner.right(), inner.top() + HEAD_H));
-    let tip = match &d.down {
-        Some(down) => format!("{} down: {}\n{}", d.name, down.reason, down.when()),
-        None => format!("{}: {:.0}% busy", d.name, d.load * 100.0),
-    };
-    ui.interact(head, egui::Id::unique(("depot-head", &d.name)), Sense::hover()).on_hover_text(tip);
+    let head_resp = ui.interact(head, egui::Id::unique(("depot-head", &d.name)), Sense::hover());
+    if head_resp.hovered() {
+        let tip = match &d.down {
+            Some(down) => format!("{} down: {}\n{}", d.name, down.reason, down.when()),
+            None => format!("{}: {:.0}% busy", d.name, d.load * 100.0),
+        };
+        head_resp.on_hover_text(tip);
+    }
 
     let mut y = inner.top() + HEAD_H;
     for j in &d.jobs {
@@ -162,7 +166,8 @@ fn depot(ui: &egui::Ui, r: Rect, d: &Depot) -> Option<String> {
             draw::gauge(p, Rect::from_min_size(pos2(jr.left(), jr.top() + 33.0), vec2(jr.width(), 2.0)), f as f32, caution());
         }
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, j.detail.clone()));
-        if resp.on_hover_text(&j.detail).clicked() {
+        let resp = if resp.hovered() { resp.on_hover_text(&j.detail) } else { resp };
+        if resp.clicked() {
             open = Some(j.id.clone());
         }
         y += JOB_H;
@@ -297,6 +302,7 @@ fn track(p: &Painter, plan: &Plan, x: &impl Fn(f64) -> f32, a: f64, tr: &Track, 
     for d in &tr.downs {
         hatch(p, Rect::from_min_max(pos2(x(d.0), top + 3.0), pos2(x(d.1), top + h - 3.0)), stop(), 5.0);
     }
+    let mut inside_labels: Vec<Option<String>> = Vec::with_capacity(tr.bars.len());
     for b in &tr.bars {
         let mid = plan.line_mid(top as f64, b.line) as f32;
         let (r0, r1) = (x(b.row.start), x(b.row.end).max(x(b.row.start) + 2.0));
@@ -324,12 +330,15 @@ fn track(p: &Painter, plan: &Plan, x: &impl Fn(f64) -> f32, a: f64, tr: &Track, 
             let c = if b.row.kind == RowKind::Next { frost() } else { ink() };
             p.add(Shape::convex_polygon(vec![pos2(r0 + 3.0, mid), pos2(r0 + 7.0, mid - 3.0), pos2(r0 + 7.0, mid + 3.0)], c, Stroke::NONE));
         }
-        if let Some(label) = inside(p, x, b) {
-            p.text(pos2(r0 + if clipped { 13.0 } else { 5.0 }, mid), Align2::LEFT_CENTER, label, mono(10.0), ink());
+        let label = inside(p, x, b);
+        if let Some(ref lbl) = label {
+            p.text(pos2(r0 + if clipped { 13.0 } else { 5.0 }, mid), Align2::LEFT_CENTER, lbl, mono(10.0), ink());
         }
+        inside_labels.push(label);
     }
+    let has_inside = |target: &Bar| tr.bars.iter().zip(&inside_labels).any(|(b, l)| std::ptr::eq(b, target) && l.is_some());
     for l in 0..tr.lines {
-        let Some((end, text)) = tr.tail(l, |b| inside(p, x, b).is_some()) else { continue };
+        let Some((end, text)) = tr.tail(l, has_inside) else { continue };
         let mid = plan.line_mid(top as f64, l) as f32;
         let tw = p.layout_no_wrap(text.clone(), mono(10.5), dim()).size().x;
         let mut tx = x(end) + 5.0;

@@ -2,7 +2,8 @@
 
 use crate::draw::*;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Rect, Role, Sense, Stroke, StrokeKind, WidgetInfo};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 use yard_core::history::{marks_spoken, Episode, Lamp, RunRecord, Trigger};
 use yard_core::model::{duration, Outcome};
 use yard_core::protocol::HistoryData;
@@ -18,13 +19,16 @@ pub enum Action {
 
 #[derive(Default)]
 pub struct HistState {
-    pub data: Option<HistoryData>,
+    pub data: Option<Rc<HistoryData>>,
     /// Episodes by their key, since a new run shifts every place in the feed.
     expanded: BTreeSet<String>,
     selected: Option<String>,
     /// Scroll the selected episode into view.
     reveal: bool,
     pub strip_task: Option<String>,
+    strip_cache: Vec<RunRecord>,
+    strip_callout: Option<String>,
+    shot_exists: HashMap<String, bool>,
     /// The selected run's number.
     strip_sel: Option<u64>,
 }
@@ -52,42 +56,72 @@ pub fn lamp(p: &egui::Painter, c: egui::Pos2, l: &Lamp) {
 impl HistState {
     pub fn set(&mut self, d: HistoryData) {
         yard_core::history::set_local_offset(d.offset);
-        self.data = Some(d);
+        self.shot_exists.clear();
+        self.data = Some(Rc::new(d));
+        self.rebuild_strip_cache();
         if self.strip_task.is_some() {
-            let runs = self.strip_runs();
-            self.strip_sel = self.strip_sel.filter(|s| runs.iter().any(|r| r.run == *s)).or(runs.last().map(|r| r.run));
+            self.strip_sel =
+                self.strip_sel.filter(|s| self.strip_cache.iter().any(|r| r.run == *s)).or(self.strip_cache.last().map(|r| r.run));
         }
     }
 
-    fn episodes(&self) -> Vec<(String, Vec<Episode>)> {
-        self.data.as_ref().map(|d| d.days.iter().map(|day| (day.label.clone(), day.episodes.clone())).collect()).unwrap_or_default()
+    pub fn clear_cache(&mut self) {
+        self.data = None;
+        self.strip_cache.clear();
+        self.strip_callout = None;
+        self.shot_exists.clear();
     }
 
-    fn list(&self) -> Vec<Episode> {
-        self.episodes().into_iter().flat_map(|(_, e)| e).collect()
+    fn rebuild_strip_cache(&mut self) {
+        let (Some(t), Some(d)) = (&self.strip_task, &self.data) else {
+            self.strip_cache.clear();
+            self.strip_callout = None;
+            return;
+        };
+        let mut runs: Vec<RunRecord> = d.records.iter().filter(|r| &r.task == t && r.outcome != Outcome::Missed).cloned().collect();
+        let start = runs.len().saturating_sub(60);
+        if start > 0 {
+            runs.drain(..start);
+        }
+        self.strip_callout = d
+            .days
+            .iter()
+            .flat_map(|day| day.episodes.iter())
+            .find(|e| &e.task == t && e.chip.as_ref().is_some_and(|(_, k)| k == "warn" || k == "bad"))
+            .map(|e| format!("▲ {} · {}", e.chip.as_ref().unwrap().0, e.when));
+        self.strip_cache = runs;
+    }
+
+    fn iter_episodes(&self) -> impl Iterator<Item = &Episode> {
+        self.data.iter().flat_map(|d| d.days.iter().flat_map(|day| day.episodes.iter()))
     }
 
     /// The selected episode's place; the first when there is none.
-    fn pos(&self, list: &[Episode]) -> usize {
-        list.iter().position(|e| Some(e.key()) == self.selected).unwrap_or(0)
+    fn pos(&self) -> usize {
+        self.iter_episodes().position(|e| Some(e.key()) == self.selected).unwrap_or(0)
     }
 
     pub fn selected_task(&self) -> Option<String> {
-        let list = self.list();
-        list.get(self.pos(&list)).map(|e| e.task.clone())
+        let idx = self.pos();
+        self.iter_episodes().nth(idx).map(|e| e.task.clone())
     }
 
     pub fn move_sel(&mut self, d: i64) {
-        let list = self.list();
-        let i = (self.pos(&list) as i64 + d).clamp(0, list.len().saturating_sub(1) as i64) as usize;
-        self.selected = list.get(i).map(Episode::key);
+        let count = self.iter_episodes().count();
+        if count == 0 {
+            return;
+        }
+        let i = (self.pos() as i64 + d).clamp(0, count as i64 - 1) as usize;
+        let next = self.iter_episodes().nth(i).map(Episode::key);
+        self.selected = next;
         self.reveal = true;
     }
 
     pub fn toggle_selected(&mut self) {
-        let list = self.list();
-        if let Some(e) = list.get(self.pos(&list)) {
-            self.toggle(e.key());
+        let idx = self.pos();
+        let key = self.iter_episodes().nth(idx).map(Episode::key);
+        if let Some(key) = key {
+            self.toggle(key);
         }
     }
 
@@ -99,29 +133,25 @@ impl HistState {
         self.reveal = true;
     }
 
-    pub fn strip_runs(&self) -> Vec<RunRecord> {
-        let (Some(t), Some(d)) = (&self.strip_task, &self.data) else { return vec![] };
-        // A scheduled run that did not happen has nothing to show for itself.
-        let runs: Vec<RunRecord> = d.records.iter().filter(|r| &r.task == t && r.outcome != Outcome::Missed).cloned().collect();
-        let start = runs.len().saturating_sub(60);
-        runs[start..].to_vec()
-    }
-
     pub fn open_strip(&mut self, task: &str) {
         self.strip_task = Some(task.to_string());
-        self.strip_sel = self.strip_runs().last().map(|r| r.run);
+        self.rebuild_strip_cache();
+        self.strip_sel = self.strip_cache.last().map(|r| r.run);
     }
 
     pub fn step_run(&mut self, d: i64) {
-        let runs = self.strip_runs();
-        let cur = self.strip_sel.and_then(|s| runs.iter().position(|r| r.run == s)).unwrap_or(runs.len().saturating_sub(1));
-        let i = (cur as i64 + d).clamp(0, runs.len().saturating_sub(1) as i64);
-        self.strip_sel = runs.get(i as usize).map(|r| r.run);
+        let len = self.strip_cache.len();
+        if len == 0 {
+            return;
+        }
+        let cur = self.strip_sel.and_then(|s| self.strip_cache.iter().position(|r| r.run == s)).unwrap_or(len - 1);
+        let i = (cur as i64 + d).clamp(0, len as i64 - 1);
+        self.strip_sel = self.strip_cache.get(i as usize).map(|r| r.run);
     }
 
     pub fn selected_run(&self) -> Option<RunRecord> {
         let run = self.strip_sel?;
-        self.strip_runs().into_iter().find(|r| r.run == run)
+        self.strip_cache.iter().find(|r| r.run == run).cloned()
     }
 
     /// The feed: the week's numbers, then episodes by day.
@@ -164,27 +194,33 @@ impl HistState {
         }
         let mut act = None;
         let mut toggle = None;
-        let eps = self.episodes();
-        let rows: usize = eps.iter().map(|(_, e)| e.len()).sum();
-        let est: f32 = eps.len() as f32 * 26.0 + rows as f32 * 46.0 + self.expanded.len() as f32 * 60.0;
+        let rows: usize = d.days.iter().map(|day| day.episodes.len()).sum();
+        let est: f32 = d.days.len() as f32 * 26.0 + rows as f32 * 46.0 + self.expanded.len() as f32 * 60.0;
         let h = est.min(max_h - 60.0);
-        let pos = self.pos(&self.list());
+        let pos = self.pos();
         let reveal = std::mem::take(&mut self.reveal);
         egui::ScrollArea::vertical().min_scrolled_height(h).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
             let mut idx = 0usize;
-            for (day, list) in eps {
+            for day in &d.days {
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new(day).font(mono(10.5)).color(dim()));
-                for e in list {
-                    let open = self.expanded.contains(&e.key());
+                ui.label(egui::RichText::new(&day.label).font(mono(10.5)).color(dim()));
+                for e in &day.episodes {
+                    let ekey = e.key();
+                    let open = self.expanded.contains(&ekey);
                     let h = if open { 104.0 } else { 42.0 };
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
-                    let spoken = format!("{}, {}, {}, {}, {}", e.who, e.lamp.word(), e.what, marks_spoken(&e.marks), e.when);
                     let picked = idx == pos;
-                    resp.widget_info(|| WidgetInfo::selected(Role::Button, true, picked, &spoken));
-                    if reveal && idx == pos {
+                    if reveal && picked {
                         resp.scroll_to_me(None);
                     }
+                    if !ui.clip_rect().intersects(r) && !resp.clicked() {
+                        idx += 1;
+                        continue;
+                    }
+                    resp.widget_info(|| {
+                        let spoken = format!("{}, {}, {}, {}, {}", e.who, e.lamp.word(), e.what, marks_spoken(&e.marks), e.when);
+                        WidgetInfo::selected(Role::Button, true, picked, spoken)
+                    });
                     let p = ui.painter();
                     if resp.hovered() || idx == pos || open {
                         p.rect_filled(r, CornerRadius::same(8), tile());
@@ -241,10 +277,10 @@ impl HistState {
                         if resp.clicked() && resp.interact_pointer_pos().is_some_and(|pt| br.contains(pt)) {
                             act = Some(Action::OpenStrip(e.task.clone()));
                         } else if resp.clicked() {
-                            toggle = Some(e.key());
+                            toggle = Some(ekey);
                         }
                     } else if resp.clicked() {
-                        toggle = Some(e.key());
+                        toggle = Some(ekey);
                     }
                     idx += 1;
                 }
@@ -258,24 +294,18 @@ impl HistState {
 
     /// One task's runs as bars, and a card for the selected one.
     pub fn strip(&mut self, ui: &mut egui::Ui, now: f64) -> Option<Action> {
-        let runs = self.strip_runs();
         let task = self.strip_task.clone()?;
-        let label = runs.last().map(|r| r.label.clone()).unwrap_or(task.clone());
-        let callout = self
-            .episodes()
-            .into_iter()
-            .flat_map(|(_, e)| e)
-            .find(|e| e.task == task && e.chip.as_ref().is_some_and(|(_, k)| k == "warn" || k == "bad"))
-            .map(|e| format!("▲ {} · {}", e.chip.unwrap().0, e.when));
+        let label = self.strip_cache.last().map(|r| r.label.clone()).unwrap_or(task);
+        let callout = self.strip_callout.clone();
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
-            let l = match runs.last().map(|r| r.outcome) {
+            let l = match self.strip_cache.last().map(|r| r.outcome) {
                 Some(Outcome::Failed) => Lamp::Stop,
                 _ => Lamp::Go,
             };
             lamp(ui.painter(), r.center(), &l);
             ui.label(egui::RichText::new(&label).font(mono(14.0)).color(fg()).strong());
-            ui.label(egui::RichText::new(format!("{} runs", runs.len())).font(mono(11.5)).color(dim()));
+            ui.label(egui::RichText::new(format!("{} runs", self.strip_cache.len())).font(mono(11.5)).color(dim()));
             if let Some(c) = callout {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(c).font(mono(11.5)).color(caution()));
@@ -285,9 +315,10 @@ impl HistState {
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 150.0), Sense::click());
         let p = ui.painter();
         let (left, right, top, base) = (rect.left() + 34.0, rect.right() - 10.0, rect.top() + 8.0, rect.bottom() - 22.0);
-        if runs.is_empty() {
+        if self.strip_cache.is_empty() {
             return None;
         }
+        let runs = &self.strip_cache;
         let max = runs.iter().map(|r| r.work_secs()).fold(60.0f64, f64::max) * 1.15;
         let y = |s: f64| base - ((s / max) as f32) * (base - top);
         let step_min = ((max / 60.0) / 3.0).ceil().max(1.0);
@@ -335,19 +366,28 @@ impl HistState {
             let sr = Rect::from_min_size(pos2(left + i as f32 * step, top - 2.0), vec2(step, base - top + 4.0));
             p.rect_stroke(sr, CornerRadius::same(3), Stroke::new(1.5, frost()), StrokeKind::Outside);
         }
-        let marks: Vec<String> = runs.iter().map(|r| r.mark().to_string()).collect();
-        resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, format!("{label}: {}", marks_spoken(&marks))));
+        resp.widget_info(|| {
+            let marks: Vec<String> = runs.iter().map(|r| r.mark().to_string()).collect();
+            WidgetInfo::labeled(Role::Image, true, format!("{label}: {}", marks_spoken(&marks)))
+        });
         if resp.clicked() {
             if let Some(pt) = resp.interact_pointer_pos() {
                 let i = (((pt.x - left) / step).floor() as i64).clamp(0, runs.len() as i64 - 1) as usize;
                 self.strip_sel = Some(runs[i].run);
             }
         }
-        self.card(ui, &runs, now)
+        Self::card(ui, self.strip_sel, &self.strip_cache, &mut self.shot_exists, now)
     }
 
-    fn card(&self, ui: &mut egui::Ui, runs: &[RunRecord], now: f64) -> Option<Action> {
-        let r = self.selected_run()?;
+    fn card(
+        ui: &mut egui::Ui,
+        strip_sel: Option<u64>,
+        runs: &[RunRecord],
+        shot_exists: &mut HashMap<String, bool>,
+        now: f64,
+    ) -> Option<Action> {
+        let run = strip_sel?;
+        let r = runs.iter().find(|r| r.run == run)?;
         let mut act = None;
         egui::Frame::new().fill(tile()).corner_radius(CornerRadius::same(11)).inner_margin(egui::Margin::same(11)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -479,7 +519,8 @@ impl HistState {
                 let full = std::path::Path::new(&shot.path);
                 let name = full.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| yard_core::paths::tilde(full));
                 let title = shot.id.map(|id| format!("lineside #{id}")).unwrap_or_else(|| "run shot".into());
-                let text = if full.is_file() { format!("{title} · {name}") } else { format!("{title} · {name} (missing)") };
+                let exists = *shot_exists.entry(shot.path.clone()).or_insert_with(|| full.is_file());
+                let text = if exists { format!("{title} · {name}") } else { format!("{title} · {name} (missing)") };
                 if ui
                     .add(
                         egui::Button::new(egui::RichText::new(text).font(mono(11.5)).color(fg()))
@@ -522,13 +563,5 @@ impl HistState {
 }
 
 pub fn elide(p: &egui::Painter, text: &str, font: egui::FontId, max: f32) -> String {
-    let width = |s: &str| p.layout_no_wrap(s.to_string(), font.clone(), fg()).size().x;
-    if width(text) <= max {
-        return text.to_string();
-    }
-    let mut chars: Vec<char> = text.chars().collect();
-    while !chars.is_empty() && width(&format!("{}…", chars.iter().collect::<String>())) > max {
-        chars.pop();
-    }
-    format!("{}…", chars.iter().collect::<String>())
+    crate::draw::ellipsize(p, text, &font, max)
 }

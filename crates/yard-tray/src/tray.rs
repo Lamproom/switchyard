@@ -19,8 +19,10 @@ pub struct Tray {
     open_id: tray_icon::menu::MenuId,
     ack_id: tray_icon::menu::MenuId,
     quit_id: tray_icon::menu::MenuId,
-    /// The state it was drawn for.
+    /// The state and theme the icon was drawn for.
     shown: &'static str,
+    last_theme: bar_anchor::palette::ThemeId,
+    last_tooltip: String,
 }
 
 /// The housing's rim: light, so the dark head reads on a dark taskbar too.
@@ -132,15 +134,30 @@ impl Tray {
                 repaint();
             }));
         }
-        Some(Tray { icon, open_id, ack_id, quit_id, shown: Aggregate::default().class() })
+        Some(Tray {
+            icon,
+            open_id,
+            ack_id,
+            quit_id,
+            shown: Aggregate::default().class(),
+            last_theme: crate::draw::active_palette().id,
+            last_tooltip: "Switchyard".to_string(),
+        })
     }
 
     pub fn update(&mut self, a: &Aggregate) {
-        if self.shown != a.class() {
+        let theme = crate::draw::active_palette().id;
+        let class = a.class();
+        if self.shown != class || self.last_theme != theme {
             let _ = self.icon.set_icon(Some(icon_for(a)));
-            self.shown = a.class();
+            self.shown = class;
+            self.last_theme = theme;
         }
-        let _ = self.icon.set_tooltip(Some(a.tooltip()));
+        let tip = a.tooltip();
+        if self.last_tooltip != tip {
+            let _ = self.icon.set_tooltip(Some(tip.clone()));
+            self.last_tooltip = tip;
+        }
         let _ = (&self.open_id, &self.ack_id, &self.quit_id);
     }
 }

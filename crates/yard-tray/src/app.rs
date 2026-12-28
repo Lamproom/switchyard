@@ -5,6 +5,7 @@ use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, Event as UiEvent, Id, Key, Pos2, Rect, Role, Sense, Stroke, StrokeKind, WidgetInfo,
 };
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use yard_core::grid;
 use yard_core::keys::{self, Act, Ctx, Focus, Guard, Held, MenuKind, Mods, Page};
@@ -21,10 +22,11 @@ const FILTER_W: f32 = 150.0;
 const TILE_H: f32 = 98.0;
 
 pub enum Msg {
+    SnapshotReady,
     Event(Event),
     Connected,
     Disconnected,
-    Reply(Reply),
+    Reply(Box<Reply>),
     Shelf(ShelfData),
     History(yard_core::protocol::HistoryData),
     Inspection(yard_core::inspect::InspectionData),
@@ -121,13 +123,17 @@ struct LogState {
 pub struct App {
     rx: Receiver<Msg>,
     tx: Sender<Msg>,
+    pending_snap: Arc<Mutex<Option<Snapshot>>>,
+    ipc_tx: Sender<(Request, bool)>,
     ctx: egui::Context,
     snap: Option<Snapshot>,
+    snap_rev: u64,
     skew: f64,
     visible: bool,
     shown_at: Instant,
     hide_at: Option<Instant>,
     last_hidden: Option<Instant>,
+    cache_cleared: bool,
     /// Where the window goes: horizontal center, the edge it hangs from, and
     /// which side of that edge.
     place: Option<(f32, f32, Edge)>,
@@ -158,9 +164,11 @@ pub struct App {
     toast: Option<(String, bool, Instant)>,
     log: Option<LogState>,
     shelf: Option<ShelfData>,
+    shelf_rev: u64,
     /// The selected row, by [`ShelfRow::key`].
     shelf_sel: Option<String>,
     shelf_rows: Vec<ShelfRow>,
+    shelf_cache_key: Option<(u64, u64, String, Option<i64>)>,
     hist: crate::hist::HistState,
     history_rev: u64,
     insp: crate::insp::InspState,
@@ -244,13 +252,29 @@ fn drain_presence(rx: Receiver<bool>, mut send: impl FnMut(bool)) {
     }
 }
 
-fn connection(tx: Sender<Msg>, ctx: egui::Context) {
+fn connection(tx: Sender<Msg>, pending_snap: Arc<Mutex<Option<Snapshot>>>, ctx: egui::Context) {
     loop {
         if let Ok(events) = yard_core::protocol::subscribe(SubKind::Board) {
             let _ = tx.send(Msg::Connected);
             ctx.request_repaint();
             for ev in events {
                 match ev {
+                    Ok(Event::Snapshot(s)) => {
+                        let was_empty = match pending_snap.lock() {
+                            Ok(mut g) => {
+                                let empty = g.is_none();
+                                *g = Some(*s);
+                                empty
+                            }
+                            Err(_) => return,
+                        };
+                        if was_empty {
+                            if tx.send(Msg::SnapshotReady).is_err() {
+                                return;
+                            }
+                            ctx.request_repaint();
+                        }
+                    }
                     Ok(e) => {
                         if tx.send(Msg::Event(e)).is_err() {
                             return;
@@ -317,21 +341,41 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         let last_theme = Some(apply_visuals(&ctx));
         let (tx, rx) = channel();
+        let pending_snap: Arc<Mutex<Option<Snapshot>>> = Arc::new(Mutex::new(None));
+        let (ipc_tx, ipc_rx) = channel::<(Request, bool)>();
+        {
+            let tx = tx.clone();
+            let ps = pending_snap.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || connection(tx, ps, ctx));
+        }
         {
             let tx = tx.clone();
             let ctx = ctx.clone();
-            std::thread::spawn(move || connection(tx, ctx));
+            let _ = std::thread::Builder::new().name("yard-tray-ipc".into()).spawn(move || {
+                for (req, report) in ipc_rx {
+                    let r = yard_core::protocol::request(&req).unwrap_or_else(|e| Reply::err(format!("{e:#}")));
+                    if report && !(r.ok && r.message.is_none()) {
+                        let _ = tx.send(Msg::Reply(Box::new(r)));
+                        ctx.request_repaint();
+                    }
+                }
+            });
         }
         App {
             rx,
             tx,
+            pending_snap,
+            ipc_tx,
             ctx,
             snap: None,
+            snap_rev: 0,
             skew: 0.0,
             visible: false,
             shown_at: Instant::now(),
             hide_at: None,
             last_hidden: None,
+            cache_cleared: false,
             place: None,
             win_size: vec2(WIDTH, 200.0),
             anchor: None,
@@ -352,8 +396,10 @@ impl App {
             toast: None,
             log: None,
             shelf: None,
+            shelf_rev: 0,
             shelf_sel: None,
             shelf_rows: vec![],
+            shelf_cache_key: None,
             hist: Default::default(),
             history_rev: u64::MAX,
             insp: Default::default(),
@@ -397,27 +443,51 @@ impl App {
         self.connected
     }
 
+    fn maybe_clear_hidden_cache(&mut self) {
+        if !self.visible
+            && self.hide_at.is_none()
+            && !self.cache_cleared
+            && self.last_hidden.is_some_and(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            self.cache_cleared = true;
+            self.hist.clear_cache();
+            self.insp.clear_cache();
+            self.log = None;
+            self.shelf = None;
+            self.shelf_cache_key = None;
+            self.history_rev = u64::MAX;
+            self.insp_rev = u64::MAX;
+        }
+    }
+
     /// Returns false when there is nobody to send it to.
     fn send(&mut self, req: Request) -> bool {
         if !self.online() {
             return false;
         }
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
-        std::thread::spawn(move || {
-            let r = yard_core::protocol::request(&req).unwrap_or_else(|e| Reply::err(format!("{e:#}")));
-            if !(r.ok && r.message.is_none()) {
-                let _ = tx.send(Msg::Reply(r));
-                ctx.request_repaint();
-            }
-        });
+        let slow = match &req {
+            Request::InspectAct { .. } | Request::InspectRefresh => true,
+            Request::Run { id, .. } | Request::Stop { id, .. } | Request::Ack { id: Some(id), .. } => id.contains('.'),
+            _ => false,
+        };
+        if slow {
+            let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let r = yard_core::protocol::request(&req).unwrap_or_else(|e| Reply::err(format!("{e:#}")));
+                if !(r.ok && r.message.is_none()) {
+                    let _ = tx.send(Msg::Reply(Box::new(r)));
+                    ctx.request_repaint();
+                }
+            });
+        } else {
+            let _ = self.ipc_tx.send((req, true));
+        }
         true
     }
 
     fn send_quiet(&self, req: Request) {
-        std::thread::spawn(move || {
-            let _ = yard_core::protocol::request(&req);
-        });
+        let _ = self.ipc_tx.send((req, false));
     }
 
     fn toast(&mut self, text: impl Into<String>, error: bool) {
@@ -427,6 +497,7 @@ impl App {
     // ------------------------------------------------------------- show/hide
 
     fn toggle(&mut self, anchor: Option<Anchor>) {
+        self.maybe_clear_hidden_cache();
         if self.visible {
             self.hide();
         } else if self.last_hidden.is_some_and(|t| t.elapsed() < Duration::from_millis(350)) {
@@ -437,6 +508,7 @@ impl App {
     }
 
     fn show(&mut self, anchor: Option<Anchor>) {
+        self.cache_cleared = false;
         self.anchor = anchor.clone();
         let ppp = self.ctx.pixels_per_point().max(0.5);
         self.place = match &anchor {
@@ -477,6 +549,12 @@ impl App {
         #[cfg(any(windows, target_os = "macos"))]
         self.outside.opened();
         self.reposition();
+        if self.visible {
+            self.sync_revs();
+        }
+        if self.mode == Mode::Shelf && self.shelf.is_none() {
+            self.fetch_shelf();
+        }
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         if !was {
@@ -520,11 +598,67 @@ impl App {
 
     // ------------------------------------------------------------- data
 
+    fn apply_snapshot(&mut self, s: Snapshot) {
+        self.skew = s.now - now();
+        self.notice = yard_core::protocol::mismatch(s.version, "the board").map(|m| format!("T{}.", &m[1..]));
+        if s.inspection.is_none() && self.mode == Mode::Inspection {
+            self.set_mode(Mode::Grid);
+        }
+        // Other machines' tiles after this one's.
+        self.snap = Some(grid::swarm(s));
+        self.snap_rev = self.snap_rev.wrapping_add(1);
+        // What a finger is holding may have failed, or gone, meanwhile.
+        if self.hold.as_ref().is_some_and(|h| h.row.is_none() && !self.task(&h.id).is_some_and(|v| needs_hold(&v))) {
+            self.let_go();
+        }
+        if self.visible {
+            self.sync_revs();
+        }
+    }
+
+    fn sync_revs(&mut self) {
+        let Some(s) = self.snap.as_ref() else { return };
+        let rev = s.history_rev;
+        let irev = s.inspection.as_ref().map(|i| i.rev);
+        if let Some(irev) = irev {
+            if irev != self.insp_rev && self.mode == Mode::Inspection {
+                self.insp_rev = irev;
+                self.fetch_inspection();
+            }
+        }
+        if rev != self.history_rev && matches!(self.mode, Mode::History | Mode::Strip(_)) {
+            self.history_rev = rev;
+            self.fetch_history();
+        }
+    }
+
+    fn fetch_shelf(&self) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            if let Ok(r) = yard_core::protocol::request(&Request::Shelf) {
+                if let Some(d) = r.shelf {
+                    let _ = tx.send(Msg::Shelf(d));
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn drain_pending_snap(&mut self) {
+        let s = self.pending_snap.lock().ok().and_then(|mut g| g.take());
+        if let Some(s) = s {
+            self.apply_snapshot(s);
+        }
+    }
+
     fn handle(&mut self, m: Msg) {
         match m {
+            Msg::SnapshotReady => self.drain_pending_snap(),
             Msg::Connected => {
                 self.connected = true;
                 self.notice = None;
+                self.maybe_clear_hidden_cache();
                 if self.visible {
                     self.presence.set(true);
                 }
@@ -542,6 +676,8 @@ impl App {
             }
             Msg::Shelf(d) => {
                 self.shelf = Some(d);
+                self.shelf_rev = self.shelf_rev.wrapping_add(1);
+                self.shelf_cache_key = None;
             }
             Msg::History(d) => self.hist.set(d),
             Msg::Inspection(d) => self.insp.set(d),
@@ -567,53 +703,20 @@ impl App {
                     l.scroll_to = Some(l.tail.lines().len().saturating_sub(1));
                 }
             }
-            Msg::Event(ev) => match ev {
-                Event::Snapshot(s) => {
-                    self.skew = s.now - now();
-                    self.notice = yard_core::protocol::mismatch(s.version, "the board").map(|m| format!("T{}.", &m[1..]));
-                    let rev = s.history_rev;
-                    let irev = s.inspection.as_ref().map(|i| i.rev);
-                    if s.inspection.is_none() && self.mode == Mode::Inspection {
-                        self.set_mode(Mode::Grid);
-                    }
-                    // Other machines' tiles after this one's.
-                    self.snap = Some(grid::swarm(*s));
-                    // What a finger is holding may have failed, or gone, meanwhile.
-                    if self.hold.as_ref().is_some_and(|h| h.row.is_none() && !self.task(&h.id).is_some_and(|v| needs_hold(&v))) {
-                        self.let_go();
-                    }
-                    if let Some(irev) = irev {
-                        if irev != self.insp_rev && self.mode == Mode::Inspection {
-                            self.insp_rev = irev;
-                            self.fetch_inspection();
-                        }
-                    }
-                    if rev != self.history_rev && matches!(self.mode, Mode::History | Mode::Strip(_)) {
-                        self.history_rev = rev;
-                        self.fetch_history();
+            Msg::Event(ev) => {
+                self.drain_pending_snap();
+                match ev {
+                    Event::Snapshot(s) => self.apply_snapshot(*s),
+                    Event::Show { anchor } => self.show(anchor),
+                    Event::Hide => self.hide(),
+                    Event::Toggle { anchor } => self.toggle(anchor),
+                    Event::Bar(_) | Event::RhSnapshot { .. } | Event::Undecoded { state: false } => {}
+                    Event::Undecoded { state: true } => {
+                        self.notice = Some("The daemon sent something this board cannot read: restart the board.".into());
                     }
                 }
-                Event::Show { anchor } => self.show(anchor),
-                Event::Hide => self.hide(),
-                Event::Toggle { anchor } => self.toggle(anchor),
-                Event::Bar(_) | Event::RhSnapshot { .. } | Event::Undecoded { state: false } => {}
-                Event::Undecoded { state: true } => {
-                    self.notice = Some("The daemon sent something this board cannot read: restart the board.".into());
-                }
-            },
+            }
         }
-    }
-
-    fn visible_tasks(&self) -> Vec<TaskView> {
-        let Some(s) = self.snap.as_ref() else { return vec![] };
-        let list = if self.filter.is_empty() {
-            let chips = grid::chips(s);
-            let picked = self.picked.clone().unwrap_or_else(|| grid::first_chip(&chips).into_iter().collect());
-            grid::chip_order(s, &chips, &picked)
-        } else {
-            grid::search_order(s, &self.filter)
-        };
-        list.into_iter().cloned().collect()
     }
 
     fn fetch_history(&self) {
@@ -754,16 +857,7 @@ impl App {
             self.shelf_sel = None;
             // Refetch on every open so edited key binds show; the last copy
             // draws until the reply lands.
-            let tx = self.tx.clone();
-            let ctx = self.ctx.clone();
-            std::thread::spawn(move || {
-                if let Ok(r) = yard_core::protocol::request(&Request::Shelf) {
-                    if let Some(d) = r.shelf {
-                        let _ = tx.send(Msg::Shelf(d));
-                        ctx.request_repaint();
-                    }
-                }
-            });
+            self.fetch_shelf();
         } else if kind == TabKind::Tasks {
             self.set_mode(Mode::Grid);
             self.shown_at = Instant::now() - Duration::from_millis(60);
@@ -1290,7 +1384,8 @@ impl App {
             };
             let ctx = Ctx { page: self.page(), focus, line: self.line_switch(), log_ready: self.log_guard.ready(Instant::now()) };
             let act = keys::act(ctx, translate(*key, modifiers.shift), mods, fresh);
-            if std::env::var_os("SWITCHYARD_DEBUG").is_some() {
+            static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *DEBUG.get_or_init(|| std::env::var_os("SWITCHYARD_DEBUG").is_some()) {
                 eprintln!("key {key:?} fresh {fresh} {:?} {:?} -> {act:?}", ctx.page, ctx.focus);
             }
             match (act, focus) {
@@ -1644,15 +1739,11 @@ impl App {
 
     /// The Tasks tab's chips: "All", each `[[tab]]`, then loose tags,
     /// dashed. Shift+click adds one to those picked.
-    fn chips(&mut self, ui: &mut egui::Ui) {
-        if !self.filter.is_empty() {
+    fn chips(&mut self, ui: &mut egui::Ui, chips: &[grid::Chip]) {
+        if !self.filter.is_empty() || chips.is_empty() {
             return;
         }
         let Some(s) = self.snap.as_ref() else { return };
-        let chips = grid::chips(s);
-        if chips.is_empty() {
-            return;
-        }
         let board = || s.tasks.iter().filter(|t| !t.shelf);
         let all = grid::Chip {
             name: "All".into(),
@@ -1661,14 +1752,12 @@ impl App {
             failed: grid::failed(board()),
             ..Default::default()
         };
-        let picked = self.picked.clone().unwrap_or_else(|| grid::first_chip(&chips).into_iter().collect());
+        let picked = self.picked.clone().unwrap_or_else(|| grid::first_chip(chips).into_iter().collect());
         let now = self.now();
-        let tips: Vec<String> =
-            std::iter::once("every task, on every machine".to_string()).chain(chips.iter().map(|c| c.tip(s, now))).collect();
         let mut clicked = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            for ((c, name), tip) in std::iter::once((&all, None)).chain(chips.iter().map(|c| (c, Some(c.name.clone())))).zip(&tips) {
+            for (c, name) in std::iter::once((&all, None)).chain(chips.iter().map(|c| (c, Some(c.name.clone())))) {
                 // A machine out of reach is dimmed, never red.
                 let o = if c.unreachable.is_some() { 0.5 } else { 1.0 };
                 let on = match &name {
@@ -1684,7 +1773,12 @@ impl App {
                 let size = vec2(20.0 + text.size().x + gap(&count) + gap(&bang), 22.0);
                 let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
                 resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, c.spoken()));
-                let resp = resp.on_hover_text(tip);
+                let resp = if resp.hovered() {
+                    let tip = if name.is_none() { "every task, on every machine".to_string() } else { c.tip(s, now) };
+                    resp.on_hover_text(tip)
+                } else {
+                    resp
+                };
                 let p = ui.painter();
                 let stroke = if on || resp.hovered() { accent() } else { border() }.gamma_multiply(o);
                 if on {
@@ -1723,10 +1817,11 @@ impl App {
     }
 
     fn grid(&mut self, ui: &mut egui::Ui, max_h: f32) {
-        if self.picked.is_none() {
-            self.picked = self.snap.as_ref().map(|s| grid::first_chip(&grid::chips(s)).into_iter().collect());
+        let chips = self.snap.as_ref().map(grid::chips).unwrap_or_default();
+        if self.picked.is_none() && self.snap.is_some() {
+            self.picked = Some(grid::first_chip(&chips).into_iter().collect());
         }
-        self.chips(ui);
+        self.chips(ui, &chips);
         let monitors = self.filter.is_empty() && self.picked.as_deref().is_some_and(grid::monitors_picked);
         if monitors {
             self.order.clear();
@@ -1737,104 +1832,137 @@ impl App {
             }
             return;
         }
-        let list = self.visible_tasks();
-        let ids: Vec<String> = list.iter().map(|t| t.id.clone()).collect();
-        // The selection follows its task. A filter always has one, so Enter
-        // runs what is outlined.
-        if self.selected.as_ref().is_none_or(|s| !ids.contains(s)) {
-            self.selected = if self.filter.is_empty() { None } else { ids.first().cloned() };
-        }
-        self.order = ids;
-        self.hints = list.iter().zip(grid::HINTS.chars()).map(|(t, c)| (c, t.id.clone())).collect();
-        if list.is_empty() {
-            let msg = if !self.filter.is_empty() {
-                format!("Nothing matches \"{}\".", self.filter)
-            } else if self.snap.as_ref().is_none_or(|s| s.tasks.is_empty()) {
-                "No tasks yet.\nAdd `scan` paths to your config, or run `yard add` in a repo.".to_string()
-            } else {
-                "No task has this tag.".to_string()
-            };
-            ui.add_space(30.0);
-            ui.vertical_centered(|ui| ui.label(egui::RichText::new(msg).color(dim())));
-            ui.add_space(30.0);
-            return;
-        }
         let now = self.now();
         let pulse = ((now * std::f64::consts::TAU / 1.4).sin() as f32) * 0.5 + 0.5;
         let since_show = self.shown_at.elapsed().as_secs_f32() * 1000.0;
         let (pressed, pointer_down, pointer) =
             ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.latest_pos()));
-        let gap = 8.0;
-        let cols = (((ui.available_width() + gap) / (140.0 + gap)) as usize).clamp(2, 4);
-        self.cols = cols;
-        let rows = list.len().div_ceil(cols) as f32;
         let reveal = std::mem::take(&mut self.reveal);
         // Whether the pointer is still on the tile it pressed.
         let mut on_tile = false;
-        let want = (rows * (TILE_H + 8.0)).min(max_h);
-        egui::ScrollArea::vertical().min_scrolled_height(want).max_height(want).auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let w = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
-            for (row, chunk) in list.chunks(cols).enumerate() {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for (col, v) in chunk.iter().enumerate() {
-                        let i = row * cols + col;
-                        let (rect, resp) = ui.allocate_exact_size(vec2(w, TILE_H), Sense::click());
-                        // Staggered entrance: each tile fades up a beat after the last.
-                        let t = ((since_show - 70.0 - i as f32 * 26.0) / 260.0).clamp(0.0, 1.0);
-                        let e = draw::ease_out(t);
-                        let r = rect.translate(vec2(0.0, (1.0 - e) * 10.0));
-                        let hold = self
-                            .hold
-                            .as_ref()
-                            .filter(|h| h.id == v.id && h.row.is_none())
-                            .map(|h| h.progress(Instant::now()) as f32)
-                            .unwrap_or(0.0);
-                        // A machine out of reach: dimmed, never red.
-                        let far = v.unreachable.is_some();
-                        let look = draw::TileLook {
-                            hover: resp.hovered(),
-                            selected: self.selected.as_ref() == Some(&v.id),
-                            hint: self.hints.get(i).map(|h| h.0),
-                            pulse,
-                            hold,
-                            opacity: if far { e * 0.45 } else { e },
-                            now,
-                        };
-                        let quiet;
-                        let v = if far {
-                            quiet = TaskView { phase: Phase::Idle, overdue: None, ..v.clone() };
-                            &quiet
-                        } else {
-                            v
-                        };
-                        let spoken = yard_core::status::spoken(v, now);
-                        resp.widget_info(|| WidgetInfo::selected(Role::Button, true, look.selected, &spoken));
-                        draw::draw_tile(ui.painter(), r, v, &look);
-                        if reveal && look.selected {
-                            resp.scroll_to_me(None);
-                        }
-                        let mine = self.press.as_ref().is_some_and(|p| p.id == v.id)
-                            || self.hold.as_ref().is_some_and(|h| h.id == v.id && h.key.is_none() && h.row.is_none());
-                        on_tile |= mine && pointer.is_some_and(|p| rect.contains(p));
-                        if resp.secondary_clicked() {
-                            self.open_menu(&v.id);
-                        } else if pressed && resp.is_pointer_button_down_on() {
-                            on_tile = true;
-                            if self.menu.is_some() {
-                                self.menu = None;
-                            } else if needs_hold(v) {
-                                self.start_hold(&v.id, RunArgs::default(), None, None);
-                            } else {
-                                self.press = Some(Press::new(&v.id, Instant::now()));
+        enum GridAction {
+            OpenMenu(String),
+            StartHold(String),
+            Activate(String),
+        }
+        let mut pending_act: Option<GridAction> = None;
+        let empty_msg: Option<String>;
+        {
+            let list: Vec<&TaskView> = match self.snap.as_ref() {
+                None => vec![],
+                Some(s) => {
+                    if self.filter.is_empty() {
+                        let picked = self.picked.clone().unwrap_or_else(|| grid::first_chip(&chips).into_iter().collect());
+                        grid::chip_order(s, &chips, &picked)
+                    } else {
+                        grid::search_order(s, &self.filter)
+                    }
+                }
+            };
+            let ids: Vec<String> = list.iter().map(|t| t.id.clone()).collect();
+            // The selection follows its task. A filter always has one, so Enter
+            // runs what is outlined.
+            if self.selected.as_ref().is_none_or(|s| !ids.contains(s)) {
+                self.selected = if self.filter.is_empty() { None } else { ids.first().cloned() };
+            }
+            self.order = ids;
+            self.hints = list.iter().zip(grid::HINTS.chars()).map(|(t, c)| (c, t.id.clone())).collect();
+            if list.is_empty() {
+                empty_msg = Some(if !self.filter.is_empty() {
+                    format!("Nothing matches \"{}\".", self.filter)
+                } else if self.snap.as_ref().is_none_or(|s| s.tasks.is_empty()) {
+                    "No tasks yet.\nAdd `scan` paths to your config, or run `yard add` in a repo.".to_string()
+                } else {
+                    "No task has this tag.".to_string()
+                });
+            } else {
+                empty_msg = None;
+                let gap = 8.0;
+                let cols = (((ui.available_width() + gap) / (140.0 + gap)) as usize).clamp(2, 4);
+                self.cols = cols;
+                let rows = list.len().div_ceil(cols) as f32;
+                let want = (rows * (TILE_H + 8.0)).min(max_h);
+                egui::ScrollArea::vertical().min_scrolled_height(want).max_height(want).auto_shrink([false, false]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let w = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
+                    for (row, chunk) in list.chunks(cols).enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for (col, v) in chunk.iter().enumerate() {
+                                let i = row * cols + col;
+                                let (rect, resp) = ui.allocate_exact_size(vec2(w, TILE_H), Sense::click());
+                                let selected = self.selected.as_ref() == Some(&v.id);
+                                if reveal && selected {
+                                    resp.scroll_to_me(None);
+                                }
+                                if !ui.clip_rect().intersects(rect) && !resp.secondary_clicked() && !resp.is_pointer_button_down_on() {
+                                    continue;
+                                }
+                                // Staggered entrance only when not filtering.
+                                let e = if self.filter.is_empty() {
+                                    let t = ((since_show - 70.0 - i as f32 * 26.0) / 260.0).clamp(0.0, 1.0);
+                                    draw::ease_out(t)
+                                } else {
+                                    1.0
+                                };
+                                let r = rect.translate(vec2(0.0, (1.0 - e) * 10.0));
+                                let hold = self
+                                    .hold
+                                    .as_ref()
+                                    .filter(|h| h.id == v.id && h.row.is_none())
+                                    .map(|h| h.progress(Instant::now()) as f32)
+                                    .unwrap_or(0.0);
+                                // A machine out of reach: dimmed, never red.
+                                let far = v.unreachable.is_some();
+                                let look = draw::TileLook {
+                                    hover: resp.hovered(),
+                                    selected,
+                                    hint: self.hints.get(i).map(|h| h.0),
+                                    pulse,
+                                    hold,
+                                    opacity: if far { e * 0.45 } else { e },
+                                    now,
+                                };
+                                let quiet;
+                                let v_draw = if far {
+                                    quiet = TaskView { phase: Phase::Idle, overdue: None, ..(*v).clone() };
+                                    &quiet
+                                } else {
+                                    *v
+                                };
+                                resp.widget_info(|| {
+                                    let spoken = yard_core::status::spoken(v_draw, now);
+                                    WidgetInfo::selected(Role::Button, true, look.selected, spoken)
+                                });
+                                draw::draw_tile(ui.painter(), r, v_draw, &look);
+                                let mine = self.press.as_ref().is_some_and(|p| p.id == v_draw.id)
+                                    || self.hold.as_ref().is_some_and(|h| h.id == v_draw.id && h.key.is_none() && h.row.is_none());
+                                on_tile |= mine && pointer.is_some_and(|p| rect.contains(p));
+                                if resp.secondary_clicked() {
+                                    pending_act = Some(GridAction::OpenMenu(v_draw.id.clone()));
+                                } else if pressed && resp.is_pointer_button_down_on() {
+                                    on_tile = true;
+                                    if self.menu.is_some() {
+                                        self.menu = None;
+                                    } else if needs_hold(v_draw) {
+                                        pending_act = Some(GridAction::StartHold(v_draw.id.clone()));
+                                    } else {
+                                        self.press = Some(Press::new(&v_draw.id, Instant::now()));
+                                    }
+                                }
                             }
-                        }
+                        });
+                        ui.add_space(gap);
                     }
                 });
-                ui.add_space(gap);
             }
-        });
+        }
+        if let Some(msg) = empty_msg {
+            ui.add_space(30.0);
+            ui.vertical_centered(|ui| ui.label(egui::RichText::new(msg).color(dim())));
+            ui.add_space(30.0);
+            return;
+        }
         // Releases and long presses are judged after layout, once per frame.
         if self.hold.as_ref().is_some_and(|h| h.key.is_none() && h.row.is_none()) && !(pointer_down && on_tile) {
             self.released_early();
@@ -1843,12 +1971,17 @@ impl App {
             p.moved(on_tile);
             if !pointer_down {
                 if let Some(id) = self.press.take().and_then(Press::release) {
-                    self.activate(&id, None);
+                    pending_act.get_or_insert(GridAction::Activate(id));
                 }
             } else if p.long(Instant::now()) {
-                let id = p.id.clone();
-                self.open_menu(&id);
+                pending_act.get_or_insert(GridAction::OpenMenu(p.id.clone()));
             }
+        }
+        match pending_act {
+            Some(GridAction::OpenMenu(id)) => self.open_menu(&id),
+            Some(GridAction::StartHold(id)) => self.start_hold(&id, RunArgs::default(), None, None),
+            Some(GridAction::Activate(id)) => self.activate(&id, None),
+            None => {}
         }
     }
 
@@ -1871,13 +2004,27 @@ impl App {
         let scroll_to = l.scroll_to.take();
         let scroll_by = std::mem::take(&mut l.scroll_by);
         egui::Frame::new().fill(well()).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-            let want = (l.tail.lines().len() as f32 * 17.0 + 8.0).clamp(160.0, max_h - 70.0);
-            egui::ScrollArea::both().min_scrolled_height(want).max_height(want).auto_shrink([false, false]).show(ui, |ui| {
+            // Keep show_rows stride exact: single-line non-wrapping rows with zero vertical spacing.
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let total_lines = l.tail.lines().len();
+            let row_h = ui.fonts_mut(|f| f.row_height(&mono(11.5))).max(14.0);
+            let want = (total_lines as f32 * row_h + 8.0).clamp(160.0, max_h - 70.0);
+            let mut scroll = egui::ScrollArea::both().min_scrolled_height(want).max_height(want).auto_shrink([false, false]);
+            if let Some(target) = scroll_to {
+                let offset_y = if l.follow {
+                    (total_lines as f32 * row_h - want).max(0.0)
+                } else {
+                    (target.saturating_sub(3) as f32 * row_h).max(0.0)
+                };
+                scroll = scroll.vertical_scroll_offset(offset_y);
+            }
+            scroll.show_rows(ui, row_h, total_lines, |ui, range| {
                 if scroll_by != 0.0 {
                     ui.scroll_with_delta(vec2(0.0, -scroll_by * want));
                 }
                 let block = l.tail.error_block().unwrap_or(0..0);
-                for (i, line) in l.tail.lines().iter().enumerate() {
+                for i in range {
+                    let line = &l.tail.lines()[i];
                     let err = block.contains(&i);
                     let color = if err {
                         err_text()
@@ -1891,13 +2038,10 @@ impl App {
                         dim()
                     };
                     let text = egui::RichText::new(line).font(mono(11.5)).color(color);
-                    let resp = if err {
-                        egui::Frame::new().fill(err_well()).show(ui, |ui| ui.add(line_label(text))).response
+                    if err {
+                        egui::Frame::new().fill(err_well()).show(ui, |ui| ui.add(line_label(text)));
                     } else {
-                        ui.add(line_label(text))
-                    };
-                    if scroll_to == Some(i) {
-                        resp.scroll_to_me(Some(if l.follow { egui::Align::BOTTOM } else { egui::Align::Center }));
+                        ui.add(line_label(text));
                     }
                 }
             });
@@ -1955,47 +2099,97 @@ impl App {
     }
 
     fn shelf_view(&mut self, ui: &mut egui::Ui, max_h: f32) {
-        let mut rows = vec![];
         let now = self.now();
-        let q = self.filter.clone();
-        let shelved: Vec<&TaskView> = self.snap.iter().flat_map(|s| &s.tasks).filter(|t| t.shelf || t.stale).collect();
-        let task_hay = |t: &&TaskView| format!("{} {}", t.label, t.description);
-        // One floor for every section, so an exact hit in one hides the
-        // scattered matches in all of them.
-        let min =
-            floor(shelved.iter().map(task_hay).chain(self.shelf.iter().flat_map(|d| d.tools.iter().chain(&d.binds)).map(shelf_hay)), &q);
-        let tasks = rank(&shelved, &q, min, task_hay);
-        if !tasks.is_empty() {
-            rows.push(ShelfRow::Section("TASKS".into()));
-            rows.extend(tasks.into_iter().map(|t| ShelfRow::Task(t.id.clone(), t.label.clone(), yard_core::status::status_line(t, now))));
-        }
-        match &self.shelf {
-            None => rows.push(ShelfRow::Section("loading tools…".into())),
-            Some(d) => {
-                let tools = ranked(&d.tools, &q, min);
-                if !tools.is_empty() {
-                    rows.push(ShelfRow::Section("TOOLS".into()));
-                    rows.extend(tools.into_iter().map(|t| ShelfRow::Tool(t.name.clone(), t.desc.clone())));
+        let any_active_shelved = self.snap.iter().flat_map(|s| &s.tasks).any(|t| (t.shelf || t.stale) && t.phase.active());
+        let any_shelved = self.snap.iter().flat_map(|s| &s.tasks).any(|t| t.shelf || t.stale);
+        let active_sec = if any_active_shelved {
+            Some(now.floor() as i64)
+        } else if any_shelved {
+            Some((now / 60.0).floor() as i64)
+        } else {
+            None
+        };
+        let cache_hit = self
+            .shelf_cache_key
+            .as_ref()
+            .is_some_and(|(sr, shr, q, sec)| *sr == self.snap_rev && *shr == self.shelf_rev && q == &self.filter && *sec == active_sec);
+        if !cache_hit {
+            let mut rows = vec![];
+            let q = self.filter.as_str();
+            const SHELF_CAP: usize = 150;
+            let shelved: Vec<&TaskView> = self.snap.iter().flat_map(|s| &s.tasks).filter(|t| t.shelf || t.stale).collect();
+            let task_hay = |t: &&TaskView| format!("{} {}", t.label, t.description);
+            // One floor for every section, so an exact hit in one hides the
+            // scattered matches in all of them.
+            let min =
+                floor(shelved.iter().map(task_hay).chain(self.shelf.iter().flat_map(|d| d.tools.iter().chain(&d.binds)).map(shelf_hay)), q);
+            let tasks = rank(&shelved, q, min, task_hay);
+            let empty_q = q.trim().is_empty();
+            let tasks_cap = if empty_q { SHELF_CAP / 3 } else { SHELF_CAP };
+            let mut emitted = 0usize;
+            let mut hidden = 0usize;
+            if !tasks.is_empty() {
+                let total_t = tasks.len();
+                let take_t = total_t.min(tasks_cap).min(SHELF_CAP - emitted);
+                if take_t > 0 {
+                    rows.push(ShelfRow::Section("TASKS".into()));
+                    for t in tasks.into_iter().take(take_t) {
+                        rows.push(ShelfRow::Task(t.id.clone(), t.label.clone(), yard_core::status::status_line(t, now)));
+                        emitted += 1;
+                    }
                 }
-                let binds = ranked(&d.binds, &q, min);
-                if !binds.is_empty() {
-                    rows.push(ShelfRow::Section("KEY BINDS".into()));
-                    rows.extend(binds.into_iter().map(|t| ShelfRow::Bind(t.name.clone(), t.desc.clone())));
-                }
-                if rows.is_empty() {
-                    rows.push(ShelfRow::Section("The Shelf is empty. Tools come from [[shelf.tool]] in the config.".into()));
+                hidden += total_t.saturating_sub(take_t);
+            }
+            match &self.shelf {
+                None => rows.push(ShelfRow::Section("loading tools…".into())),
+                Some(d) => {
+                    let tools = ranked(&d.tools, q, min);
+                    let binds = ranked(&d.binds, q, min);
+                    let reserve_binds = if empty_q { binds.len().min(30) } else { 0 };
+                    if !tools.is_empty() {
+                        let total_tools = tools.len();
+                        let room = SHELF_CAP.saturating_sub(emitted).saturating_sub(reserve_binds);
+                        let take_tools = total_tools.min(room);
+                        if take_tools > 0 {
+                            rows.push(ShelfRow::Section("TOOLS".into()));
+                            for t in tools.into_iter().take(take_tools) {
+                                rows.push(ShelfRow::Tool(t.name.clone(), t.desc.clone()));
+                                emitted += 1;
+                            }
+                        }
+                        hidden += total_tools.saturating_sub(take_tools);
+                    }
+                    if !binds.is_empty() {
+                        let total_binds = binds.len();
+                        let take_binds = total_binds.min(SHELF_CAP.saturating_sub(emitted));
+                        if take_binds > 0 {
+                            rows.push(ShelfRow::Section("KEY BINDS".into()));
+                            for t in binds.into_iter().take(take_binds) {
+                                rows.push(ShelfRow::Bind(t.name.clone(), t.desc.clone()));
+                            }
+                        }
+                        hidden += total_binds.saturating_sub(take_binds);
+                    }
+                    if rows.is_empty() {
+                        rows.push(ShelfRow::Section("The Shelf is empty. Tools come from [[shelf.tool]] in the config.".into()));
+                    }
                 }
             }
+            if hidden > 0 {
+                rows.push(ShelfRow::Section(format!("… and {hidden} more; type to filter")));
+            }
+            self.shelf_rows = rows;
+            self.shelf_cache_key = Some((self.snap_rev, self.shelf_rev, self.filter.clone(), active_sec));
         }
         // The same row as before, else the first real one.
-        if self.shelf_sel.as_ref().is_none_or(|k| !rows.iter().any(|r| r.key().as_ref() == Some(k))) {
-            self.shelf_sel = rows.iter().find_map(ShelfRow::key);
+        if self.shelf_sel.as_ref().is_none_or(|k| !self.shelf_rows.iter().any(|r| r.key().as_ref() == Some(k))) {
+            self.shelf_sel = self.shelf_rows.iter().find_map(ShelfRow::key);
         }
         let reveal = std::mem::take(&mut self.reveal);
         let mut activate = None;
-        let want = (rows.len() as f32 * 24.0 + 8.0).clamp(120.0, max_h);
+        let want = (self.shelf_rows.len() as f32 * 24.0 + 8.0).clamp(120.0, max_h);
         egui::ScrollArea::vertical().min_scrolled_height(want).max_height(want).auto_shrink([false, false]).show(ui, |ui| {
-            for (i, r) in rows.iter().enumerate() {
+            for (i, r) in self.shelf_rows.iter().enumerate() {
                 match r {
                     ShelfRow::Section(t) => {
                         ui.add_space(6.0);
@@ -2004,10 +2198,13 @@ impl App {
                     ShelfRow::Task(_, name, desc) | ShelfRow::Tool(name, desc) | ShelfRow::Bind(name, desc) => {
                         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
                         let selected = r.key() == self.shelf_sel;
-                        resp.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, format!("{name}, {desc}")));
                         if selected && reveal {
                             resp.scroll_to_me(None);
                         }
+                        if !ui.clip_rect().intersects(rect) && !resp.clicked() {
+                            continue;
+                        }
+                        resp.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, format!("{name}, {desc}")));
                         if selected || resp.hovered() {
                             ui.painter().rect_filled(rect, CornerRadius::same(6), tile_hover());
                         }
@@ -2032,7 +2229,6 @@ impl App {
                 }
             }
         });
-        self.shelf_rows = rows;
         if let Some(i) = activate {
             self.shelf_sel = self.shelf_rows[i].key();
             self.shelf_activate(i, false);
@@ -2213,7 +2409,7 @@ impl App {
 
 /// A log line, which the mouse can select text in.
 fn line_label(text: egui::RichText) -> egui::Label {
-    egui::Label::new(text).selectable(true)
+    egui::Label::new(text).selectable(true).extend()
 }
 
 impl eframe::App for App {
@@ -2237,7 +2433,7 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let cur_theme = draw::active_palette().id;
+        let cur_theme = draw::begin_frame().id;
         if self.last_theme != Some(cur_theme) {
             self.last_theme = Some(apply_visuals(ctx));
             ctx.request_repaint();
@@ -2290,6 +2486,7 @@ impl eframe::App for App {
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
         }
+        self.maybe_clear_hidden_cache();
         if self.visible {
             let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
             if !focused && self.focused {
@@ -2314,7 +2511,13 @@ impl eframe::App for App {
                 || self.hold.is_some()
                 || self.insp.holding()
                 || self.press.is_some()
-                || self.snap.as_ref().is_some_and(|s| s.tasks.iter().any(|t| matches!(t.phase, Phase::Building | Phase::Waiting)));
+                || (self.mode == Mode::Grid
+                    && !self.order.is_empty()
+                    && self.snap.as_ref().is_some_and(|s| {
+                        self.order
+                            .iter()
+                            .any(|id| s.tasks.iter().any(|t| t.id == *id && matches!(t.phase, Phase::Building | Phase::Waiting)))
+                    }));
             let watching = self.show_now_is_tray() && !self.was_focused;
             ctx.request_repaint_after(Duration::from_millis(match (busy, watching) {
                 (true, _) => 16,
@@ -2330,6 +2533,11 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if !self.visible && self.hide_at.is_none() {
+            self.key_events.clear();
+            return;
+        }
+        draw::begin_frame();
         let ctx = ui.ctx().clone();
         let mut events = std::mem::take(&mut self.key_events);
         events.extend(ctx.input(|i| i.events.iter().filter(|e| matches!(e, UiEvent::Text(_))).cloned().collect::<Vec<_>>()));
