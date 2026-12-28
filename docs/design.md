@@ -1455,8 +1455,14 @@ awake hub when one goes down.
 `yard serve` runs beside `yard daemon` as a normal local socket client (systemd
 user unit `packaging/switchyard-serve.service`). Every request is `GET`-only
 (other methods return `405`) and requires `Authorization: Bearer <token>` from
-`~/.config/switchyard/phone.token` (mode `0600`, re-read per request, compared
-in constant time).
+`~/.config/switchyard/phone.token` (mode `0600`, opened per request so rotation,
+deletion, and `chmod 000` revoke immediately, with a metadata-keyed content
+cache, compared in constant time). Connections support HTTP/1.1 keep-alive (idle
+or malformed/unauthenticated clients close promptly; `400`/`401`/`405` never
+keep alive), `/v1/screen` and `/v1/glance` return `ETag` and honor
+`If-None-Match` with `304 Not Modified`, and `/v1/screen`, `/v1/glance`,
+`/v1/history`, `/v1/inspection`, and `/v1/log/*` compress responses >= 512 bytes
+when the client sends `Accept-Encoding: gzip`.
 
 | Route | Purpose |
 |---|---|
@@ -2032,6 +2038,8 @@ reply line, except `subscribe` and `follow`, which keep the connection open
 and stream events.
 
 ```json
+{"cmd":"ping"}
+{"cmd":"status"}
 {"cmd":"run","id":"hollowdeep","params":{"seed":"7731904"},"variant":null}
 {"cmd":"run_at","id":"hollowdeep","at":1795500000,"params":{}}
 {"cmd":"run","id":"storefront-deploy","confirm":"storefront-deploy"}
@@ -2054,6 +2062,8 @@ and stream events.
 
 Every reply and every snapshot carries `version`, the protocol the daemon
 speaks (`yard_core::protocol::VERSION`; a daemon from before it counts as 0).
+`status` returns only `aggregate` (used by the bar module instead of requesting
+a full snapshot).
 The CLI says on stderr, `yard doctor` fails and a board's banner says which of
 the two to restart when it is not the client's own. Fields either side does not
 know are ignored and missing ones take their default, a state it does not know
