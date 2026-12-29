@@ -584,6 +584,23 @@ pub struct Bar {
     pub detail: String,
 }
 
+/// Which item on the tracks timeline is under the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackTarget {
+    Bar(usize, usize),
+    Down(usize, usize),
+    Stranded(usize),
+}
+
+/// A hit on the tracks timeline: what was hit, its task id (if clickable),
+/// and its hover detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackHit {
+    pub target: TrackTarget,
+    pub task_id: Option<String>,
+    pub detail: String,
+}
+
 impl Plan {
     /// Each track's top (from the top of the tracks) and height, then the
     /// waiting row's top.
@@ -613,32 +630,47 @@ impl Plan {
     }
 
     /// What is under the pointer at `t` seconds from now and `y` from the top
-    /// of the tracks: a bar (or a waiting job) as its task and detail, or a
-    /// down stretch as its note. `slack` is how many seconds a pixel or two
-    /// comes to, so a short bar can still be hit.
-    pub fn track_hit(&self, t: f64, y: f64, slack: f64) -> Option<(Option<String>, String)> {
+    /// of the tracks: a bar (or a waiting job) with its target, task id and
+    /// detail, or a down stretch with its note. `slack` is how many seconds a
+    /// pixel or two comes to, so a short bar can still be hit.
+    pub fn track_hit_at(&self, t: f64, y: f64, slack: f64) -> Option<TrackHit> {
         let mut top = 0.0;
-        for tr in &self.tracks {
+        for (ti, tr) in self.tracks.iter().enumerate() {
             let h = tr.lines.max(1) as f64 * TRACK_LINE_H + 2.0 * TRACK_PAD;
             if y >= top && y < top + h {
                 let line = (((y - top - TRACK_PAD) / TRACK_LINE_H).floor().max(0.0) as usize).min(tr.lines.max(1) - 1);
                 let bar = tr
                     .bars
                     .iter()
-                    .filter(|b| b.line == line && t >= b.row.start - slack && t <= b.row.end + slack)
-                    .min_by(|a, b| dist(a, t).total_cmp(&dist(b, t)));
-                if let Some(b) = bar {
-                    return Some((Some(b.row.id.clone()), b.detail.clone()));
+                    .enumerate()
+                    .filter(|(_, b)| b.line == line && t >= b.row.start - slack && t <= b.row.end + slack)
+                    .min_by(|(_, a), (_, b)| dist(a, t).total_cmp(&dist(b, t)));
+                if let Some((bi, b)) = bar {
+                    return Some(TrackHit { target: TrackTarget::Bar(ti, bi), task_id: Some(b.row.id.clone()), detail: b.detail.clone() });
                 }
-                if tr.downs.iter().any(|d| t >= d.0 && t <= d.1) {
-                    return Some((None, tr.down_note.clone()));
+                if let Some((di, _)) = tr.downs.iter().enumerate().find(|(_, d)| t >= d.0 && t <= d.1) {
+                    return Some(TrackHit { target: TrackTarget::Down(ti, di), task_id: None, detail: tr.down_note.clone() });
                 }
                 return None;
             }
             top += h + TRACK_GAP;
         }
         let i = ((y - top) / WAIT_ROW_H).floor();
-        (i >= 0.0).then(|| self.stranded.get(i as usize)).flatten().map(|s| (Some(s.id.clone()), s.detail.clone()))
+        if i >= 0.0 {
+            let si = i as usize;
+            if let Some(s) = self.stranded.get(si) {
+                return Some(TrackHit { target: TrackTarget::Stranded(si), task_id: Some(s.id.clone()), detail: s.detail.clone() });
+            }
+        }
+        None
+    }
+
+    /// What is under the pointer at `t` seconds from now and `y` from the top
+    /// of the tracks: a bar (or a waiting job) as its task and detail, or a
+    /// down stretch as its note. `slack` is how many seconds a pixel or two
+    /// comes to, so a short bar can still be hit.
+    pub fn track_hit(&self, t: f64, y: f64, slack: f64) -> Option<(Option<String>, String)> {
+        self.track_hit_at(t, y, slack).map(|h| (h.task_id, h.detail))
     }
 }
 
@@ -1257,9 +1289,17 @@ mod tests {
         // stretch, and the waiting row.
         let (layout, wait_top) = p.track_layout();
         let (top, _) = layout[0];
-        let hit = p.track_hit(-2000.0, p.line_mid(top, 1), 5.0).unwrap();
-        assert_eq!(hit.0.as_deref(), Some("exec.od"));
+        let hit_bar = p.track_hit_at(-2000.0, p.line_mid(top, 1), 5.0).unwrap();
+        assert_eq!(hit_bar.task_id.as_deref(), Some("exec.od"));
+        assert!(matches!(hit_bar.target, TrackTarget::Bar(0, _)));
         let (rtop, _) = layout[1];
+        let hit_down = p.track_hit_at(-60.0, p.line_mid(rtop, 0), 5.0).unwrap();
+        assert_eq!(hit_down.target, TrackTarget::Down(1, 0));
+        assert!(hit_down.task_id.is_none() && hit_down.detail.starts_with("rime down: no_grant"));
+        let hit_wait = p.track_hit_at(-10.0, wait_top + 2.0, 5.0).unwrap();
+        assert_eq!(hit_wait.target, TrackTarget::Stranded(0));
+        assert_eq!(hit_wait.task_id.as_deref(), Some("ia"));
+        assert_eq!(p.track_hit(-2000.0, p.line_mid(top, 1), 5.0).unwrap().0.as_deref(), Some("exec.od"));
         assert!(p.track_hit(-60.0, p.line_mid(rtop, 0), 5.0).unwrap().1.starts_with("rime down: no_grant"));
         assert_eq!(p.track_hit(-10.0, wait_top + 2.0, 5.0).unwrap().0.as_deref(), Some("ia"));
         assert_eq!(p.tracks_height(), wait_top + WAIT_ROW_H);

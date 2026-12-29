@@ -42,6 +42,15 @@ levelbar.meter.car-bar trough, levelbar.meter.car-bar block { min-height: 3px; }
 .coupler { background: @ba_border; min-height: 2px; min-width: 10px; }
 .line-stats, .line-legend { font-size: 11.5px; }
 .line-notice { color: @ba_stop; font-size: 11.5px; }
+.bar-tip {
+  background: @ba_menu;
+  color: @ba_fg;
+  border: 1px solid @ba_border;
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 11px;
+  box-shadow: 0 4px 12px alpha(@ba_ink, 0.55);
+}
 
 /* With places: a depot per place and here, and a platform below for a job
    no place can take now. */
@@ -269,6 +278,7 @@ window.drawer.scale-comfort .job-what,
 window.drawer.scale-comfort .hist-fact .b,
 window.drawer.scale-comfort button.hist-shot .b { font-size: 14.5px; }
 window.drawer.scale-comfort .depot-word,
+window.drawer.scale-comfort .bar-tip,
 window.drawer.scale-comfort .job-from,
 window.drawer.scale-comfort .depot-more,
 window.drawer.scale-comfort .depot-why2,
@@ -299,6 +309,7 @@ window.drawer.scale-large .job-what,
 window.drawer.scale-large .hist-fact .b,
 window.drawer.scale-large button.hist-shot .b { font-size: 15.5px; }
 window.drawer.scale-large .depot-word,
+window.drawer.scale-large .bar-tip,
 window.drawer.scale-large .job-from,
 window.drawer.scale-large .depot-more,
 window.drawer.scale-large .depot-why2,

@@ -294,10 +294,11 @@ fn timeline(ui: &mut egui::Ui, plan: &Plan) -> Option<String> {
         (i >= 0.0).then(|| plan.rows.get(i as usize)).flatten()
     });
     let id = hovered.map(|r| r.id.clone());
-    let resp = match hovered {
-        Some(r) => resp.on_hover_text(row_detail(r)),
-        None => resp,
-    };
+    if let Some(r) = hovered {
+        egui::Tooltip::for_widget(&resp).at_pointer().show(|ui| {
+            ui.label(row_detail(r));
+        });
+    }
     if resp.clicked() {
         return id;
     }

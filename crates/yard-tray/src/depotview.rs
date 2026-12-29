@@ -5,7 +5,7 @@
 
 use crate::draw::{self, border, caution, dim, fg, frost, go, idle, ink, mono, stop, tile, well};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Painter, Rect, Sense, Shape, Stroke, StrokeKind};
-use yard_core::line::{Bar, Depot, Lamp, Plan, RowKind, Track, WAIT_ROW_H};
+use yard_core::line::{Bar, Depot, Lamp, Plan, RowKind, Track, TrackTarget, WAIT_ROW_H};
 use yard_core::model::clock;
 
 /// Depots side by side before they wrap.
@@ -240,8 +240,16 @@ pub fn tracks(ui: &mut egui::Ui, plan: &Plan) -> Option<String> {
     }
     let right = rect.right() - RIGHT_PAD + 4.0;
     let (layout, wait_top) = plan.track_layout();
-    for (tr, (tt, th)) in plan.tracks.iter().zip(layout) {
-        track(&p, plan, &x, a, tr, top + tt as f32, th as f32, rect.left(), right);
+    let hit = resp.hover_pos().and_then(|pos| {
+        if pos.x < rect.left() + LABEL_W - 2.0 {
+            return None;
+        }
+        let t = a + ((pos.x - rect.left() - LABEL_W) / plot) as f64 * (b - a);
+        plan.track_hit_at(t, (pos.y - top) as f64, 3.0 * (b - a) / plot as f64)
+    });
+    let hovered = hit.as_ref().map(|h| h.target);
+    for (ti, (tr, (tt, th))) in plan.tracks.iter().zip(layout).enumerate() {
+        track(&p, plan, &x, a, ti, tr, top + tt as f32, th as f32, rect.left(), right, hovered);
     }
     for (i, s) in plan.stranded.iter().enumerate() {
         let mid = top + wait_top as f32 + i as f32 * WAIT_ROW_H as f32 + WAIT_ROW_H as f32 / 2.0;
@@ -260,20 +268,13 @@ pub fn tracks(ui: &mut egui::Ui, plan: &Plan) -> Option<String> {
             .color(dim()),
     );
 
-    let hit = resp.hover_pos().and_then(|pos| {
-        if pos.x < rect.left() + LABEL_W - 2.0 {
-            return None;
-        }
-        let t = a + ((pos.x - rect.left() - LABEL_W) / plot) as f64 * (b - a);
-        plan.track_hit(t, (pos.y - top) as f64, 3.0 * (b - a) / plot as f64)
-    });
-    let id = hit.as_ref().and_then(|h| h.0.clone());
-    let resp = match &hit {
-        Some(h) => resp.on_hover_text(&h.1),
-        None => resp,
-    };
+    if let Some(h) = &hit {
+        egui::Tooltip::for_widget(&resp).at_pointer().show(|ui| {
+            ui.label(&h.detail);
+        });
+    }
     if resp.clicked() {
-        return id;
+        return hit.and_then(|h| h.task_id);
     }
     None
 }
@@ -288,7 +289,19 @@ fn inside(p: &Painter, x: &impl Fn(f64) -> f32, b: &Bar) -> Option<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn track(p: &Painter, plan: &Plan, x: &impl Fn(f64) -> f32, a: f64, tr: &Track, top: f32, h: f32, left: f32, right: f32) {
+fn track(
+    p: &Painter,
+    plan: &Plan,
+    x: &impl Fn(f64) -> f32,
+    a: f64,
+    ti: usize,
+    tr: &Track,
+    top: f32,
+    h: f32,
+    left: f32,
+    right: f32,
+    hovered: Option<TrackTarget>,
+) {
     let bed = Rect::from_min_max(pos2(left + LABEL_W - 2.0, top), pos2(right, top + h));
     p.rect_filled(bed, CornerRadius::same(5), well().gamma_multiply(0.55));
     p.circle_filled(pos2(left + 7.0, top + 10.5), 3.6, lamp_color(tr.lamp));
@@ -299,7 +312,8 @@ fn track(p: &Painter, plan: &Plan, x: &impl Fn(f64) -> f32, a: f64, tr: &Track, 
     for d in &tr.downs {
         hatch(p, Rect::from_min_max(pos2(x(d.0), top + 3.0), pos2(x(d.1), top + h - 3.0)), stop(), 5.0);
     }
-    for b in &tr.bars {
+    for (bi, b) in tr.bars.iter().enumerate() {
+        let is_hovered = hovered == Some(TrackTarget::Bar(ti, bi));
         let mid = plan.line_mid(top as f64, b.line) as f32;
         let (r0, r1) = (x(b.row.start), x(b.row.end).max(x(b.row.start) + 2.0));
         let bar = |x0: f32, x1: f32| Rect::from_min_max(pos2(x0, mid - 5.5), pos2(x1.max(x0 + 2.0), mid + 5.5));
@@ -318,7 +332,16 @@ fn track(p: &Painter, plan: &Plan, x: &impl Fn(f64) -> f32, a: f64, tr: &Track, 
                 p.rect_filled(bar(r0, x(0.0)), CornerRadius::same(2), caution());
                 dashed(p, bar(x(0.0), r1), caution());
             }
+            RowKind::Next if is_hovered => {
+                let br = bar(r0, r1);
+                p.rect_filled(br, CornerRadius::same(2), frost().gamma_multiply(0.25));
+                p.rect_stroke(br, CornerRadius::same(2), Stroke::new(1.5, frost()), StrokeKind::Inside);
+            }
             RowKind::Next => dashed(p, bar(r0, r1), frost()),
+        }
+        if is_hovered && b.row.kind != RowKind::Next {
+            let br = bar(r0, r1).expand(0.5);
+            p.rect_stroke(br, CornerRadius::same(2), Stroke::new(1.5, draw::bright().gamma_multiply(0.9)), StrokeKind::Outside);
         }
         let clipped = b.row.start < a;
         if clipped {

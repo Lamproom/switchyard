@@ -13,7 +13,7 @@ use gtk::cairo;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use yard_core::line::{self, Car, Plan, Row, RowKind};
+use yard_core::line::{self, Car, Plan, Row, RowKind, TrackTarget};
 use yard_core::model::{clock, Snapshot};
 use yard_core::size::human;
 
@@ -38,7 +38,8 @@ struct CarW {
 }
 
 pub struct LineView {
-    pub root: gtk::Box,
+    pub root: gtk::Overlay,
+    strip: gtk::Box,
     lamp: gtk::Label,
     label: gtk::Label,
     gauge: gtk::LevelBar,
@@ -58,6 +59,10 @@ pub struct LineView {
     timeline: gtk::Box,
     stats: gtk::Label,
     chart: gtk::DrawingArea,
+    hover_tip: gtk::Label,
+    hover_pos: Rc<Cell<Option<(f64, f64)>>>,
+    hover_target: Rc<Cell<Option<TrackTarget>>>,
+    hover_anchor: Rc<Cell<Option<(f64, f64, f64)>>>,
     plan: Rc<RefCell<Plan>>,
     detail: Cell<bool>,
     /// Nothing on the line: the train has no cars to show.
@@ -76,10 +81,9 @@ pub struct LineView {
 
 impl LineView {
     pub fn new() -> Rc<LineView> {
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        root.add_css_class("strip");
-        root.add_css_class("mainline");
-        root.set_visible(false);
+        let strip = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        strip.add_css_class("strip");
+        strip.add_css_class("mainline");
 
         let head = gtk::Box::new(gtk::Orientation::Horizontal, 9);
         let lamp = gtk::Label::new(Some("●"));
@@ -125,8 +129,16 @@ impl LineView {
         stats.add_css_class("line-stats");
         let chart = gtk::DrawingArea::new();
         chart.set_hexpand(true);
-        chart.set_has_tooltip(true);
-        chart.set_cursor_from_name(Some("pointer"));
+        let hover_tip = widgets::label("", &["bar-tip"]);
+        hover_tip.set_can_target(false);
+        hover_tip.set_focusable(false);
+        hover_tip.set_visible(false);
+        hover_tip.set_halign(gtk::Align::Start);
+        hover_tip.set_valign(gtk::Align::Start);
+        hover_tip.set_xalign(0.0);
+        hover_tip.set_wrap(true);
+        hover_tip.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        hover_tip.set_max_width_chars(56);
         let legend = widgets::label(&rows_legend(), &["dim", "line-legend"]);
         let notice = widgets::label("", &["line-notice"]);
         notice.set_wrap(true);
@@ -137,16 +149,24 @@ impl LineView {
         timeline.append(&legend);
         timeline.set_visible(false);
 
-        root.append(&head);
+        strip.append(&head);
         let on_open: OpenFn = Rc::new(RefCell::new(None));
         let depots = crate::depotview::Depots::new(on_open.clone());
         depots.root.set_visible(false);
-        root.append(&cars_scroll);
-        root.append(&depots.root);
-        root.append(&timeline);
+        strip.append(&cars_scroll);
+        strip.append(&depots.root);
+        strip.append(&timeline);
+
+        let root = gtk::Overlay::new();
+        root.set_visible(false);
+        root.set_child(Some(&strip));
+        root.add_overlay(&hover_tip);
+        root.set_measure_overlay(&hover_tip, false);
+        root.set_clip_overlay(&hover_tip, false);
 
         let v = Rc::new(LineView {
             root,
+            strip,
             lamp,
             label: title,
             gauge,
@@ -165,6 +185,10 @@ impl LineView {
             timeline,
             stats,
             chart,
+            hover_tip,
+            hover_pos: Rc::new(Cell::new(None)),
+            hover_target: Rc::new(Cell::new(None)),
+            hover_anchor: Rc::new(Cell::new(None)),
             plan: Rc::new(RefCell::new(Plan::default())),
             detail: Cell::new(false),
             idle: Cell::new(false),
@@ -195,26 +219,65 @@ impl LineView {
             }
         });
         let plan = self.plan.clone();
+        let hover_target = self.hover_target.clone();
         self.chart.set_draw_func(move |area, cr, w, h| {
             let ink = Ink::of(area);
             let p = plan.borrow();
             if p.tracks.is_empty() {
                 draw_chart(&p, cr, w as f64, h as f64, &ink)
             } else {
-                crate::depotview::draw(&p, cr, w as f64, &ink)
+                crate::depotview::draw(&p, cr, w as f64, hover_target.get(), &ink)
             }
         });
-        let plan = self.plan.clone();
-        self.chart.connect_query_tooltip(move |chart, x, y, _, tip| {
-            let p = plan.borrow();
-            let text = if p.tracks.is_empty() {
-                row_at(&p, y as f64).map(row_detail)
+        let motion = gtk::EventControllerMotion::new();
+        let w = Rc::downgrade(self);
+        motion.connect_enter(move |_, x, y| {
+            if let Some(v) = w.upgrade() {
+                v.hover_pos.set(Some((x, y)));
+                v.update_hover();
+            }
+        });
+        let w = Rc::downgrade(self);
+        motion.connect_motion(move |_, x, y| {
+            if let Some(v) = w.upgrade() {
+                v.hover_pos.set(Some((x, y)));
+                v.update_hover();
+            }
+        });
+        let w = Rc::downgrade(self);
+        motion.connect_leave(move |_| {
+            if let Some(v) = w.upgrade() {
+                v.clear_hover();
+            }
+        });
+        self.chart.add_controller(motion);
+        let tip = self.hover_tip.clone();
+        let chart = self.chart.clone();
+        let anchor = self.hover_anchor.clone();
+        self.root.connect_get_child_position(move |overlay, widget| {
+            if widget != &tip {
+                return None;
+            }
+            let (cx, bar_top, bar_bot) = anchor.get()?;
+            let pt_top = chart.compute_point(overlay, &gtk::graphene::Point::new(cx as f32, bar_top as f32))?;
+            let pt_bot = chart.compute_point(overlay, &gtk::graphene::Point::new(cx as f32, bar_bot as f32))?;
+            let ov_w = overlay.width();
+            let ov_h = overlay.height();
+            let (min_w, nat_w, _, _) = tip.measure(gtk::Orientation::Horizontal, -1);
+            let tip_w = nat_w.min((ov_w - 8).max(min_w)).max(min_w).max(1);
+            let (min_h, nat_h, _, _) = tip.measure(gtk::Orientation::Vertical, tip_w);
+            let tip_h = nat_h.max(min_h).max(1);
+            let tx = (pt_top.x().round() as i32 - tip_w / 2).clamp(4, (ov_w - tip_w - 4).max(4));
+            let above = pt_top.y().round() as i32 - tip_h - 8;
+            let below = pt_bot.y().round() as i32 + 8;
+            let ty = if above >= 2 {
+                above
+            } else if below + tip_h <= ov_h - 2 {
+                below
             } else {
-                crate::depotview::hit(&p, chart.width() as f64, x as f64, y as f64).map(|h| h.1)
+                above.max(2)
             };
-            let Some(text) = text else { return false };
-            tip.set_text(Some(&text));
-            true
+            Some(gtk::gdk::Rectangle::new(tx, ty, tip_w, tip_h))
         });
         let click = gtk::GestureClick::new();
         let plan = self.plan.clone();
@@ -225,7 +288,7 @@ impl LineView {
                 row_at(&p, y).map(|r| r.id.clone())
             } else {
                 let w = g.widget().map(|w| w.width() as f64).unwrap_or(0.0);
-                crate::depotview::hit(&p, w, x, y).and_then(|h| h.0)
+                crate::depotview::hit_at(&p, w, x, y).and_then(|h| h.task_id)
             };
             drop(p);
             if let (Some(id), Some(f)) = (id, open.borrow().as_ref()) {
@@ -233,6 +296,63 @@ impl LineView {
             }
         });
         self.chart.add_controller(click);
+    }
+
+    fn update_hover(&self) {
+        let Some((x, y)) = self.hover_pos.get() else {
+            self.hide_hover();
+            return;
+        };
+        let p = self.plan.borrow();
+        let hit = if p.tracks.is_empty() {
+            row_at(&p, y).map(|r| {
+                let row_idx = ((y - AXIS_H) / ROW_H).floor();
+                let top = AXIS_H + row_idx * ROW_H;
+                (None, true, row_detail(r), (x, top, top + ROW_H))
+            })
+        } else {
+            crate::depotview::hit_at(&p, self.chart.width() as f64, x, y).map(|h| {
+                let (top, bot) = crate::depotview::target_y(&p, h.target).unwrap_or((y, y));
+                (Some(h.target), h.task_id.is_some(), h.detail, (x, top, bot))
+            })
+        };
+        drop(p);
+        let Some((target, clickable, text, anchor)) = hit else {
+            self.hide_hover();
+            return;
+        };
+        let prev_target = self.hover_target.replace(target);
+        let prev_anchor = self.hover_anchor.replace(Some(anchor));
+        if self.hover_tip.text().as_str() != text {
+            self.hover_tip.set_text(&text);
+        }
+        if !self.hover_tip.is_visible() {
+            self.hover_tip.set_visible(true);
+        }
+        if prev_anchor != Some(anchor) || prev_target != target {
+            self.root.queue_allocate();
+        }
+        self.chart.set_cursor_from_name(clickable.then_some("pointer"));
+        if prev_target != target {
+            self.chart.queue_draw();
+        }
+    }
+
+    fn hide_hover(&self) {
+        let prev_target = self.hover_target.replace(None);
+        self.hover_anchor.set(None);
+        if self.hover_tip.is_visible() {
+            self.hover_tip.set_visible(false);
+        }
+        self.chart.set_cursor_from_name(None);
+        if prev_target.is_some() {
+            self.chart.queue_draw();
+        }
+    }
+
+    fn clear_hover(&self) {
+        self.hover_pos.set(None);
+        self.hide_hover();
     }
 
     /// Called with a task id when a car or a timeline row is clicked.
@@ -267,6 +387,9 @@ impl LineView {
         self.cars_scroll.set_visible(train && !self.idle.get() && !depots);
         self.depots.root.set_visible(train && depots);
         self.timeline.set_visible(show_tl);
+        if !show_tl {
+            self.clear_hover();
+        }
         if show_tl && self.tl_dirty.replace(false) {
             let p = self.plan.borrow();
             self.flush_timeline(&p);
@@ -288,6 +411,7 @@ impl LineView {
         let should_show = self.full.get() || line::visible(&s.mainline, now);
         if !should_show {
             if self.root.is_visible() {
+                self.clear_hover();
                 self.root.set_visible(false);
             }
             return;
@@ -302,6 +426,7 @@ impl LineView {
     pub fn update(&self, s: &Snapshot, now: f64) {
         let m = &s.mainline;
         if !self.full.get() && !line::visible(m, now) {
+            self.clear_hover();
             self.root.set_visible(false);
             return;
         }
@@ -324,9 +449,9 @@ impl LineView {
             [("idle", plan.idle()), ("caution", !plan.idle() && !m.waiting_memory), ("stop", !plan.idle() && m.waiting_memory)]
         {
             if on {
-                self.root.add_css_class(class);
+                self.strip.add_css_class(class);
             } else {
-                self.root.remove_css_class(class);
+                self.strip.remove_css_class(class);
             }
         }
         let summary = plan.summary();
@@ -381,6 +506,9 @@ impl LineView {
             self.tl_dirty.set(true);
         }
         *self.plan.borrow_mut() = plan;
+        if tl_visible && self.hover_pos.get().is_some() {
+            self.update_hover();
+        }
     }
 
     fn flush_timeline(&self, plan: &Plan) {

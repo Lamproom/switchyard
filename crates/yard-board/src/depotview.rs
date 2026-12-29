@@ -11,7 +11,7 @@ use gtk::cairo;
 use gtk::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
-use yard_core::line::{Bar, Depot, Lamp, Plan, RowKind, Stranded, Track};
+use yard_core::line::{Bar, Depot, Lamp, Plan, RowKind, Stranded, Track, TrackHit, TrackTarget};
 use yard_core::model::clock;
 
 /// The timeline's left column (a track's name) and the room right of it.
@@ -377,14 +377,39 @@ fn xf(p: &Plan, w: f64) -> impl Fn(f64) -> f64 {
 }
 
 /// What is under the pointer at (`x`, `y`) in a chart `w` wide.
-pub fn hit(p: &Plan, w: f64, x: f64, y: f64) -> Option<(Option<String>, String)> {
+pub fn hit_at(p: &Plan, w: f64, x: f64, y: f64) -> Option<TrackHit> {
     let (a, b) = p.span();
     let plot = plot_w(w);
     if x < LABEL_W - 2.0 {
         return None;
     }
     let t = a + (x - LABEL_W) / plot * (b - a);
-    p.track_hit(t, y - TOP, 3.0 * (b - a) / plot)
+    p.track_hit_at(t, y - TOP, 3.0 * (b - a) / plot)
+}
+
+/// The vertical bounds `(top, bottom)` of a hovered target in chart coordinates.
+pub fn target_y(p: &Plan, target: TrackTarget) -> Option<(f64, f64)> {
+    let (layout, wait_top) = p.track_layout();
+    match target {
+        TrackTarget::Bar(ti, bi) => {
+            let tr = p.tracks.get(ti)?;
+            let b = tr.bars.get(bi)?;
+            let (tt, _) = *layout.get(ti)?;
+            let mid = TOP + p.line_mid(tt, b.line);
+            Some((mid - 5.5, mid + 5.5))
+        }
+        TrackTarget::Down(ti, _) => {
+            let (tt, th) = *layout.get(ti)?;
+            Some((TOP + tt + 3.0, TOP + tt + th - 3.0))
+        }
+        TrackTarget::Stranded(si) => {
+            if si >= p.stranded.len() {
+                return None;
+            }
+            let top = TOP + wait_top + si as f64 * line_h();
+            Some((top, top + line_h()))
+        }
+    }
 }
 
 /// How tall the chart is.
@@ -435,7 +460,7 @@ fn inside(cr: &cairo::Context, x: &impl Fn(f64) -> f64, b: &Bar) -> Option<Strin
     fits.then_some(label)
 }
 
-pub fn draw(p: &Plan, cr: &cairo::Context, w: f64, ink: &Ink) {
+pub fn draw(p: &Plan, cr: &cairo::Context, w: f64, hovered: Option<TrackTarget>, ink: &Ink) {
     let x = xf(p, w);
     let (a, _) = p.span();
     let (layout, wait_top) = p.track_layout();
@@ -455,8 +480,8 @@ pub fn draw(p: &Plan, cr: &cairo::Context, w: f64, ink: &Ink) {
         show(cr, tx - text_w(cr, &l) / 2.0, TOP - 7.0, &l);
     }
     let plot_r = w - RIGHT_PAD + 4.0;
-    for (tr, (top, h)) in p.tracks.iter().zip(layout) {
-        draw_track(p, cr, &x, a, tr, TOP + top, h, plot_r, ink);
+    for (ti, (tr, (top, h))) in p.tracks.iter().zip(layout).enumerate() {
+        draw_track(p, cr, &x, a, ti, tr, TOP + top, h, plot_r, hovered, ink);
     }
     for (i, s) in p.stranded.iter().enumerate() {
         let top = TOP + wait_top + i as f64 * line_h();
@@ -497,7 +522,19 @@ fn line_h() -> f64 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_track(p: &Plan, cr: &cairo::Context, x: &impl Fn(f64) -> f64, a: f64, tr: &Track, top: f64, h: f64, right: f64, ink: &Ink) {
+fn draw_track(
+    p: &Plan,
+    cr: &cairo::Context,
+    x: &impl Fn(f64) -> f64,
+    a: f64,
+    ti: usize,
+    tr: &Track,
+    top: f64,
+    h: f64,
+    right: f64,
+    hovered: Option<TrackTarget>,
+    ink: &Ink,
+) {
     set(cr, ink.well, 0.55);
     crate::tile::rounded(cr, LABEL_W - 2.0, top, right - LABEL_W + 2.0, h, 5.0);
     let _ = cr.fill();
@@ -522,7 +559,8 @@ fn draw_track(p: &Plan, cr: &cairo::Context, x: &impl Fn(f64) -> f64, a: f64, tr
     for d in &tr.downs {
         hatch(cr, ink.stop, x(d.0), x(d.1), top + 3.0, h - 6.0, 5.0);
     }
-    for b in &tr.bars {
+    for (bi, b) in tr.bars.iter().enumerate() {
+        let is_hovered = hovered == Some(TrackTarget::Bar(ti, bi));
         let mid = p.line_mid(top, b.line);
         let (bt, ht) = (mid - 5.5, 11.0);
         let (r0, r1) = (x(b.row.start), x(b.row.end).max(x(b.row.start) + 2.0));
@@ -549,7 +587,24 @@ fn draw_track(p: &Plan, cr: &cairo::Context, x: &impl Fn(f64) -> f64, a: f64, tr
                 solid(ink.caution, r0, x(0.0));
                 dashed(ink.caution, x(0.0), r1);
             }
+            RowKind::Next if is_hovered => {
+                set(cr, ink.frost, 0.25);
+                crate::tile::rounded(cr, r0, bt, (r1 - r0).max(2.0), ht, 2.0);
+                let _ = cr.fill();
+                set(cr, ink.frost, 1.0);
+                cr.set_line_width(1.5);
+                crate::tile::rounded(cr, r0 + 0.5, bt + 0.5, (r1 - r0 - 1.0).max(2.0), ht - 1.0, 2.0);
+                let _ = cr.stroke();
+                cr.set_line_width(1.0);
+            }
             RowKind::Next => dashed(ink.frost, r0, r1),
+        }
+        if is_hovered && b.row.kind != RowKind::Next {
+            set(cr, ink.bright, 0.9);
+            cr.set_line_width(1.5);
+            crate::tile::rounded(cr, r0 - 0.5, bt - 0.5, (r1 - r0 + 1.0).max(3.0), ht + 1.0, 2.5);
+            let _ = cr.stroke();
+            cr.set_line_width(1.0);
         }
         let clipped = b.row.start < a;
         if clipped {
