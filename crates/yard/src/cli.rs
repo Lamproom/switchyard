@@ -567,10 +567,10 @@ fn exec_follow(ask: &Request) -> i32 {
                             130
                         }
                         yard_core::model::Outcome::Failed if end.code > 0 => {
-                            // Not only the command's doing: a memory cap, a place that went away.
-                            if let Some(m) =
-                                end.message.filter(|m| m.starts_with("killed") || m.starts_with("lost ") || m.contains("memory cap"))
-                            {
+                            // Not only the command's doing: a memory cap, a place that went away, a stall.
+                            if let Some(m) = end.message.filter(|m| {
+                                m.starts_with("killed") || m.starts_with("lost ") || m.starts_with("stalled") || m.contains("memory cap")
+                            }) {
                                 eprintln!("yard: {m}");
                             }
                             end.code

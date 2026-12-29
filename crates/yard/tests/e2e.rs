@@ -51,6 +51,8 @@ mod cmds {
     }
     /// A long run that says it is alive, line by line in `beat`.
     pub const BEAT: &str = "for /L %i in (1,1,120) do (echo x>> beat& ping -n 2 127.0.0.1 > nul)";
+    /// A long run that prints, line by line, to its log.
+    pub const CHATTER: &str = "for /L %i in (1,1,120) do (echo x& ping -n 2 127.0.0.1 > nul)";
     /// The script for this platform's shell.
     pub fn pick(_unix: &str, windows: &str) -> String {
         windows.into()
@@ -71,6 +73,8 @@ mod cmds {
     }
     /// A long run that says it is alive, line by line in `beat`.
     pub const BEAT: &str = "while :; do echo x >> beat; sleep 0.5; done";
+    /// A long run that prints, line by line, to its log.
+    pub const CHATTER: &str = "while :; do echo x; sleep 0.5; done";
     /// The script for this platform's shell.
     pub fn pick(unix: &str, _windows: &str) -> String {
         unix.into()
@@ -560,6 +564,46 @@ fn a_run_past_its_timeout_fails_saying_so() {
     let o = sb.cmd().arg("reload").output().unwrap();
     let ls = sb.cmd().arg("ls").output().unwrap();
     assert!(String::from_utf8_lossy(&ls.stderr).contains("timeout \"soon\""), "{o:?} {ls:?}");
+}
+
+/// A heavy build with no new output and no CPU is called stalled, then
+/// stopped, and fails saying so; one that prints is left alone. A hung
+/// test kept a place full for 61 hours in 2026-12.
+#[test]
+fn a_stalled_build_is_flagged_then_stopped() {
+    let mut sb = Sandbox::new("stall");
+    sb.stop_daemon();
+    let cfg = sb.root.join("config/config.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap().replace("[mainline]\n", "[mainline]\nstall = \"2s\"\nstall_stop = \"6s\"\n");
+    std::fs::write(&cfg, text).unwrap();
+    let work = sb.root.join("work").to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        sb.root.join("config/tasks.d/quiet.toml"),
+        format!(
+            "[task.quiet]\ndir = \"{work}\"\nheavy = true\nnotify = \"never\"\nsteps = [\"{}\"]\n\n\
+             [task.chatty]\ndir = \"{work}\"\nheavy = true\nnotify = \"never\"\nsteps = [{}]\n",
+            cmds::sleep(60),
+            toml_str(cmds::CHATTER),
+        ),
+    )
+    .unwrap();
+    sb.start();
+    let start = Instant::now();
+    sb.run("quiet");
+    sb.run("chatty");
+    until("the stall", 30, || sb.task("quiet")["stalled"].is_number());
+    assert!(sb.task("quiet")["message"].as_str().unwrap_or("").starts_with("stalled: no output or CPU for"), "{}", sb.task("quiet"));
+    until("the stop", 30, || outcomes(&sb, "quiet") == ["failed"]);
+    assert!(start.elapsed() < limit(30), "{:?}", start.elapsed());
+    let o = sb.cmd().args(["history", "quiet", "--json"]).output().unwrap();
+    let h: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let message = h["records"][0]["message"].as_str().unwrap_or("").to_string();
+    assert!(message.starts_with("stalled: no output or CPU for") && message.ends_with("; stopped"), "{h}");
+    // Its output keeps the other one a build.
+    let chatty = sb.task("chatty");
+    assert_eq!(chatty["phase"], "building", "{chatty}");
+    assert!(chatty["stalled"].is_null(), "{chatty}");
+    sb.cmd().args(["stop", "chatty"]).output().unwrap();
 }
 
 /// A task with `image` runs its steps in a container of it: the task's

@@ -500,6 +500,32 @@ timeout", so a hung job is a failure the hooks hear of rather than a quiet
 run that holds every later slot (a slot finding it still going is missed).
 A server's `run` is not limited, only its build.
 
+**Stalls.** A heavy build (every exec among them) that goes
+`mainline.stall` (default 20 minutes) with no new line in its log and
+under 0.02 of a core is stalled: a test waiting on a socket, a lock or a
+child that never comes. Its tile says "stalled 25m" after its elapsed
+time, its message (and so `yard exec`'s stderr) "stalled: no output or CPU
+for 25m", and `stalled` in the snapshot says since when. The line counts
+it at the cores it uses, about none, rather than its usual ones, so it no
+longer keeps a place full; its memory still counts. After
+`mainline.stall_stop` (default 2 hours) of that it is stopped and fails
+with "stalled: no output or CPU for 2h; stopped", which the hooks hear
+of, and `yard exec` exits with the code it was killed by. Any output or
+CPU makes it a build again. The quiet is only what was seen: a reading
+that is missing (a place not heard from, a container not up yet) starts
+it over, and a look counts at most 5 seconds, so a machine that slept
+adds none. A task with its own `timeout` is held to that and only
+flagged. A place counts its served runs the same way but leaves the stop
+to the machine that sent them, which sees the same quiet through the
+place's CPU and the log it copies.
+
+Not a timeout learned from a command's usual time: the same `cargo test`
+took 6 seconds warm and 70 cold in one evening, and a batch capture runs
+for hours while it works. In 2026-12 a `cargo test` hung at 0% CPU on
+hoarfrost for 61 hours (a test joined a thread that waited in `accept`);
+counted at its usual 1.08 cores it kept the place `full` for a 13-core
+capture, and every exec routed there queued for hours.
+
 Each hook runs off the event loop with a minute to finish (past it, the command and
 everything it started are killed), in the task's directory, and its output
 goes to `~/.local/state/switchyard/hooks.log`. A hook that
@@ -1732,6 +1758,8 @@ share_cores = 4       # builds share the line while together under this many cor
 quick = 300           # seconds: a job usually done this fast, with known memory, passes jobs that wait; 0: strict order
 max_jobs = 3          # most builds on the line at once
 show_idle_places = false  # true: every place keeps its card and track while idle
+stall = "20m"         # a heavy build this long with no output and no CPU is stalled: flagged, counted at no cores; "never" turns it off
+stall_stop = "2h"     # stopped and failed after this long stalled; "never" only flags it
 
 [board]
 width = 640

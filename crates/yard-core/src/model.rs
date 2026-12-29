@@ -283,6 +283,10 @@ pub struct TaskView {
     /// clock). What the task shows is the last it heard.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unreachable: Option<f64>,
+    /// Its build has gone this long with no new output and no CPU, past
+    /// `mainline.stall`: since when (unix seconds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stalled: Option<f64>,
 }
 
 impl TaskView {
@@ -313,6 +317,7 @@ impl TaskView {
             next_label: self.next_label.clone(),
             overdue: self.overdue.clone(),
             watched: self.watched,
+            stalled: self.stalled,
             machine: Some(peer.to_string()),
             ..Default::default()
         }

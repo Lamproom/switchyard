@@ -55,6 +55,14 @@ const CPU_WINDOW: usize = 20;
 /// line judges how busy it is: long enough to see a compiler past its
 /// single-threaded start.
 const SETTLE_SECS: f64 = 120.0;
+/// Under this many cores a build is doing nothing: a test waiting on a
+/// socket, a lock or a child that never comes. Its runner's own polling
+/// and a container's idle bookkeeping stay well below it.
+const STALL_CORES: f32 = 0.02;
+/// The most one look at a build counts towards its quiet time, so a
+/// machine that slept, or a daemon that was busy, adds no quiet it did not
+/// see.
+const STALL_STEP_SECS: f64 = 5.0;
 
 /// How long a queued exec waits for its caller to come back (it reconnects
 /// when the daemon restarts) before it is dropped.
@@ -438,6 +446,12 @@ struct TaskRt {
     /// The last `CPU_WINDOW` CPU readings of the run in flight, in cores.
     cpu_hist: VecDeque<f32>,
     cpu_prev: Option<(u64, Instant)>,
+    /// Seconds the build in flight has gone with no new output and no CPU,
+    /// and when it was last looked at with its log's length then.
+    quiet: f64,
+    quiet_seen: Option<(Instant, u64)>,
+    /// It was called stalled, and its message says so.
+    stalled: bool,
     capture_offset: u64,
     /// When the current run was asked for (it may queue first).
     requested: Option<f64>,
@@ -508,6 +522,11 @@ impl TaskRt {
         self.cpu = None;
         self.cpu_prev = None;
         self.cpu_hist.clear();
+        self.quiet = 0.0;
+        self.quiet_seen = None;
+        if std::mem::take(&mut self.stalled) {
+            self.message = None;
+        }
     }
 }
 
@@ -2378,6 +2397,11 @@ impl Daemon {
         let m = r.meta.as_ref()?;
         let now_load =
             if r.cpu_hist.is_empty() { m.busiest.unwrap_or(0.0) } else { r.cpu_hist.iter().sum::<f32>() / r.cpu_hist.len() as f32 };
+        // A stalled build uses what it uses: nothing. Counted at its usual
+        // cores, a hung test kept a place full for 61 hours (2026-12).
+        if r.stalled {
+            return Some(now_load);
+        }
         match self.history.typical_cores(&self.stats_of(id)) {
             Some(known) => Some(known.max(now_load)),
             None if now() - m.started >= SETTLE_SECS => Some(now_load),
@@ -3524,6 +3548,7 @@ impl Daemon {
             self.last_run_tick = None;
         }
         self.mind_timeouts(t);
+        self.mind_stalls();
         self.tick_probes(t);
         self.tick_peers(t);
         self.fire_due(t);
@@ -3701,6 +3726,68 @@ impl Daemon {
                 self.sup.stop(&h);
             }
             eprintln!("switchyard: {task}: ran past its timeout; killed");
+        }
+    }
+
+    /// Calls a heavy build stalled once it has gone `mainline.stall` with no
+    /// new output and no CPU, and stops it `mainline.stall_stop` in: it
+    /// fails saying so, as a timeout does. One that wakes is a build again.
+    /// A task with its own `timeout` is left to it, and a run served for
+    /// another machine is that machine's to stop: it sees the same quiet.
+    fn mind_stalls(&mut self) {
+        let (Some(stall), stop) = (self.cfg.mainline.stall_secs(), self.cfg.mainline.stall_stop_secs()) else {
+            for r in self.rt.values_mut().filter(|r| r.stalled) {
+                r.stalled = false;
+                r.message = None;
+                self.dirty = true;
+            }
+            return;
+        };
+        let runs: Vec<(u64, String, bool)> = self
+            .runs
+            .values()
+            .filter(|r| r.phase == RunPhase::Build && r.heavy && !r.stopping && !r.timed_out && r.starting.is_none())
+            .map(|r| (r.id, r.task.clone(), r.place.as_deref() != Some(yard_core::config::SERVED)))
+            .collect();
+        for (run, task, ours) in runs {
+            let own_limit = self.def(&task).is_some_and(|d| d.timeout.is_some());
+            let r = self.rt(&task);
+            if r.quiet < stall {
+                if std::mem::take(&mut r.stalled) {
+                    r.message = None;
+                    eprintln!("switchyard: {task}: busy again");
+                    self.dirty = true;
+                }
+                continue;
+            }
+            let quiet = yard_core::status::minutes(r.quiet);
+            let said = format!("stalled: no output or CPU for {quiet}");
+            let changed = r.message.as_deref() != Some(said.as_str());
+            if changed && !r.stalled {
+                eprintln!("switchyard: {task}: {said}");
+            }
+            let due = ours && !own_limit && stop.is_some_and(|s| r.quiet >= s);
+            r.stalled = true;
+            r.message = Some(said);
+            if changed {
+                self.dirty = true;
+            }
+            if !due {
+                continue;
+            }
+            let r = self.rt(&task);
+            r.why = Some(format!("stalled: no output or CPU for {quiet}; stopped"));
+            let Some(rec) = self.runs.get_mut(&run) else { continue };
+            rec.timed_out = true;
+            self.runs_dirty = true;
+            if rec.place.is_some() {
+                let _ = std::fs::write(stop_file(rec.id), "");
+                rec.stop_asked.get_or_insert_with(Instant::now);
+            } else {
+                let h = rec.handle.clone();
+                self.sup.stop(&h);
+            }
+            eprintln!("switchyard: {task}: stalled for {quiet}; stopped");
         }
     }
 
@@ -4081,6 +4168,7 @@ impl Daemon {
             place: None,
             machine: None,
             unreachable: None,
+            stalled: None,
         }
     }
 
@@ -4090,6 +4178,9 @@ impl Daemon {
         let task = rec.task.clone();
         let building = rec.phase == RunPhase::Build;
         let place = rec.place.clone();
+        // A heavy build's log, to tell a quiet one from one that works.
+        let log_len =
+            if building && rec.heavy { self.def(&task).and_then(|d| std::fs::metadata(&d.log).ok()).map(|m| m.len()) } else { None };
         let mut usage = self.sup.poll(&handle);
         if let Some(p) = &place {
             // What the runner uses here is nothing; the container's is the load.
@@ -4112,6 +4203,18 @@ impl Daemon {
                 }
             }
             r.cpu = usage.cpu;
+            // Quiet: its log has not grown and it uses next to no CPU. A
+            // reading that is missing (a place not heard from, a container
+            // not up yet) is no evidence either way, and starts it over.
+            let seen = Instant::now();
+            let idle = usage.cpu.is_some_and(|c| c / 100.0 < STALL_CORES);
+            r.quiet = match (r.quiet_seen, log_len) {
+                (Some((at, len)), Some(now_len)) if idle && len == now_len => {
+                    r.quiet + seen.duration_since(at).as_secs_f64().min(STALL_STEP_SECS)
+                }
+                _ => 0.0,
+            };
+            r.quiet_seen = log_len.map(|l| (seen, l));
             if building {
                 if let Some(c) = usage.cpu {
                     r.cpu_hist.push_back(c / 100.0);
@@ -4356,6 +4459,7 @@ impl Daemon {
                     since: r.since,
                     step: r.step.clone(),
                     message: r.message.clone(),
+                    stalled: r.stalled.then_some(t - r.quiet),
                     error: r.error.clone(),
                     mem: r.mem,
                     cpu: r.cpu,

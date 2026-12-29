@@ -29,6 +29,9 @@ pub fn status_line(v: &TaskView, now: f64) -> String {
             }
             out.push_str(" · ");
             out.push_str(&clock(elapsed));
+            if let Some(at) = v.stalled {
+                let _ = write!(out, " · stalled {}", minutes(now - at));
+            }
             out
         }
         Phase::Running => match v.mem {
@@ -75,6 +78,11 @@ pub fn status_line(v: &TaskView, now: f64) -> String {
             },
         },
     }
+}
+
+/// A span to the minute, as a config would write it: "25m", "2h5m".
+pub fn minutes(secs: f64) -> String {
+    crate::manifest::span_text(((secs / 60.0).floor() * 60.0).max(60.0))
 }
 
 /// "missed 03:00", "missed 3 runs since Tue 03:00".
@@ -226,6 +234,8 @@ mod tests {
         assert_eq!(status_line(&v, 64.0), "bundle 2/3 (try 2) · 1:04");
         v.step = Some(StepInfo { index: 1, total: 1, name: "bundle".into(), attempt: 1 });
         assert_eq!(status_line(&v, 64.0), "bundle · 1:04");
+        v.stalled = Some(64.0 - 25.0 * 60.0);
+        assert_eq!(status_line(&v, 64.0), "bundle · 1:04 · stalled 25m");
     }
 
     #[test]

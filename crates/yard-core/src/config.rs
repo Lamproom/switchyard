@@ -400,6 +400,15 @@ fn default_terminal() -> Vec<String> {
     }
 }
 
+/// A span such as "20m"; "never" or "0" is off, and one that does not
+/// parse is `default`.
+fn span_or_off(s: &str, default: f64) -> Option<f64> {
+    match s.trim() {
+        "never" | "0" | "off" => None,
+        s => Some(crate::manifest::parse_span(s).filter(|v| *v > 0.0).unwrap_or(default)),
+    }
+}
+
 fn default_editor() -> Vec<String> {
     if cfg!(any(target_os = "macos", windows)) {
         strings(&["code", "--goto", "{file}:{line}"])
@@ -429,6 +438,15 @@ pub struct MainlineConfig {
     /// too. Off: a place shows only while it has jobs, is down, or ran
     /// anything in the last hour.
     pub show_idle_places: bool,
+    /// How long a heavy build may go with no new output and no CPU before
+    /// it is called stalled: the board says so, and the line counts it at
+    /// the cores it uses (none) rather than its usual ones, so a hung test
+    /// no longer keeps a place full. "never" or "0" turns it off.
+    pub stall: String,
+    /// How long a stalled build is left before it is stopped, and fails
+    /// saying so. A task with its own `timeout` is held to that instead.
+    /// "never" or "0" only ever flags it.
+    pub stall_stop: String,
 }
 
 impl Default for MainlineConfig {
@@ -442,11 +460,21 @@ impl Default for MainlineConfig {
             max_jobs: 3,
             quick: 300.0,
             show_idle_places: false,
+            stall: "20m".into(),
+            stall_stop: "2h".into(),
         }
     }
 }
 
 impl MainlineConfig {
+    /// `stall` in seconds; None when it is off.
+    pub fn stall_secs(&self) -> Option<f64> {
+        span_or_off(&self.stall, 20.0 * 60.0)
+    }
+    /// `stall_stop` in seconds; None when it is off.
+    pub fn stall_stop_secs(&self) -> Option<f64> {
+        span_or_off(&self.stall_stop, 2.0 * 3600.0)
+    }
     pub fn min_free_bytes(&self) -> u64 {
         parse_size(&self.min_free).unwrap_or(8 << 30)
     }
