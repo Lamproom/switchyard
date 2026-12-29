@@ -508,20 +508,41 @@ impl History {
     }
 
     pub fn typical(&self, id: &str) -> Option<f64> {
-        let src = &self.tasks.get(id)?.durations;
-        let n = src.len();
-        if n == 0 {
-            return None;
-        }
-        let mid = n / 2;
-        if n <= 16 {
-            let mut buf = [0.0f64; 16];
-            buf[..n].copy_from_slice(src);
-            return Some(*buf[..n].select_nth_unstable_by(mid, f64::total_cmp).1);
-        }
-        let mut d = src.clone();
-        Some(*d.select_nth_unstable_by(mid, f64::total_cmp).1)
+        self.tasks.get(id).and_then(|t| median_f64(&t.durations))
     }
+
+    /// Median duration of `id`, or for an unseen `yard exec` variant, the
+    /// slowest sibling's median in the same command family (`<family>~*`).
+    /// Taking the slowest sibling keeps consistently fast families (like
+    /// `cargo test`) in the quick lane without letting mixed batch families
+    /// sneak ahead.
+    pub fn typical_like(&self, id: &str) -> Option<f64> {
+        if let Some(t) = self.typical(id) {
+            return Some(t);
+        }
+        let (family, _) = id.split_once('~')?;
+        let prefix = format!("{family}~");
+        self.tasks
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .filter_map(|(_, t)| median_f64(&t.durations))
+            .reduce(f64::max)
+    }
+}
+
+fn median_f64(src: &[f64]) -> Option<f64> {
+    let n = src.len();
+    if n == 0 {
+        return None;
+    }
+    let mid = n / 2;
+    if n <= 16 {
+        let mut buf = [0.0f64; 16];
+        buf[..n].copy_from_slice(src);
+        return Some(*buf[..n].select_nth_unstable_by(mid, f64::total_cmp).1);
+    }
+    let mut d = src.to_vec();
+    Some(*d.select_nth_unstable_by(mid, f64::total_cmp).1)
 }
 
 #[cfg(test)]
@@ -723,5 +744,34 @@ mod tests {
             h.record_duration("a", d);
         }
         assert_eq!(h.typical("a"), Some(20.0));
+    }
+
+    #[test]
+    fn an_unseen_command_learns_its_typical_duration_from_siblings() {
+        let mut h = History::default();
+        for d in [1.0, 2.0] {
+            h.record_duration("exec.r.cargo-test~aa", d);
+        }
+        for d in [10.0, 20.0] {
+            h.record_duration("exec.r.cargo-test~bb", d);
+        }
+        // Prefix and repo isolation.
+        h.record_duration("exec.r.cargo-tester~cc", 900.0);
+        h.record_duration("exec.other.cargo-test~dd", 900.0);
+        assert_eq!(h.typical_like("exec.r.cargo-test~ee"), Some(20.0));
+
+        // Mixed family uses the slowest sibling's median.
+        h.record_duration("exec.r.pd-batch~aa", 5.0);
+        h.record_duration("exec.r.pd-batch~bb", 1200.0);
+        assert_eq!(h.typical_like("exec.r.pd-batch~cc"), Some(1200.0));
+
+        // Own runs override siblings in both directions.
+        h.record_duration("exec.r.pd-batch~cc", 3.0);
+        assert_eq!(h.typical_like("exec.r.pd-batch~cc"), Some(3.0));
+        h.record_duration("exec.r.cargo-test~ee", 450.0);
+        assert_eq!(h.typical_like("exec.r.cargo-test~ee"), Some(450.0));
+
+        // Non-exec task without '~' has no siblings.
+        assert_eq!(h.typical_like("storefront"), None);
     }
 }

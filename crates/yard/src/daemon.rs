@@ -873,9 +873,10 @@ fn share_needs(min_free: u64, cap: u64, running: &[(u64, u64)]) -> u64 {
 
 /// What a build may come to use: see `line_mem`.
 fn expected_mem(cap: u64, seen: u64, known: Option<u64>, settled: bool) -> u64 {
+    let headroom = |m: u64| m.saturating_add(m / 2).min(cap);
     match known {
-        Some(known) => known.max(seen).saturating_mul(2).min(cap),
-        None if settled && seen > 0 => seen.saturating_mul(2).min(cap),
+        Some(known) => headroom(known.max(seen)),
+        None if settled && seen > 0 => headroom(seen),
         None => cap,
     }
 }
@@ -2314,12 +2315,13 @@ impl Daemon {
     }
 
     /// Whether `def` may start past jobs that wait ahead of it: its usual
-    /// run is at most `[mainline] quick` and its memory is known, so it asks
-    /// for what it needs, not the default. A test suite or a lint then never
-    /// waits hours behind a batch job that waits for memory.
+    /// run (or for an unseen `yard exec` variant, its slowest sibling's in the
+    /// same command family) is at most `[mainline] quick` and its memory is
+    /// known, so it asks for what it needs, not the default. A test suite or a
+    /// lint then never waits hours behind a batch job that waits for memory.
     fn is_quick(&self, def: &TaskDef) -> bool {
         let quick = self.cfg.mainline.quick;
-        if quick <= 0.0 || !self.history.typical(&self.stats_of(&def.id)).is_some_and(|t| t <= quick) {
+        if quick <= 0.0 || !self.history.typical_like(&self.stats_of(&def.id)).is_some_and(|t| t <= quick) {
             return false;
         }
         !matches!(self.mem_ask(def).1, MemFrom::Default)
@@ -2373,9 +2375,9 @@ impl Daemon {
     }
 
     /// What a main line build may come to use, as far as anyone can tell, and
-    /// what it uses now. Twice the most it has used, in this run or a recent
-    /// good one, and never past its cap; the whole cap while it is too new to
-    /// say. A build that outgrows this is still held to its cap, and
+    /// what it uses now. Half again the most it has used, in this run or a
+    /// recent good one, and never past its cap; the whole cap while it is too
+    /// new to say. A build that outgrows this is still held to its cap, and
     /// `min_free` is there for it.
     fn line_mem(&self, id: &str) -> (u64, u64) {
         let r = self.rt.get(id);
@@ -5499,10 +5501,10 @@ mod tests {
     fn a_light_build_does_not_hold_its_whole_cap() {
         const G: u64 = 1 << 30;
         assert_eq!(expected_mem(16 * G, G, None, false), 16 * G, "too new to say");
-        assert_eq!(expected_mem(16 * G, G, None, true), 2 * G);
+        assert_eq!(expected_mem(16 * G, G, None, true), G + G / 2);
         assert_eq!(expected_mem(16 * G, 0, None, true), 16 * G, "never measured");
-        assert_eq!(expected_mem(16 * G, 0, Some(3 * G), false), 6 * G);
-        assert_eq!(expected_mem(16 * G, 5 * G, Some(3 * G), false), 10 * G);
+        assert_eq!(expected_mem(16 * G, 0, Some(3 * G), false), 3 * G + 3 * G / 2);
+        assert_eq!(expected_mem(16 * G, 5 * G, Some(3 * G), false), 5 * G + 5 * G / 2);
         assert_eq!(expected_mem(16 * G, 12 * G, Some(3 * G), true), 16 * G, "never past the cap");
     }
 

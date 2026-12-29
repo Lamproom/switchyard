@@ -1495,6 +1495,63 @@ fn a_quick_job_passes_one_that_waits_and_an_unknown_one_does_not() {
 }
 
 #[test]
+fn an_unseen_exec_variant_passes_using_its_siblings_history() {
+    let mut sb = Sandbox::new("quick-sib");
+    let work = sb.root.join("work");
+    let argv_for = |script: &str| {
+        let mut a: Vec<String> = cmds::SH.iter().map(|s| s.to_string()).collect();
+        a.push(script.to_string());
+        a
+    };
+    let quick_a = argv_for("echo quick A");
+    let slow_a = argv_for("echo slow A");
+    let slow_b = argv_for("echo slow B");
+    let quick_b = argv_for("echo quick B");
+    let quick_stats = yard_core::manifest::exec_stats(&quick_a, "work");
+    let slow_stats = yard_core::manifest::exec_stats(&slow_a, "work");
+    let slow_id = yard_core::manifest::exec_id(&slow_b, "work", 1);
+
+    sb.stop_daemon();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    let mut tasks = serde_json::Map::new();
+    tasks.insert("light-a".into(), serde_json::json!({"cpus": [0.1]}));
+    tasks.insert(quick_stats, serde_json::json!({"runs": [now], "cpus": [0.1], "durations": [2.0], "mems": [104_857_600]}));
+    tasks.insert(slow_stats, serde_json::json!({"runs": [now], "cpus": [0.1], "durations": [600.0], "mems": [104_857_600]}));
+    std::fs::write(sb.root.join("state/state.json"), serde_json::json!({ "tasks": tasks }).to_string()).unwrap();
+    sb.start();
+
+    sb.run("light-a");
+    sb.wait_for("light-a", &["building"], 10);
+    sb.run("huge");
+    sb.wait_for("huge", &["queued", "waiting"], 10);
+
+    let mut slow_child =
+        sb.cmd().current_dir(&work).args(["exec", "--"]).args(&slow_b).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    sb.wait_for(&slow_id, &["queued", "waiting"], 10);
+
+    let quick_at = Instant::now();
+    let quick_out = sb.cmd().current_dir(&work).args(["exec", "--"]).args(&quick_b).output().unwrap();
+    let quick_elapsed = quick_at.elapsed();
+    let light_a = sb.task("light-a");
+    let huge = sb.task("huge");
+    assert!(quick_out.status.success(), "{quick_out:?}");
+    assert!(String::from_utf8_lossy(&quick_out.stdout).contains("quick B"), "{quick_out:?}");
+    assert_eq!(
+        light_a["phase"],
+        "building",
+        "quick took {quick_elapsed:?}; stderr={}; light-a={light_a}; huge={huge}",
+        String::from_utf8_lossy(&quick_out.stderr)
+    );
+    assert!(["queued", "waiting"].contains(&huge["phase"].as_str().unwrap_or("")), "{huge}");
+    assert!(slow_child.try_wait().unwrap().is_none(), "slow sibling should still be waiting");
+
+    sb.wait_for("huge", &["ok", "idle"], 60);
+    let slow_out = slow_child.wait_with_output().unwrap();
+    assert!(slow_out.status.success(), "{slow_out:?}");
+    assert!(String::from_utf8_lossy(&slow_out.stdout).contains("slow B"), "{slow_out:?}");
+}
+
+#[test]
 fn an_exec_with_once_skips_what_passed_on_the_same_files() {
     if Command::new("git").arg("--version").output().is_err() {
         return;

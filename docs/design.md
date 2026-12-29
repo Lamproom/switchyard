@@ -254,15 +254,17 @@ running when all of these hold:
   and with the default of 4 the line ran one build at a time nearly always
   (2026-12: 222 hours waited for 61 hours built in a week);
 - `MemAvailable` covers `min_free`, plus the head's memory cap, plus what each
-  build on the line may still grow by: up to twice the most it has used, in
+  build on the line may still grow by: up to half again the most it has used, in
   this run or a recent good one, and never past its cap (the whole cap while
   it has no good build on record and has run under two minutes).
 
 Heavy builds are FIFO with one exception, the quick lane: a job whose
-usual run (the median of its last clean ones) is at most `mainline.quick`
-seconds (default 300) and whose memory is known (learned from its runs, or
-asked for with `--mem` or `mem`) may start past jobs that wait ahead of it,
-whenever a lane has room for it by the rules above. A waiting job holds its
+usual run (the median of its last clean ones, or for an unseen `yard exec`
+variant, the slowest sibling's median in the same command family and repo) is
+at most `mainline.quick` seconds (default 300) and whose memory is known
+(learned from its runs, its siblings, or asked for with `--mem` or `mem`) may
+start past jobs that wait ahead of it, whenever a lane has room for it by the
+rules above. A waiting job holds its
 lanes against everything else behind it. Before this, a 20-second test suite
 could wait five hours behind a batch job that waited for memory; quick jobs
 end long before the one they pass would have started, so it loses minutes at
