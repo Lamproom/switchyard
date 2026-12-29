@@ -898,7 +898,7 @@
       "machine": "forge",
       "peer": true,
       "unreachable": null,
-      "link_words": "linked since 10:20",
+      "link_words": "linked since 16:20",
       "probes": [
         {
           "id": "media",
@@ -907,7 +907,7 @@
           "target": "10.0.0.51:32400",
           "status": "down",
           "since": 1796249580.0,
-          "line": "down since 16:13 · Connection refused",
+          "line": "down since 22:13 · Connection refused",
           "reason": "Connection refused",
           "ms": null,
           "after": null,
@@ -934,7 +934,7 @@
       "machine": "anvil",
       "peer": true,
       "unreachable": null,
-      "link_words": "linked since 10:20",
+      "link_words": "linked since 16:20",
       "probes": [
         {
           "id": "pool",
@@ -977,7 +977,7 @@
       "here": false,
       "state": "up",
       "since": 1796228400.0,
-      "link_words": "linked since 10:20",
+      "link_words": "linked since 16:20",
       "reason": "",
       "lamp": "red",
       "tasks_count": 1,
@@ -995,7 +995,7 @@
       "here": false,
       "state": "up",
       "since": 1796228400.0,
-      "link_words": "linked since 10:20",
+      "link_words": "linked since 16:20",
       "reason": "",
       "lamp": "green",
       "tasks_count": 1,
@@ -1013,7 +1013,7 @@
       "here": false,
       "state": "down",
       "since": 1796235600.0,
-      "link_words": "unreachable since 12:20: No route to host",
+      "link_words": "unreachable since 18:20: No route to host",
       "reason": "No route to host",
       "lamp": "grey",
       "tasks_count": 0,

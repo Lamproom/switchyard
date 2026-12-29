@@ -1771,6 +1771,8 @@ mod tests {
     /// and verifies they stay in sync with the wire format.
     #[test]
     fn the_phone_fixtures_are_current() {
+        // Written on the desktop and checked on a place in UTC: one zone.
+        crate::schedule::UTC_LABELS.set(true);
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../android/app/src/test/resources/demo");
         let files = [
             ("screen.json", serde_json::to_string_pretty(&demo::screen()).unwrap() + "\n"),

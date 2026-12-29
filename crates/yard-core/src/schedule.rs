@@ -295,13 +295,29 @@ impl Schedule {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Labels in UTC on this thread, for fixtures that must read the same in
+    /// every time zone (the desktop's and a place's UTC container).
+    pub(crate) static UTC_LABELS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `t` as a label reads it: local time, or UTC under `UTC_LABELS` in tests.
+fn label_time(t: f64) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    #[cfg(test)]
+    if UTC_LABELS.get() {
+        return chrono::Utc.timestamp_opt(t as i64, 0).single().map(|d| d.fixed_offset());
+    }
+    chrono::Local.timestamp_opt(t as i64, 0).single().map(|d| d.fixed_offset())
+}
+
 /// How a board names a run: "03:00" when it is less than a day away, "Tue
 /// 03:00" within the week, "Dec 1" after that. Each form stays true until the
 /// run happens, so a label sent once never needs correcting.
 pub fn next_label(next: f64, now: f64) -> String {
     const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let Some(t) = chrono::Local.timestamp_opt(next as i64, 0).single() else { return String::new() };
+    let Some(t) = label_time(next) else { return String::new() };
     // One in the past as well: a slot that was missed.
     let ahead = (next - now).abs();
     if ahead < 23.0 * 3600.0 {
