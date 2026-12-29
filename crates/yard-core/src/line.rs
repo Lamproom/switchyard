@@ -220,17 +220,21 @@ impl Plan {
     /// The timeline's x range in seconds from now: back to the earliest row
     /// and on past the projection, with a little room either side.
     pub fn span(&self) -> (f64, f64) {
-        let bars = || self.tracks.iter().flat_map(|t| t.bars.iter().map(|b| &b.row));
-        let from = self
-            .rows
-            .iter()
-            .chain(bars())
-            .map(|r| r.asked.min(r.start))
-            .chain(self.tracks.iter().flat_map(|t| t.downs.iter().map(|d| d.0)))
-            .chain(self.stranded.iter().map(|s| -s.waited))
-            .fold(0.0, f64::min)
-            .max(-WINDOW_SECS);
-        let to = self.rows.iter().chain(bars()).map(|r| r.end).fold(0.0, f64::max);
+        let (from, to) = if self.tracks.is_empty() {
+            let from = self.rows.iter().map(|r| r.asked.min(r.start)).fold(0.0, f64::min).max(-WINDOW_SECS);
+            let to = self.rows.iter().map(|r| r.end).fold(0.0, f64::max);
+            (from, to)
+        } else {
+            let bars = || self.tracks.iter().flat_map(|t| t.bars.iter().map(|b| &b.row));
+            let from = bars()
+                .map(|r| r.start)
+                .chain(self.tracks.iter().flat_map(|t| t.downs.iter().map(|d| d.0)))
+                .chain(self.stranded.iter().map(|s| -s.waited))
+                .fold(0.0, f64::min)
+                .max(-WINDOW_SECS);
+            let to = bars().map(|r| r.end).fold(0.0, f64::max);
+            (from, to)
+        };
         let pad = ((to - from) * 0.02).max(5.0);
         (from - pad, to.max(60.0) + pad)
     }
@@ -580,47 +584,7 @@ pub struct Bar {
     pub detail: String,
 }
 
-impl Track {
-    /// What follows the last bar of `line` when it runs or waits: the repos
-    /// of its running and projected bars not labelled inside, "launchpad,
-    /// then liner-notes".
-    pub fn tail(&self, line: usize, inside: impl Fn(&Bar) -> bool) -> Option<(f64, String)> {
-        let live: Vec<&Bar> =
-            self.bars.iter().filter(|b| b.line == line && matches!(b.row.kind, RowKind::Running | RowKind::Next)).collect();
-        let end = live.iter().map(|b| b.row.end).reduce(f64::max)?;
-        let names: Vec<String> =
-            live.iter().filter(|b| !inside(b)).map(|b| if b.from.is_empty() { b.what.clone() } else { b.from.clone() }).collect();
-        (!names.is_empty()).then(|| (end, names.join(", then ")))
-    }
-}
-
 impl Plan {
-    /// The longest label that follows a track's last bar, in characters:
-    /// the room a board keeps right of the plot so it fits after the bar.
-    pub fn tail_chars(&self) -> usize {
-        let mut best = 0usize;
-        for t in &self.tracks {
-            for line in 0..t.lines {
-                let mut count = 0usize;
-                let mut chars = 0usize;
-                for b in &t.bars {
-                    if b.line == line && matches!(b.row.kind, RowKind::Running | RowKind::Next) {
-                        if count > 0 {
-                            chars += 7; // ", then "
-                        }
-                        let name = if b.from.is_empty() { b.what.as_str() } else { b.from.as_str() };
-                        chars += name.chars().count();
-                        count += 1;
-                    }
-                }
-                if count > 0 && chars > best {
-                    best = chars;
-                }
-            }
-        }
-        best
-    }
-
     /// Each track's top (from the top of the tracks) and height, then the
     /// waiting row's top.
     pub fn track_layout(&self) -> (Vec<(f64, f64)>, f64) {
@@ -1317,8 +1281,6 @@ mod tests {
         // It starts when the first job there should end, on hoarfrost's track.
         let bar = p.tracks[0].bars.iter().find(|b| b.row.id == "ia").unwrap();
         assert_eq!((bar.row.kind, bar.row.start), (RowKind::Next, 118.0));
-        assert_eq!(p.tracks[0].tail(bar.line, |_| false).unwrap().1, "plos-origins, then idle-apocrypha");
-        assert_eq!(p.tail_chars(), "plos-origins, then idle-apocrypha".len());
         // Rime ran within the hour, so it keeps its depot.
         assert_eq!(p.depots[1].name, "rime");
         assert!(p.depots[1].jobs.is_empty() && p.depots[1].lamp == Lamp::Idle);
@@ -1348,5 +1310,26 @@ mod tests {
         let (m, tasks) = line();
         let p = plan(&m, &tasks, &[], 10_000.0);
         assert!(p.depots.is_empty() && p.tracks.is_empty() && p.stranded.is_empty());
+    }
+
+    #[test]
+    fn tracks_span_follows_tracks_not_serial_rows() {
+        let now = 10_000.0;
+        let mut m = MainlineView { queue: vec!["a".into(), "b".into()], ..Default::default() };
+        m.asked.insert("a".into(), now - 1800.0);
+        m.asked.insert("b".into(), now - 1800.0);
+        m.waits.insert("a".into(), LineWait { lanes: vec!["hoarfrost".into()], why: vec!["hoarfrost full".into()] });
+        m.waits.insert("b".into(), LineWait { lanes: vec![HERE.into()], why: vec!["here full".into()] });
+        let tasks = vec![
+            task("a", "repo-a · build", Phase::Queued, now - 1800.0, Some(600.0)),
+            task("b", "repo-b · test", Phase::Queued, now - 1800.0, Some(600.0)),
+        ];
+        let places = vec![place("hoarfrost", "up", &[])];
+        let p = plan(&m, &tasks, &places, now);
+        assert!(!p.tracks.is_empty());
+        assert!(p.rows.iter().map(|r| r.end).fold(0.0, f64::max) >= 1200.0);
+        let (a, b) = p.span();
+        assert!(b > 600.0 && b < 1000.0, "expected track span end near 600s, got {b}");
+        assert!(a > -100.0, "expected track span start near 0s, got {a}");
     }
 }

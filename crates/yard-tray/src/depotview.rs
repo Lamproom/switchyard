@@ -3,7 +3,7 @@
 //! below for a job no place can take now, and the timeline one track per
 //! place. `yard_core::line::plan` works out both; this paints them.
 
-use crate::draw::{self, border, caution, dim, fg, frost, go, idle, ink, mono, panel, stop, tile, well};
+use crate::draw::{self, border, caution, dim, fg, frost, go, idle, ink, mono, stop, tile, well};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Painter, Rect, Sense, Shape, Stroke, StrokeKind};
 use yard_core::line::{Bar, Depot, Lamp, Plan, RowKind, Track, WAIT_ROW_H};
 use yard_core::model::clock;
@@ -226,11 +226,8 @@ pub fn tracks(ui: &mut egui::Ui, plan: &Plan) -> Option<String> {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     let p = ui.painter().with_clip_rect(rect);
     let font = mono(10.5);
-    let char_w = p.layout_no_wrap("0000000000".into(), font.clone(), fg()).size().x / 10.0;
     let (a, b) = plan.span();
-    let room = rect.width() - LABEL_W - RIGHT_PAD;
-    let tail = if plan.tail_chars() > 0 { plan.tail_chars() as f32 * char_w + 8.0 } else { 0.0 };
-    let plot = (room - tail.min(room * 0.4)).max(40.0);
+    let plot = (rect.width() - LABEL_W - RIGHT_PAD).max(40.0);
     let x = |t: f64| rect.left() + LABEL_W + ((t.clamp(a, b) - a) / (b - a)) as f32 * plot;
     let top = rect.top() + AXIS_H;
     let bottom = top + plan.tracks_height() as f32;
@@ -302,7 +299,6 @@ fn track(p: &Painter, plan: &Plan, x: &impl Fn(f64) -> f32, a: f64, tr: &Track, 
     for d in &tr.downs {
         hatch(p, Rect::from_min_max(pos2(x(d.0), top + 3.0), pos2(x(d.1), top + h - 3.0)), stop(), 5.0);
     }
-    let mut inside_labels: Vec<Option<String>> = Vec::with_capacity(tr.bars.len());
     for b in &tr.bars {
         let mid = plan.line_mid(top as f64, b.line) as f32;
         let (r0, r1) = (x(b.row.start), x(b.row.end).max(x(b.row.start) + 2.0));
@@ -330,23 +326,8 @@ fn track(p: &Painter, plan: &Plan, x: &impl Fn(f64) -> f32, a: f64, tr: &Track, 
             let c = if b.row.kind == RowKind::Next { frost() } else { ink() };
             p.add(Shape::convex_polygon(vec![pos2(r0 + 3.0, mid), pos2(r0 + 7.0, mid - 3.0), pos2(r0 + 7.0, mid + 3.0)], c, Stroke::NONE));
         }
-        let label = inside(p, x, b);
-        if let Some(ref lbl) = label {
+        if let Some(lbl) = inside(p, x, b) {
             p.text(pos2(r0 + if clipped { 13.0 } else { 5.0 }, mid), Align2::LEFT_CENTER, lbl, mono(10.0), ink());
         }
-        inside_labels.push(label);
-    }
-    let has_inside = |target: &Bar| tr.bars.iter().zip(&inside_labels).any(|(b, l)| std::ptr::eq(b, target) && l.is_some());
-    for l in 0..tr.lines {
-        let Some((end, text)) = tr.tail(l, has_inside) else { continue };
-        let mid = plan.line_mid(top as f64, l) as f32;
-        let tw = p.layout_no_wrap(text.clone(), mono(10.5), dim()).size().x;
-        let mut tx = x(end) + 5.0;
-        if tx + tw > right - 4.0 {
-            // No room after it: over its end, on a backdrop.
-            tx = (right - tw - 8.0).max(left + LABEL_W + 2.0);
-            p.rect_filled(Rect::from_min_size(pos2(tx - 5.0, mid - 7.0), vec2(tw + 10.0, 14.0)), CornerRadius::same(6), panel());
-        }
-        p.text(pos2(tx, mid), Align2::LEFT_CENTER, text, mono(10.5), dim());
     }
 }

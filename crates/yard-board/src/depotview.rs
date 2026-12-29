@@ -364,28 +364,22 @@ fn set(cr: &cairo::Context, c: (f64, f64, f64), a: f64) {
     cr.set_source_rgba(c.0, c.1, c.2, a);
 }
 
-/// A character of the chart's 10.5 px monospace, about.
-const CHAR_W: f64 = 6.4;
-
-/// How wide the plot is in a chart `w` wide: what is left of the names, the
-/// pad and the longest label that follows a bar (up to 40% of it).
-fn plot_w(p: &Plan, w: f64) -> f64 {
-    let room = w - LABEL_W - RIGHT_PAD;
-    let tail = if p.tail_chars() > 0 { p.tail_chars() as f64 * CHAR_W + 8.0 } else { 0.0 };
-    (room - tail.min(room * 0.4)).max(40.0)
+/// How wide the plot is in a chart `w` wide.
+fn plot_w(w: f64) -> f64 {
+    (w - LABEL_W - RIGHT_PAD).max(40.0)
 }
 
 /// The timeline's x for `t` seconds from now, in a chart `w` wide.
 fn xf(p: &Plan, w: f64) -> impl Fn(f64) -> f64 {
     let (a, b) = p.span();
-    let plot = plot_w(p, w);
+    let plot = plot_w(w);
     move |t: f64| LABEL_W + (t.clamp(a, b) - a) / (b - a) * plot
 }
 
 /// What is under the pointer at (`x`, `y`) in a chart `w` wide.
 pub fn hit(p: &Plan, w: f64, x: f64, y: f64) -> Option<(Option<String>, String)> {
     let (a, b) = p.span();
-    let plot = plot_w(p, w);
+    let plot = plot_w(w);
     if x < LABEL_W - 2.0 {
         return None;
     }
@@ -528,7 +522,6 @@ fn draw_track(p: &Plan, cr: &cairo::Context, x: &impl Fn(f64) -> f64, a: f64, tr
     for d in &tr.downs {
         hatch(cr, ink.stop, x(d.0), x(d.1), top + 3.0, h - 6.0, 5.0);
     }
-    let mut inside_labels: Vec<Option<String>> = Vec::with_capacity(tr.bars.len());
     for b in &tr.bars {
         let mid = p.line_mid(top, b.line);
         let (bt, ht) = (mid - 5.5, 11.0);
@@ -565,31 +558,13 @@ fn draw_track(p: &Plan, cr: &cairo::Context, x: &impl Fn(f64) -> f64, a: f64, tr
             show(cr, r0 + 2.0, mid + 3.5, "◂");
             cr.set_font_size(10.5);
         }
-        let label = inside(cr, x, b);
-        if let Some(ref lbl) = label {
+        if let Some(lbl) = inside(cr, x, b) {
             cr.select_font_face("monospace", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
             cr.set_font_size(10.0);
             set(cr, ink.ink, 1.0);
-            show(cr, r0 + if clipped { 13.0 } else { 5.0 }, mid + 3.5, lbl);
+            show(cr, r0 + if clipped { 13.0 } else { 5.0 }, mid + 3.5, &lbl);
             cr.select_font_face("monospace", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
             cr.set_font_size(10.5);
         }
-        inside_labels.push(label);
-    }
-    let has_inside = |target: &Bar| tr.bars.iter().zip(&inside_labels).any(|(b, l)| std::ptr::eq(b, target) && l.is_some());
-    for line in 0..tr.lines {
-        let Some((end, text)) = tr.tail(line, has_inside) else { continue };
-        let mid = p.line_mid(top, line);
-        let tw = text_w(cr, &text);
-        let mut tx = x(end) + 5.0;
-        if tx + tw > right - 4.0 {
-            // No room after it: over its end, on a backdrop.
-            tx = (right - tw - 8.0).max(LABEL_W + 2.0);
-            set(cr, ink.panel, 1.0);
-            crate::tile::rounded(cr, tx - 5.0, mid - 7.0, tw + 10.0, 14.0, 6.0);
-            let _ = cr.fill();
-        }
-        set(cr, ink.dim, 1.0);
-        show(cr, tx, mid + 3.5, &text);
     }
 }
