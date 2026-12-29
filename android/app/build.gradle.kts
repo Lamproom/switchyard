@@ -24,8 +24,8 @@ android {
         applicationId = "io.github.nathanielinman.switchyard"
         minSdk = 29
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.16.2"
+        versionCode = 4
+        versionName = "0.16.3"
     }
 
     signingConfigs {
