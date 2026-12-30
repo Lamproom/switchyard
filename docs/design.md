@@ -1100,10 +1100,12 @@ to stderr, leaving stdout the command's own.
    directory>`, rsync's quick check) and answers which files it lacks. Only
    those go, in `serve_put` chunks, so a second run sends only what changed;
    `serve_staged` checks that all arrived and makes the stage the last one.
-   The log says "1203 files, 4 sent to frost (61 KB) in 0.3s". Opening a
-   stage also starts a sweep of the old ones, one at a time per place and
-   beside the request: deleting trees can take minutes on spinning disks, and
-   the sender takes a place that says nothing for five minutes as down.
+   A file deleted here while it is sent, or an image's source written to,
+   starts the listing over, up to four times. The log says "1203 files, 4
+   sent to frost (61 KB) in 0.3s". Opening a stage also starts a sweep of the
+   old ones, one at a time per place and beside the request: deleting trees
+   can take minutes on spinning disks, and the sender takes a place that says
+   nothing for five minutes as down.
 2. **Hand-over.** `serve_exec` gives the place the job: the stage, the
    command, the folder in the tree, the image, the memory it asks for, its
    caches, `also`, volumes and outputs, and the environment `[remote].env`
@@ -1119,10 +1121,11 @@ to stderr, leaving stdout the command's own.
    stage, and follows that one: a stage is one run, however often it is handed
    over, so nothing runs twice.
 3. **Image.** On the place, as part of its run: tagged `yard/<repo>:<hash>`
-   from the Dockerfile and the files its `COPY` and `ADD` lines take; built
-   from the staged tree only when that tag is missing, its log in the run's
-   log. The newest three tags of a repo are kept, always keeping the tag just
-   built and any tag another live run is starting with.
+   from the Dockerfile and the files its `COPY` and `ADD` lines take, their
+   modes included; built from the staged tree only when that tag is missing,
+   its log in the run's log. `<repo>` is the main checkout's name, so a repo's
+   worktrees share its images. The newest six tags of a repo are kept, always
+   keeping the tag just built and any tag another live run is starting with.
 4. **Container.** `docker run -d --init` named `yard-<run>`, with labels
    `yard.run`, `yard.task` and `yard.owner` (the place's own daemon), the
    tree at `/src` (working directory the exec's own, relative to its root),

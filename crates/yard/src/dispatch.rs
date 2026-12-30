@@ -337,12 +337,27 @@ pub fn run(spec: &RunSpec, r: &RemoteSpec, path: &str) -> Result<i32> {
     end(&mut log, code, oom, if code == 0 { last } else { 3 })
 }
 
-/// The files of the tree and its `also` folders as the place stages them.
-fn entries(r: &RemoteSpec) -> Result<(Vec<FileEntry>, Vec<PathBuf>, Vec<String>), String> {
+/// The files of the tree and its `also` folders as the place stages them, and
+/// where each is here. The tree's own come first, sorted.
+struct Tree {
+    files: Vec<FileEntry>,
+    from: Vec<PathBuf>,
+}
+
+impl Tree {
+    /// Whether a file still is what it was when it was listed.
+    fn as_listed(&self, i: usize) -> bool {
+        let (Some(f), Some(p)) = (self.files.get(i), self.from.get(i)) else { return false };
+        f.link.is_some()
+            || std::fs::symlink_metadata(p)
+                .is_ok_and(|m| m.len() == f.size && crate::stage::mtime_ns(&m) == f.mtime && crate::stage::mode(&m) == f.mode)
+    }
+}
+
+fn entries(r: &RemoteSpec) -> Result<Tree, String> {
     let raw_files = tree_files(&r.root)?;
     let mut out = Vec::with_capacity(raw_files.len());
     let mut from = Vec::with_capacity(raw_files.len());
-    let mut files = Vec::with_capacity(raw_files.len());
     let mut push_meta = |p: PathBuf, m: std::fs::Metadata, to: String| {
         let link =
             m.file_type().is_symlink().then(|| std::fs::read_link(&p).map(|t| t.to_string_lossy().replace('\\', "/")).unwrap_or_default());
@@ -358,7 +373,6 @@ fn entries(r: &RemoteSpec) -> Result<(Vec<FileEntry>, Vec<PathBuf>, Vec<String>)
     for (f, m) in raw_files {
         let p = r.root.join(&f);
         push_meta(p, m, format!("src/{f}"));
-        files.push(f);
     }
     for (here, name, _) in alsos(&r.root, &r.also) {
         for f in also_files(&here)? {
@@ -368,7 +382,7 @@ fn entries(r: &RemoteSpec) -> Result<(Vec<FileEntry>, Vec<PathBuf>, Vec<String>)
             }
         }
     }
-    Ok((out, from, files))
+    Ok(Tree { files: out, from })
 }
 
 /// Sends the tree and hands the job over: the stage it is in and the run
@@ -387,11 +401,90 @@ fn send(
         let _ = writeln!(log, "switchyard: {e}");
         Stop::Code(1)
     };
-    let (files, from, tree) = entries(r).map_err(|e| failed(log, e))?;
-    let t = Instant::now();
+    // A file that goes or changes while the tree is sent (an editor's, another
+    // agent's): sent again as it is then.
+    let mut tries = 0;
+    let (stage, tag) = loop {
+        tries += 1;
+        let files = entries(r).map_err(|e| failed(log, e))?;
+        match send_tree(r, &files, tries < TREE_TRIES, reach, log, stop)? {
+            Ok(sent) => break sent,
+            Err(why) => {
+                let _ = writeln!(log, "switchyard: {why} while the tree was sent, sending it again");
+            }
+        }
+    };
+    // The caller's variables the job gets: those `[remote].env` names, and
+    // Switchyard's own (the place sets its own run's).
+    let env = std::env::vars()
+        .filter(|(k, _)| (k.starts_with("YARD_") && !matches!(k.as_str(), "YARD_SCRATCH" | "YARD_LOG")) || r.env.contains(k))
+        .collect();
+    let job = ServeJob {
+        stage: stage.clone(),
+        from: d.from.clone(),
+        place: r.place.clone(),
+        from_owner: r.owner.clone(),
+        from_run: spec.run,
+        repo: r.repo.clone(),
+        argv: argv.to_vec(),
+        env,
+        mem: r.mem,
+        image: r.image.replace('\\', "/"),
+        tag,
+        rel: r.rel.clone(),
+        outputs: r.outputs.clone(),
+        caches: r.caches.clone(),
+        cache_key: r.cache_key.clone(),
+        also: r.also.clone(),
+        volumes: r.volumes.iter().map(|(v, _)| v.clone()).collect(),
+        gpu: r.gpu,
+    };
+    let Some(link) = reach.link.as_mut() else { return Err(Stop::Down("no link".into())) };
+    let a = match link.ask(&Request::ServeExec { job: Box::new(job) }, ANSWER) {
+        Ok(a) => a,
+        // It may have taken the job before the link went: to go on elsewhere
+        // now would run the command twice.
+        Err(why) => return taken(reach, &stage, why, log, stop),
+    };
+    match (a.ok, a.run) {
+        (true, Some(run)) => {
+            let _ = writeln!(log, "{} took it as {} (run {run})", r.place, a.task.unwrap_or_default());
+            Ok((stage, run))
+        }
+        _ => Err(Stop::Down(refused(a.error.unwrap_or_else(|| "it did not take the job".into())))),
+    }
+}
+
+/// How often a tree that changes while it is sent is sent.
+const TREE_TRIES: usize = 4;
+
+/// Why a place said no, in words when it is too old to know the request.
+fn refused(e: String) -> String {
+    if too_old(&e) {
+        format!("its Switchyard takes no execs yet ({e}): update it")
+    } else {
+        e
+    }
+}
+
+/// Sends the tree as listed in `t`: the stage it is in there and the tag of
+/// its image. The inner Err says what moved meanwhile, when it may be sent
+/// again (`again`).
+fn send_tree(
+    r: &RemoteSpec,
+    t: &Tree,
+    again: bool,
+    reach: &mut Reach,
+    log: &mut File,
+    stop: &Path,
+) -> Result<Result<(String, String), String>, Stop> {
+    let failed = |log: &mut File, e: String| {
+        let _ = writeln!(log, "switchyard: {e}");
+        Stop::Code(1)
+    };
+    let began = Instant::now();
     let key = format!("{:016x}", crate::remote::fnv(format!("{}\n{}", r.owner, r.root.display()).as_bytes()));
-    let refused = |e: String| if too_old(&e) { format!("its Switchyard takes no execs yet ({e}): update it") } else { e };
-    let a = reach.ask(&LinkVerb::ServeStage { key, files: files.clone() }, ANSWER).map_err(Stop::Down)?;
+    let a = reach.ask(&LinkVerb::ServeStage { key, files: t.files.clone() }, ANSWER).map_err(Stop::Down)?;
     let (Some(stage), Some(want)) = (a.stage.clone(), a.want.clone()) else {
         return Err(Stop::Down(refused(a.error.unwrap_or_else(|| "it did not open a stage".into()))));
     };
@@ -399,11 +492,15 @@ fn send(
     let mut bytes = 0u64;
     let mut buf = vec![0u8; CHUNK];
     for i in &want {
-        let (Some(f), Some(p)) = (files.get(*i), from.get(*i)) else { continue };
+        let (Some(f), Some(p)) = (t.files.get(*i), t.from.get(*i)) else { continue };
         if stop.exists() {
             return Err(Stop::Stopped);
         }
-        let mut file = File::open(p).map_err(|e| failed(log, format!("{}: {e}", p.display())))?;
+        let mut file = match File::open(p) {
+            Ok(f) => f,
+            Err(e) if again && e.kind() == std::io::ErrorKind::NotFound => return Ok(Err(format!("{} went", p.display()))),
+            Err(e) => return Err(failed(log, format!("{}: {e}", p.display()))),
+        };
         loop {
             let mut got = 0;
             while got < CHUNK {
@@ -426,53 +523,27 @@ fn send(
     if !a.ok {
         return Err(Stop::Down(a.error.unwrap_or_else(|| "the tree did not arrive whole".into())));
     }
+    // The tag names what the image is built from, which is the tree there. A
+    // file that is no longer as listed may have gone in either way.
+    let (mut tag, copied) = image_tag(r, t);
+    let moved = copied.iter().find(|i| !t.as_listed(**i)).and_then(|i| t.files.get(*i));
+    if let Some(f) = moved {
+        if again {
+            return Ok(Err(format!("{} changed", f.path.trim_start_matches("src/"))));
+        }
+        // It changes all the time: an image of its own, for this run only.
+        tag = format!("{tag}-{stage}");
+    }
     let _ = writeln!(
         log,
         "{} files, {} sent to {} ({}) in {:.1}s",
-        files.len(),
+        t.files.len(),
         want.len(),
         r.place,
         yard_core::size::human(bytes),
-        t.elapsed().as_secs_f64()
+        began.elapsed().as_secs_f64()
     );
-    // The caller's variables the job gets: those `[remote].env` names, and
-    // Switchyard's own (the place sets its own run's).
-    let env = std::env::vars()
-        .filter(|(k, _)| (k.starts_with("YARD_") && !matches!(k.as_str(), "YARD_SCRATCH" | "YARD_LOG")) || r.env.contains(k))
-        .collect();
-    let job = ServeJob {
-        stage: stage.clone(),
-        from: d.from.clone(),
-        place: r.place.clone(),
-        from_owner: r.owner.clone(),
-        from_run: spec.run,
-        repo: r.repo.clone(),
-        argv: argv.to_vec(),
-        env,
-        mem: r.mem,
-        image: r.image.replace('\\', "/"),
-        tag: image_tag(r, &tree),
-        rel: r.rel.clone(),
-        outputs: r.outputs.clone(),
-        caches: r.caches.clone(),
-        cache_key: r.cache_key.clone(),
-        also: r.also.clone(),
-        volumes: r.volumes.iter().map(|(v, _)| v.clone()).collect(),
-        gpu: r.gpu,
-    };
-    let a = match link.ask(&Request::ServeExec { job: Box::new(job) }, ANSWER) {
-        Ok(a) => a,
-        // It may have taken the job before the link went: to go on elsewhere
-        // now would run the command twice.
-        Err(why) => return taken(reach, &stage, why, log, stop),
-    };
-    match (a.ok, a.run) {
-        (true, Some(run)) => {
-            let _ = writeln!(log, "{} took it as {} (run {run})", r.place, a.task.unwrap_or_default());
-            Ok((stage, run))
-        }
-        _ => Err(Stop::Down(refused(a.error.unwrap_or_else(|| "it did not take the job".into())))),
-    }
+    Ok(Ok((stage, tag)))
 }
 
 /// The link went before the place answered `serve_exec`: asks it, for as long
@@ -1092,19 +1163,24 @@ fn fnv_update(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
-/// The image tag for this tree: its Dockerfile and the files it copies.
-fn image_tag(r: &RemoteSpec, files: &[String]) -> String {
+/// The image tag for this tree, from its Dockerfile and the files that one
+/// copies (their names, modes and bytes), and which files of `t` those are.
+fn image_tag(r: &RemoteSpec, t: &Tree) -> (String, Vec<usize>) {
     let text = std::fs::read_to_string(r.root.join(&r.image)).unwrap_or_default();
     let mut h = crate::remote::fnv(text.as_bytes());
     let sources = copied(&text);
     let mut buf = [0u8; 64 * 1024];
-    for f in files {
-        let wanted = sources.iter().any(|s| s.is_empty() || f == s || f.starts_with(&format!("{s}/")));
+    let mut used = vec![];
+    for (i, (entry, from)) in t.files.iter().zip(&t.from).enumerate() {
+        let Some(f) = entry.path.strip_prefix("src/") else { continue };
+        let wanted = sources.iter().any(|s| s.is_empty() || f == s || f.strip_prefix(s.as_str()).is_some_and(|rest| rest.starts_with('/')));
         if wanted {
+            used.push(i);
             h = fnv_update(0xcbf2_9ce4_8422_2325, &h.to_le_bytes());
             h = fnv_update(h, f.as_bytes());
             h = fnv_update(h, &[0]);
-            if let Ok(mut file) = std::fs::File::open(r.root.join(f)) {
+            h = fnv_update(h, &entry.mode.to_le_bytes());
+            if let Ok(mut file) = File::open(from) {
                 loop {
                     match file.read(&mut buf) {
                         Ok(0) | Err(_) => break,
@@ -1112,17 +1188,24 @@ fn image_tag(r: &RemoteSpec, files: &[String]) -> String {
                     }
                 }
             }
+        } else if f == r.image.replace('\\', "/") {
+            used.push(i);
         }
     }
-    let repo: String = r
-        .repo
+    // Named for the main checkout: worktrees come and go, and an image that
+    // only a deleted one's name leads to is never pruned.
+    let repo = main_root(&r.root)
+        .filter(|_| r.root.join(".git").exists())
+        .and_then(|m| m.file_name().map(|n| n.to_string_lossy().to_string()))
+        .unwrap_or_else(|| r.repo.clone());
+    let repo: String = repo
         .to_lowercase()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '-' })
         .collect::<String>()
         .trim_matches(['.', '_', '-'])
         .to_string();
-    format!("yard/{}:{h:016x}", if repo.is_empty() { "repo" } else { &repo })
+    (format!("yard/{}:{h:016x}", if repo.is_empty() { "repo" } else { &repo }), used)
 }
 
 /// What a Dockerfile's COPY and ADD lines take from the context, as paths
@@ -1346,16 +1429,34 @@ mod tests {
         std::fs::write(d.join("req.txt"), "a").unwrap();
         std::fs::write(d.join("main.c"), "x").unwrap();
         let r = RemoteSpec { root: d.clone(), image: "docker/Dockerfile".into(), repo: "My Repo".into(), ..Default::default() };
-        let files = vec!["main.c".to_string(), "req.txt".to_string()];
-        let t1 = image_tag(&r, &files);
+        let tree = || {
+            let from: Vec<PathBuf> = ["docker/Dockerfile", "main.c", "req.txt"].iter().map(|f| d.join(f)).collect();
+            let file = |p: &PathBuf| {
+                let m = std::fs::metadata(p).unwrap();
+                let path = format!("src/{}", p.strip_prefix(&d).unwrap().to_string_lossy().replace('\\', "/"));
+                FileEntry { path, size: m.len(), mtime: crate::stage::mtime_ns(&m), mode: crate::stage::mode(&m), link: None }
+            };
+            Tree { files: from.iter().map(file).collect(), from }
+        };
+        let first = tree();
+        let (t1, used) = image_tag(&r, &first);
         assert!(t1.starts_with("yard/my-repo:"), "{t1}");
-        let h0 = crate::remote::fnv(b"FROM alpine\nCOPY req.txt /r\n");
-        let expected = crate::remote::fnv(&[h0.to_le_bytes().as_slice(), b"req.txt", &[0], b"a"].concat());
-        assert_eq!(t1, format!("yard/my-repo:{expected:016x}"));
+        // Its Dockerfile and what that copies, and all of it as listed.
+        assert_eq!(used, [0, 2]);
+        assert!(used.iter().all(|i| first.as_listed(*i)));
         std::fs::write(d.join("main.c"), "y").unwrap();
-        assert_eq!(image_tag(&r, &files), t1);
-        std::fs::write(d.join("req.txt"), "b").unwrap();
-        assert_ne!(image_tag(&r, &files), t1);
+        assert_eq!(image_tag(&r, &tree()).0, t1);
+        std::fs::write(d.join("req.txt"), "longer").unwrap();
+        assert_ne!(image_tag(&r, &tree()).0, t1);
+        // Edited after it was listed: what was sent may be either.
+        assert!(!first.as_listed(2));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let before = image_tag(&r, &tree()).0;
+            std::fs::set_permissions(d.join("req.txt"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_ne!(image_tag(&r, &tree()).0, before);
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }
