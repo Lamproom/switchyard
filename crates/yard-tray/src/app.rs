@@ -1366,8 +1366,21 @@ impl App {
     // ------------------------------------------------------------- keys
 
     fn keys(&mut self, events: &[UiEvent], filter_focused: bool) {
+        // The next text is that of the key that opened the filter.
+        let mut opened = false;
         for e in events {
             if let UiEvent::Text(t) = e {
+                // The filter gets the keyboard only once it is drawn: what is
+                // typed before that, in the same frame, is the filter's already.
+                let early = self.focus_filter && !filter_focused && self.menu.is_none();
+                if std::mem::take(&mut opened) {
+                    continue;
+                }
+                if early {
+                    self.filter.push_str(t);
+                    self.filter_changed();
+                    continue;
+                }
                 // "#" is Shift and a digit on some layouts: only its text tells.
                 if t == "#" && self.mode == Mode::Inspection && self.menu.is_none() && !filter_focused {
                     self.perform(Act::FilterWith('#'), None);
@@ -1389,10 +1402,11 @@ impl App {
             }
             let fresh = self.held.down(code);
             let mods = Mods { shift: modifiers.shift, ctrl: modifiers.ctrl, alt: modifiers.alt, logo: modifiers.mac_cmd };
+            let early = self.focus_filter && !filter_focused;
             let focus = match &self.menu {
                 Some(m) if m.entry.is_some() => Focus::Entry,
                 Some(_) => Focus::Menu,
-                None if filter_focused => Focus::Filter,
+                None if filter_focused || early => Focus::Filter,
                 None => Focus::Page,
             };
             let ctx = Ctx { page: self.page(), focus, line: self.line_switch(), log_ready: self.log_guard.ready(Instant::now()) };
@@ -1404,8 +1418,13 @@ impl App {
             match (act, focus) {
                 (Act::Submit, Focus::Entry) => self.menu_entry_done(),
                 (Act::Submit, _) => self.perform(keys::enter(self.page(), false), Some(code)),
+                (_, Focus::Filter) if early && *key == Key::Backspace && !mods.chord() => {
+                    self.filter.pop();
+                    self.filter_changed();
+                }
                 _ => self.perform(act, Some(code)),
             }
+            opened = !early && self.focus_filter;
         }
     }
 
@@ -2438,7 +2457,7 @@ impl eframe::App for App {
             return;
         }
         let typing = self.filter_focused() || self.menu.as_ref().is_some_and(|m| m.entry.is_some());
-        self.key_events.extend(raw.events.iter().filter(|e| matches!(e, UiEvent::Key { .. })).cloned());
+        self.key_events.extend(raw.events.iter().filter(|e| matches!(e, UiEvent::Key { .. } | UiEvent::Text(_))).cloned());
         raw.events.retain(|e| match e {
             UiEvent::Key { key, .. } => typing && !matches!(key, Key::Tab | Key::Enter | Key::Escape),
             _ => true,
@@ -2552,8 +2571,7 @@ impl eframe::App for App {
         }
         draw::begin_frame();
         let ctx = ui.ctx().clone();
-        let mut events = std::mem::take(&mut self.key_events);
-        events.extend(ctx.input(|i| i.events.iter().filter(|e| matches!(e, UiEvent::Text(_))).cloned().collect::<Vec<_>>()));
+        let events = std::mem::take(&mut self.key_events);
         if self.visible {
             let filter_focused = self.filter_focused();
             self.keys(&events, filter_focused);
