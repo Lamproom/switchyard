@@ -30,7 +30,7 @@ tour; this is the spec.
 
 ## Non-goals
 
-- **Not an app launcher.** Use walker, fuzzel, rofi or anything else for that.
+- **Not an app launcher.** Use Concourse, fuzzel, rofi or anything else for that.
 - **Not a bar.** Switchyard is one module in your existing bar.
 - **Not CI.** It runs things on your own machines (this one, its peers and
   their places) for you to look at.
@@ -73,7 +73,7 @@ flowchart LR
   D <-- "local socket, JSON lines" --> B["yard-board (GTK4 layer-shell)<br/>or yard-tray (egui + tray icon)"]
   D <-- socket --> C["yard CLI"]
   D -- socket --> W["yard bar<br/>waybar module"]
-  B -. "anchor from" .-> H["Hyprland IPC"]
+  B -. "anchor from" .-> H["Gantry · compositor IPC"]
 ```
 
 There are three binaries:
@@ -636,7 +636,13 @@ half a second after it ended, and what it left is killed.
 
 ### Anchoring
 
-Waybar does not publish module geometry, so Switchyard asks the compositor.
+Gantry says which edge its bar is on (`bar_anchor::gantry`), so under it the
+panel opens at the bar on any compositor. Niri and sway do not say where another
+bar is: the board takes the edge a click gives, or assumes one, and
+`yard doctor` calls that a guess.
+
+Waybar does not publish module geometry, so under Hyprland Switchyard asks the
+compositor.
 When `yard toggle` runs from the bar's `on-click`, the cursor is still on the
 icon. It queries Hyprland's IPC socket directly (no `hyprctl` processes):
 
@@ -662,8 +668,8 @@ its own monitor and that click is spent.
 
 With `yard toggle
 --center` the panel opens centered on the monitor the cursor is on, which need
-not be the focused one. On a compositor other than Hyprland it opens centered
-wherever the compositor puts it.
+not be the focused one. A compositor that does not say where the cursor
+is picks the monitor itself.
 
 ### Board
 
@@ -1810,7 +1816,7 @@ tags = ["deploy"]
 [shelf]
 stale_days = 30       # unpinned tasks unused this long get a Shelf suggestion
 tools = "pacman"      # list installed programs with descriptions; or "none"
-binds = true          # list Hyprland key binds by description ("Label · search tags")
+binds = true          # list niri or Hyprland key binds by title ("Label · search tags")
 
 [[shelf.tool]]
 name = "didyoumean"

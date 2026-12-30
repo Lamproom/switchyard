@@ -17,18 +17,29 @@ for whatever you change.
 
 `cargo build --workspace --locked` and `cargo test --workspace --locked`.
 `crates/yard/tests/e2e.rs` drives a real daemon in a throwaway directory. The
-board needs gtk4-layer-shell; CI builds it with bar-anchor's
-`gtk4-layer-shell` action, and releases go through bar-anchor's shared release
-workflow (`.github/workflows/release.yml` calls it, then updates the package
-manifests).
+board needs gtk4-layer-shell. `.githooks/pre-push` is the gate; there is no GitHub Actions
+CI, and nothing runs the tests on macOS.
 
-CI builds and tests on Linux, macOS and Windows. A change to the daemon, CLI
-or runner works on all three, or degrades behind `cfg` with the reason in a
-comment.
+A change to the daemon, CLI or runner works on Linux, macOS and Windows, or
+degrades behind `cfg` with the reason in a comment.
 
-A workflow that commits (the release job's manifest update) authors the
-commit as `$GITHUB_ACTOR`, never `github-actions[bot]`: GitHub lists every
-author on `main` as a contributor.
+## Release
+
+A release is a `chore(release): bump to X.Y.Z` commit that moves the version
+in `Cargo.toml`, `Cargo.lock` and `android/app/build.gradle.kts` (its
+`versionCode` too) and adds its notes in `docs/releases/X.Y.Z.md`, in plain
+words for the user: what they will notice, not the commits. Then run
+`lamproom-release` (`~/Sites/bar-anchor/tools/release.sh`). It reads
+`release.toml`, tests locally, builds Linux (glibc and static musl) and
+Windows, publishes the GitHub release, renders and commits `Formula/` and
+`bucket/`, updates `lamproom-pkgbuilds` and installs here. macOS and `aarch64`
+Linux build from source. The phone app is no part of it: build it in
+`android/` (`lowprio ./gradlew --no-daemon --max-workers=4 testDebugUnitTest
+assembleRelease`) and `adb install -r` the APK from this desk, since an upgrade
+must be signed with the same key as the install.
+
+The places and peers run `yard` too, and `serve_*` changes need both ends:
+update them after a release (the homelab skill says how).
 
 ## Isolation
 
@@ -56,7 +67,7 @@ Commits are conventional, scoped by area: `board`, `tray`, `cli`, `yard`,
 
 The suite targets Linux, Windows and macOS. `platforms` in
 `docs/assets/suite.toml` lists where this app builds today, and `planned`
-what a port still owes; CI and the pre-push hook hold it to `platforms`.
+what a port still owes; the pre-push hook holds it to `platforms`.
 
 - Turn the hook on once per clone: `git config core.hooksPath .githooks`.
   Before a push it runs rustfmt and clippy for every platform listed (needs
@@ -79,13 +90,8 @@ what a port still owes; CI and the pre-push hook hold it to `platforms`.
 ## The installed copy
 
 This desk runs the released package, `lamproom-switchyard-bin` from
-[Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds), in `/usr/bin`. After a
-release is published:
-
-```sh
-gh workflow run update.yml -R Lamproom/pkgbuilds   # or wait up to two hours
-paru -Sy --pkgbuilds && paru -S lamproom-switchyard-bin
-```
+[Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds), in `/usr/bin`.
+`lamproom-release` updates it.
 
 Never copy a build into `~/.local/bin`: a shell would find that one and the
 bar the other. Test a build from `target/`.

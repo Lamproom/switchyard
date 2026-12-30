@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating Gantry bar of frosted pills, with Neovide open on ledger-api's invoice.ts. Switchyard's 3-aspect signal is amber with step bars: storefront is building on the main line. A click springs the board out of it on its Overview tab: the main line with storefront on it and ledger-api and android queued behind, their train of cars over an hour's timeline, then the pinned tasks with their letters. storefront finishes and ledger-api takes the line, then fails in tsc: the signal turns red, the editor underlines minimumCharge on line 212, android takes the line, and ledger-api waits under Needs you. A click on it opens its log on the TypeScript error, which acknowledges the failure: the signal is amber again, for android. The error is copied with its context and a click outside closes the board.">
+  <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating Gantry bar of frosted pills, with Neovide open on ledger-api's invoice.ts. Switchyard's 3-aspect signal is amber: storefront is building on the main line. A click springs the board out of it on its Overview tab: the main line with storefront on it and ledger-api and android queued behind, their train of cars over an hour's timeline, then the pinned tasks with their letters. storefront finishes and ledger-api takes the line, then fails in tsc: the signal turns red, the editor underlines minimumCharge on line 212, android takes the line, and ledger-api waits under Needs you. A click on it opens its log on the TypeScript error, which acknowledges the failure: the signal is amber again, for android. The error is copied with its context and a click outside closes the board.">
 </p>
 
 <!-- docs -->
@@ -57,7 +57,7 @@
   </tr>
   <tr>
     <td><b>The board</b></td>
-    <td>A layer-shell panel that grows out of your waybar icon</td>
+    <td>A layer-shell panel that grows out of your bar icon</td>
     <td>A menu bar icon that opens the board</td>
     <td>A tray icon that opens the board</td>
   </tr>
@@ -69,7 +69,7 @@
   </tr>
 </table>
 
-<p align="center"><sub>Every installer finishes with <code>yard setup</code>, which starts Switchyard at login and writes a starter config.</sub></p>
+<p align="center"><sub>The one-liners finish with <code>yard setup</code>, which starts Switchyard at login and writes a starter config. After paru, brew or scoop, run it once yourself.</sub></p>
 
 ---
 
@@ -158,6 +158,19 @@ cargo build && examples/demo/run-demo.sh
 | **Places** | Give a peer with Docker (a NAS or spare box running Switchyard) a `[serve]` table saying what it offers, name it in a `[[place]]` here, and add a `[remote]` table in a repo: that repo's execs run there, each over one attended link to the peer. The working tree (uncommitted changes too) goes over, only the files that changed, the image built once per Dockerfile change, output streamed back live with the real exit code, named output folders synced back, failed runs included, named build caches (`target`, `.godot`) kept on each place so runs start warm, and folders outside the repo a job reads (a sibling repository's data) sent along read only. Places are filled in order, each with its own cores, memory and job limits, read live from the peer (a job that has used more cores than a place offers waits for one that fits); one that cannot be reached is skipped for a minute with the reason, and the job goes on to the next. A run goes on at the place while this machine sleeps or its grant runs out, and its output waits there until it is collected. The main line strip shows a card per place with its jobs and load, and a red one with the reason when it is down; an idle place drops off after an hour unless `[mainline] show_idle_places = true`. `yard exec --on <place>` or `--here` picks; `yard places` shows each one. Scheduled work only goes to places marked `unattended = true`, so nothing on a timetable waits on a key that needs you. |
 | **Targets** | `target = "deck"` (or `web`, `steam`, any word) on a task that puts a repo somewhere makes its last good run's commit "what the deck has". The task's tile shows its place as a chip, amber when it is behind the repo's head or was built from uncommitted changes, and red when the last try failed; `yard where` prints the table. A deploy done by hand is recorded with `yard mark <id>` (or `--failed "deck asleep"`). Switchyard only learns the word; the task's own script knows where the place is. |
 | **Hooks** | `hooks.on_finish` runs your command after every finished run with `YARD_TASK`, `YARD_OUTCOME`, `YARD_TRIGGER`, `YARD_ERROR` and the run's log in its environment: file a todo when a nightly job fails, close it when the job passes. `hooks.on_missed` runs the same way when a scheduled slot did not happen. A hook that fails shows on the board. |
+| **Probes** | `[probe.<id>]` tables in `tasks.d` check that something is up: `http` (status, a keyword, days left on the certificate), `tcp`, `ping`, or a `cmd` whose exit code decides. Two failures in a row make one down, `after = "proxy"` holds an app's alert while the proxy in front of it is down, and only changes are recorded and handed to `hooks.on_probe`, so a check every minute costs nothing while all is well. `yard probes` shows each one. |
+| **Peers** | Run Switchyard on each machine and add a `[[peer]]` (its name, the ssh that reaches it, the host) for each other one: the daemon keeps a link to `yard link` there, shows its lamp and failures, copies its History, says when it went away and links again when it is back. `yard peers` lists them; the summary covers them all. The boards show the whole swarm: each peer's tiles under a chip of its own (dimmed, "unreachable since 14:02", while it is away), every machine's probes under Monitors, and a peer's log read over the link. A read-only link's key needs nobody; running or stopping a peer's tasks takes its `attended` key. |
+| **Summary** | `[summary] listen = "0.0.0.0:7377"` with `allow = ["192.168.1.0/24"]` serves `GET /summary`: each machine's lamp, failing and overdue tasks, probes down and next runs as JSON, for a house dashboard, with every job's last runs and every probe's last day hour by hour, and `GET /log/<machine>/<task>` the end of a task's latest log. Read-only, refused to anyone not allowed. `yard summary` prints the same JSON. |
+| **Inspection** | Optional: add `[inspection]` with `roots = ["~/code/*"]` and a tab lists every repo there with one lamp and the thing that most needs you: commits on no remote, old uncommitted work, merged worktrees and branches, bots committing to your repos. A card shows churn and bug hotspots, monthly rhythm, who writes the code and build output size, and holding <kbd>w</kbd> or <kbd>b</kbd> clears merged worktrees or branches. Tags from each remote (`github`, your org) filter the list. `yard inspect` prints the same in a terminal. |
+| **Anchoring** | The panel grows out of the icon you clicked, on any edge. [Gantry](https://github.com/Lamproom/gantry) says which edge it sits on, on any compositor; under another bar the click comes from Hyprland's IPC, and niri and sway get the panel at the bar's usual edge. `yard doctor` says which of these it found. |
+| **Variants** | Hold a tile (or <kbd>Shift</kbd> + its letter) for its variants: clean build, typed parameters with history (rerun yesterday's branch), open the log, open in your editor, a terminal in the repo, copy the exact command. |
+| **Guarded tasks** | `confirm = "hold"` makes a task fire only after a 1.2 second hold, of its tile, its letter or a row of its variants. `confirm = "type"` asks you to type its name. The daemon refuses anyone who did neither: `yard run` asks in a terminal and, without one, wants `--confirm <id>`. For deploys that drop users. |
+| **Keyboard** | Open it with a keybind and every tile has a letter. Two keystrokes run anything. `/` filters every task, ranked by how often and how recently you used each task. |
+| **Survives restarts** | Every phase runs in a systemd transient unit. Restarting your bar or the daemon never kills a running app or dev server, and the daemon picks running tasks back up. |
+| **Runtime watch rules** | Regexes on a running task's output raise throttled notifications, for errors that only show up 20 minutes in. |
+| **The Shelf** | A dense list for tasks you rarely run, your installed CLI tools with their descriptions, and your compositor key binds. Stale tasks get a quiet suggestion to move there. |
+| **Waybar module** | `yard bar` streams the aggregate state as waybar JSON. No polling: one idle process instead of a script per button per second. |
+| **Script headers** | Any script with `# @yard.label ...` comments becomes a task without a manifest. |
 
 ## On your phone
 
@@ -175,19 +188,6 @@ pairing link and QR code.
     <td width="25%" valign="top"><img src="docs/assets/screens/android/fleet.png" alt="Fleet view on Android: machine health cards, battery badge, paired hubs button and probes."><br><sub><b>Fleet</b>: machine health, battery, probes and paired hubs.</sub></td>
   </tr>
 </table>
-| **Probes** | `[probe.<id>]` tables in `tasks.d` check that something is up: `http` (status, a keyword, days left on the certificate), `tcp`, `ping`, or a `cmd` whose exit code decides. Two failures in a row make one down, `after = "proxy"` holds an app's alert while the proxy in front of it is down, and only changes are recorded and handed to `hooks.on_probe`, so a check every minute costs nothing while all is well. `yard probes` shows each one. |
-| **Peers** | Run Switchyard on each machine and add a `[[peer]]` (its name, the ssh that reaches it, the host) for each other one: the daemon keeps a link to `yard link` there, shows its lamp and failures, copies its History, says when it went away and links again when it is back. `yard peers` lists them; the summary covers them all. The boards show the whole swarm: each peer's tiles under a chip of its own (dimmed, "unreachable since 14:02", while it is away), every machine's probes under Monitors, and a peer's log read over the link. A read-only link's key needs nobody; running or stopping a peer's tasks takes its `attended` key. |
-| **Summary** | `[summary] listen = "0.0.0.0:7377"` with `allow = ["192.168.1.0/24"]` serves `GET /summary`: each machine's lamp, failing and overdue tasks, probes down and next runs as JSON, for a house dashboard, with every job's last runs and every probe's last day hour by hour, and `GET /log/<machine>/<task>` the end of a task's latest log. Read-only, refused to anyone not allowed. `yard summary` prints the same JSON. |
-| **Inspection** | Optional: add `[inspection]` with `roots = ["~/code/*"]` and a tab lists every repo there with one lamp and the thing that most needs you: commits on no remote, old uncommitted work, merged worktrees and branches, bots committing to your repos. A card shows churn and bug hotspots, monthly rhythm, who writes the code and build output size, and holding <kbd>w</kbd> or <kbd>b</kbd> clears merged worktrees or branches. Tags from each remote (`github`, your org) filter the list. `yard inspect` prints the same in a terminal. |
-| **Anchoring** | Reads the bar's position and your click from Hyprland's IPC, so the panel grows out of the icon on any edge. Falls back to a centered panel elsewhere. |
-| **Variants** | Hold a tile (or <kbd>Shift</kbd> + its letter) for its variants: clean build, typed parameters with history (rerun yesterday's branch), open the log, open in your editor, a terminal in the repo, copy the exact command. |
-| **Guarded tasks** | `confirm = "hold"` makes a task fire only after a 1.2 second hold, of its tile, its letter or a row of its variants. `confirm = "type"` asks you to type its name. The daemon refuses anyone who did neither: `yard run` asks in a terminal and, without one, wants `--confirm <id>`. For deploys that drop users. |
-| **Keyboard** | Open it with a keybind and every tile has a letter. Two keystrokes run anything. `/` filters every task, ranked by how often and how recently you used each task. |
-| **Survives restarts** | Every phase runs in a systemd transient unit. Restarting your bar or the daemon never kills a running app or dev server, and the daemon picks running tasks back up. |
-| **Runtime watch rules** | Regexes on a running task's output raise throttled notifications, for errors that only show up 20 minutes in. |
-| **The Shelf** | A dense list for tasks you rarely run, your installed CLI tools with their descriptions, and your compositor key binds. Stale tasks get a quiet suggestion to move there. |
-| **Waybar module** | `yard bar` streams the aggregate state as waybar JSON. No polling: one idle process instead of a script per button per second. |
-| **Script headers** | Any script with `# @yard.label ...` comments becomes a task without a manifest. |
 
 ## Install
 
@@ -242,7 +242,7 @@ menu bar or tray after `yard setup`. Skip to step 3.
 
 On **Linux**:
 
-**1. Put the signal in your bar.** In your waybar config:
+**1. Put the signal in your bar.** [Gantry](https://github.com/Lamproom/gantry) shows it by itself. In a waybar config:
 
 ```jsonc
 "custom/switchyard": {
@@ -267,7 +267,13 @@ The module's CSS class is the aggregate state (`idle`, `building`, `queued`,
 #custom-switchyard.ok       { color: #a3be8c; }
 ```
 
-**2. Bind a key** (Hyprland, Lua config):
+**2. Bind a key.** In niri's `config.kdl`:
+
+```kdl
+Mod+Y hotkey-overlay-title="Switchyard board" { spawn "yard" "toggle" "--center"; }
+```
+
+In Hyprland's Lua config:
 
 ```lua
 hl.bind("SUPER + Y", hl.dsp.exec_cmd("~/.local/bin/yard toggle --center"))
@@ -275,12 +281,12 @@ hl.bind("SUPER + Y", hl.dsp.exec_cmd("~/.local/bin/yard toggle --center"))
 
 or the classic syntax: `bind = SUPER, Y, exec, ~/.local/bin/yard toggle --center`.
 
-The Shelf lists your Hyprland binds by their descriptions, and its filter
+The Shelf lists your niri or Hyprland binds by their titles or descriptions, and its filter
 searches them. Words after a ` · ` are search tags, shown dimmer, so a bind
 you've forgotten turns up under what you'd type for it:
 
 ```lua
-hl.bind("SUPER + ALT + V", hl.dsp.exec_cmd("walker --provider clipboard"),
+hl.bind("SUPER + ALT + V", hl.dsp.exec_cmd("concourse clip"),
   { description = "Clipboard history · paste copy yank" })
 ```
 
@@ -451,13 +457,13 @@ opening it is only an animation. Design notes and the protocol are in
 
 ## Status
 
-Switchyard is young and built for one person's desktop first: Arch,
-Hyprland, waybar. CI builds and runs the end-to-end tests on Linux, macOS and
-Windows on every push; other wlroots compositors get the board without the
-anchoring. Issues and pull requests are welcome. CI checks the same three
-things you can run first: `cargo fmt --all --check`,
-`cargo clippy --workspace --all-targets -- -D warnings` and
-`cargo test --workspace`.
+Switchyard is young and built for one person's desktop first: Arch, niri and
+Gantry. Hyprland and waybar work as well, and other layer-shell compositors
+get the board without the anchoring. Issues and pull requests are welcome.
+There is no hosted CI: `.githooks/pre-push` (turn it on with
+`git config core.hooksPath .githooks`) runs `cargo fmt`, clippy for Linux,
+macOS and Windows, and the end-to-end tests on Linux and, under wine, for
+Windows. macOS is compiled and linted, not tested.
 
 ## License
 

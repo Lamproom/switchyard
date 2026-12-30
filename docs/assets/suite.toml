@@ -10,11 +10,11 @@ module = "custom/switchyard"
 # "Switchyard for <purpose>" in the README's list of the suite.
 purpose = "builds and deploys"
 # The "In the bar" cell of the suite table.
-lamp = "A 3-aspect build signal with step bars: green at rest, amber while building, red when a run fails"
+lamp = "A 3-aspect build signal: green at rest, amber while building or when something wants a look, red when a run fails or a probe is down"
 # Scripts and programs it replaced. dot-files' build fails if a doc still
 # mentions one outside a sentence that says it was replaced.
 retired = []
-# Where it builds and is checked today: the pre-push hook and CI hold it to
+# Where it builds and is checked today: the pre-push hook holds it to
 # this list. The suite targets Linux, Windows and macOS; a port moves a
 # platform here from `planned`.
 platforms = ["linux", "windows", "macos"]
