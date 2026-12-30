@@ -3,6 +3,7 @@
 //! remove once the tasks have run.
 
 use anyhow::{anyhow, bail, Result};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
 use yard_core::paths;
@@ -25,13 +26,13 @@ pub struct Job {
     pub note: Option<String>,
     /// Why it cannot become a task.
     pub problem: Option<String>,
+    /// The `NAME=value` lines above it, which are the ones cron gives it.
+    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Crontab {
     pub jobs: Vec<Job>,
-    /// `NAME=value` lines a task should still see.
-    pub env: Vec<(String, String)>,
     /// `MAILTO` and friends, left out.
     pub ignored_env: Vec<String>,
 }
@@ -39,6 +40,7 @@ pub struct Crontab {
 pub fn parse_crontab(text: &str) -> Crontab {
     let mut out = Crontab::default();
     let mut note: Vec<String> = vec![];
+    let mut env = BTreeMap::new();
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() {
@@ -53,7 +55,7 @@ pub fn parse_crontab(text: &str) -> Crontab {
             if CRON_ONLY.contains(&k.as_str()) {
                 out.ignored_env.push(k);
             } else {
-                out.env.push((k, v));
+                env.insert(k, v);
             }
             note.clear();
             continue;
@@ -73,6 +75,7 @@ pub fn parse_crontab(text: &str) -> Crontab {
                 cmd: String::new(),
                 note: note_text,
                 problem: Some("not a cron line".into()),
+                env: env.clone(),
             });
             continue;
         };
@@ -83,7 +86,7 @@ pub fn parse_crontab(text: &str) -> Crontab {
         } else {
             Schedule::parse(&schedule).err()
         };
-        out.jobs.push(Job { line: line.into(), schedule, cmd: cmd.replace("\\%", "%"), note: note_text, problem });
+        out.jobs.push(Job { line: line.into(), schedule, cmd: cmd.replace("\\%", "%"), note: note_text, problem, env: env.clone() });
     }
     out
 }
@@ -163,9 +166,14 @@ pub fn overlay(tab: &Crontab, date: &str) -> String {
          # once it is back. Cron skips those; set this to false to do the same.\n\
          catch_up = true\n"
     );
-    if !tab.env.is_empty() {
-        let pairs: Vec<String> = tab.env.iter().map(|(k, v)| format!("{k} = {}", quote(v))).collect();
-        out.push_str(&format!("env = {{ {} }}\n", pairs.join(", ")));
+    let env_line = |env: &BTreeMap<String, String>| {
+        let pairs: Vec<String> = env.iter().map(|(k, v)| format!("{k} = {}", quote(v))).collect();
+        format!("env = {{ {} }}\n", pairs.join(", "))
+    };
+    // Once for the file, unless a variable changes halfway down.
+    let shared = tab.jobs.first().map(|j| &j.env).filter(|e| tab.jobs.iter().all(|j| j.env == **e));
+    if let Some(env) = shared.filter(|e| !e.is_empty()) {
+        out.push_str(&env_line(env));
     }
     if !tab.ignored_env.is_empty() {
         out.push_str(&format!("# Left out, cron only: {}\n", tab.ignored_env.join(", ")));
@@ -193,6 +201,9 @@ pub fn overlay(tab: &Crontab, date: &str) -> String {
             quote(&j.schedule),
             quote(&j.cmd)
         ));
+        if shared.is_none() && !j.env.is_empty() {
+            out.push_str(&env_line(&j.env));
+        }
     }
     out
 }
@@ -282,7 +293,7 @@ PATH=/usr/bin:/bin
     #[test]
     fn reads_a_crontab() {
         let t = parse_crontab(TAB);
-        assert_eq!(t.env, vec![("PATH".to_string(), "/usr/bin:/bin".to_string())]);
+        assert!(t.jobs.iter().all(|j| j.env == BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())])));
         assert_eq!(t.ignored_env, vec!["MAILTO"]);
         assert_eq!(t.jobs.len(), 8);
         assert_eq!(t.jobs[0].schedule, "hourly");
@@ -320,6 +331,18 @@ PATH=/usr/bin:/bin
         assert_eq!(b.env["PATH"], "/usr/bin:/bin");
         assert!(text.contains("# Not adopted: @reboot"), "{text}");
         assert!(text.contains("#   @reboot /usr/bin/thing"), "{text}");
+    }
+
+    #[test]
+    fn a_variable_set_twice_counts_for_the_jobs_below_it() {
+        let text = overlay(&parse_crontab("PATH=/a\n0 1 * * * one\nPATH=/b\n0 2 * * * two\n"), "2026-12-30");
+        let mut problems = vec![];
+        let file = std::path::Path::new("/c/tasks.d/cron.toml");
+        let logs = std::path::Path::new("/logs");
+        let tasks = yard_core::manifest::parse_manifest(&text, file, yard_core::manifest::Origin::Overlay, logs, &mut problems);
+        assert!(problems.is_empty(), "{problems:?}\n{text}");
+        let paths: Vec<(&str, &str)> = tasks.iter().map(|t| (t.id.as_str(), t.env["PATH"].as_str())).collect();
+        assert_eq!(paths, vec![("one", "/a"), ("two", "/b")]);
     }
 
     #[test]
