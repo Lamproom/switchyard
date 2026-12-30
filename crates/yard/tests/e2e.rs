@@ -2757,6 +2757,17 @@ impl Sandbox {
 }
 
 #[test]
+fn a_restart_leaves_a_daemon_running() {
+    let mut sb = Sandbox::new("restart");
+    let o = sb.cmd().arg("restart").output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    // The new one, once the old one is gone for good.
+    sb.daemon.take().unwrap().wait().unwrap();
+    let up = sb.request(r#"{"cmd":"ping"}"#).unwrap_or_default();
+    assert!(up.contains("\"ok\":true"), "{up}");
+}
+
+#[test]
 fn execs_wait_through_a_daemon_restart() {
     let mut sb = Sandbox::new("exec-restart");
     // One runs, two wait behind it, each with an environment of its own.

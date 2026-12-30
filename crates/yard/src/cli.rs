@@ -1451,7 +1451,9 @@ pub fn restart() -> Result<i32> {
         if old {
             let _ = request(&Request::Shutdown);
             let until = Instant::now() + Duration::from_secs(10);
-            while request(&Request::Ping).is_ok() && Instant::now() < until {
+            // Until its process is gone: it takes connections to the end,
+            // though it answers none by then.
+            while yard_core::protocol::connect().is_ok() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
