@@ -1137,9 +1137,10 @@ to stderr, leaving stdout the command's own.
    starts, so they are not on a command line.
 5. **Follow.** The place's runner follows `docker logs` into its run's log;
    the sender asks after it (`serve_poll`: the log from an offset, and the
-   end once all of it is read) and copies it into the run's log here, and
-   from there to `yard exec`'s stdout as now. `docker inspect` gives the
-   exit code and `OOMKilled`, so a job killed for memory ends "killed: hit
+   end once all of it is read; from the run's own log while that is there,
+   since History's copy of a long one is cut) and copies it into the run's
+   log here, and from there to `yard exec`'s stdout as now. `docker inspect`
+   gives the exit code and `OOMKilled`, so a job killed for memory ends "killed: hit
    the 12 GB memory cap on frost". `OOMKilled` is set for any process the
    kernel took, so only a command that died by a signal is called killed;
    one that exited on its own ends with its own reason first, "exit 1 in

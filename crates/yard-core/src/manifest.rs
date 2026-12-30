@@ -468,6 +468,11 @@ pub struct Exec {
 }
 
 /// Where exec runs keep their logs, one file per run.
+/// The log one run of an exec writes.
+pub fn exec_log(log_dir: &Path, id: &str, run: u64) -> PathBuf {
+    exec_log_dir(log_dir).join(format!("{}.{run}.log", unit_safe(id)))
+}
+
 pub fn exec_log_dir(log_dir: &Path) -> PathBuf {
     log_dir.join("exec")
 }
@@ -484,7 +489,7 @@ pub fn exec_def(x: Exec, log_dir: &Path) -> TaskDef {
     let id = if copy <= 1 { base_id.clone() } else { format!("{base_id}-{copy}") };
     let stats = Some(format!("{base_id}~{}", argv_hash(&argv)));
     let label = if copy > 1 { format!("{repo} · {what} ({copy})") } else { format!("{repo} · {what}") };
-    let log = exec_log_dir(log_dir).join(format!("{}.{run}.log", unit_safe(&id)));
+    let log = exec_log(log_dir, &id, run);
     TaskDef {
         description: argv.join(" "),
         tags: vec!["exec".into()],

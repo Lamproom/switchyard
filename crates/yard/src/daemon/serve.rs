@@ -132,31 +132,31 @@ impl Daemon {
     /// How a served run stands: its log from `offset`, and its end once that
     /// is all read. Runs file I/O, `runlog::find` fallback, and base64
     /// encoding on the worker pool so the event loop is never stalled.
+    ///
+    /// Read from the run's own log for as long as that is there: History's
+    /// copy holds only the end of a long one, where `offset` means nothing.
     pub(super) fn serve_poll(&self, run: u64, offset: u64, mut stream: Stream) {
         let live = self.live_view(run);
+        let logs = self.cfg.log_dir();
         let oom_hint = self.served_oom.contains(&run);
         self.workers.spawn(move || {
             let Some(view) = live.or_else(|| {
                 let rec = crate::runlog::find(run)?;
                 Some(RunView {
                     run,
+                    log: manifest::exec_log(&logs, &rec.task, run).to_string_lossy().to_string(),
                     task: rec.task,
                     phase: Phase::Idle,
                     message: None,
-                    log: rec.log.clone().unwrap_or_default(),
                     ended: Some(RunEnd { outcome: rec.outcome, code: rec.code, message: rec.message, log: rec.log }),
                 })
             }) else {
                 write_reply(&mut stream, Reply::err(format!("no run {run} here")));
                 return;
             };
-            let (bytes, len) = match view.ended.as_ref().and_then(|e| e.log.as_deref()) {
-                Some(ended_log) => match read_from_opt(Path::new(ended_log), offset) {
-                    Some(res) => res,
-                    None => read_from(Path::new(&view.log), offset),
-                },
-                None => read_from(Path::new(&view.log), offset),
-            };
+            let copy = view.ended.as_ref().and_then(|e| e.log.as_deref());
+            let (bytes, len) =
+                read_from(Path::new(&view.log), offset).or_else(|| read_from(Path::new(copy?), offset)).unwrap_or((vec![], 0));
             let next = offset + bytes.len() as u64;
             let end = view.ended.as_ref().filter(|_| next >= len).map(|e| ServedEnd {
                 code: if e.outcome == Outcome::Stopped { STOPPED_CODE } else { e.code },
@@ -176,7 +176,9 @@ impl Daemon {
     }
 }
 
-fn read_from_opt(path: &Path, offset: u64) -> Option<(Vec<u8>, u64)> {
+/// Up to `LOG_CHUNK` bytes of `path` from `offset`, and how long it is; None
+/// when it is not there.
+fn read_from(path: &Path, offset: u64) -> Option<(Vec<u8>, u64)> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     if offset >= len || f.seek(SeekFrom::Start(offset)).is_err() {
@@ -186,9 +188,4 @@ fn read_from_opt(path: &Path, offset: u64) -> Option<(Vec<u8>, u64)> {
     let mut buf = Vec::with_capacity(cap);
     let _ = f.take(LOG_CHUNK).read_to_end(&mut buf);
     Some((buf, len))
-}
-
-/// Up to `LOG_CHUNK` bytes of `path` from `offset`, and how long it is.
-fn read_from(path: &Path, offset: u64) -> (Vec<u8>, u64) {
-    read_from_opt(path, offset).unwrap_or((vec![], 0))
 }
