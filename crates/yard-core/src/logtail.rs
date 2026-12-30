@@ -21,6 +21,12 @@ pub enum Change {
     /// Lines were added, the first of them at this index. It can be a line
     /// that was there already and has only now ended.
     Added(usize),
+    /// As `Added`, and `dropped` lines went from the start to make room: `from`
+    /// is where the added ones begin without those.
+    Trimmed {
+        dropped: usize,
+        from: usize,
+    },
 }
 
 /// A piece of a log as the `log` request answers it.
@@ -159,10 +165,12 @@ impl LogTail {
         }
     }
 
-    fn trim_head(&mut self) -> bool {
+    /// Drops the first lines of a log that has grown long, after lines were
+    /// added at `from`.
+    fn trim_head(&mut self, from: usize) -> Change {
         let cap = MAX_BYTES as usize;
         if self.total_bytes <= cap + TRIM_SLACK {
-            return false;
+            return Change::Added(from);
         }
         let mut drop_n = 0usize;
         let mut bytes = self.total_bytes;
@@ -171,7 +179,7 @@ impl LogTail {
             drop_n += 1;
         }
         if drop_n == 0 {
-            return false;
+            return Change::Added(from);
         }
         self.lines.drain(..drop_n);
         self.total_bytes = bytes;
@@ -179,7 +187,8 @@ impl LogTail {
         if self.error.is_none() {
             self.find_error(0);
         }
-        true
+        // Nothing of what was there is left.
+        from.checked_sub(drop_n).map_or(Change::Restarted, |from| Change::Trimmed { dropped: drop_n, from })
     }
 
     /// The line the error is on, when it is among the lines read.
@@ -260,7 +269,7 @@ impl LogTail {
             if self.error.is_none() {
                 self.find_error(from);
             }
-            return if self.trim_head() { Change::Restarted } else { Change::Added(from) };
+            return self.trim_head(from);
         }
         self.got = true;
         self.stale = false;
@@ -309,11 +318,7 @@ impl LogTail {
         if self.error.is_none() {
             self.find_error(from);
         }
-        if self.trim_head() {
-            Change::Restarted
-        } else {
-            Change::Added(from)
-        }
+        self.trim_head(from)
     }
 }
 
@@ -536,6 +541,33 @@ mod tests {
         assert!(c.from > 0 && c.end == long.len() as u64 && c.text.starts_with("line "), "{}", c.from);
         assert!(c.text.len() as u64 <= MAX_BYTES);
         assert!(chunk(Path::new("/nonexistent/yard.log"), None).is_none());
+    }
+
+    #[test]
+    fn a_long_log_says_what_it_dropped_from_its_start() {
+        // Kept as a view would keep it, by what each change says.
+        let mut seen: Vec<String> = vec![];
+        let mut t = LogTail::remote("rime.job", "");
+        let (mut at, mut trims) = (0u64, 0);
+        for i in 0..30 {
+            let text: String = (0..1000).map(|n| format!("{i} {n} {}\n", "x".repeat(90))).collect();
+            let c = LogChunk { from: at, end: at + text.len() as u64, text, head: 5 };
+            at = c.end;
+            let from = match t.feed(&c) {
+                Change::Trimmed { dropped, from } => {
+                    seen.drain(..dropped);
+                    trims += 1;
+                    from
+                }
+                Change::Added(from) => from,
+                Change::Restarted => 0,
+                Change::None => panic!("nothing new"),
+            };
+            seen.truncate(from);
+            seen.extend_from_slice(&t.lines()[from..]);
+            assert!(seen == t.lines(), "chunk {i}");
+        }
+        assert!(trims > 5, "{trims}");
     }
 
     #[test]

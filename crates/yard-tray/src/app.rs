@@ -121,9 +121,25 @@ struct LogState {
     scroll_to: Option<usize>,
     /// Pages to scroll by.
     scroll_by: f32,
+    /// How far down it was last drawn, and how many lines went from above that
+    /// since.
+    at: f32,
+    dropped: usize,
     polled: Instant,
     /// A read of a log on another machine is under way.
     fetching: bool,
+}
+
+impl LogState {
+    /// Stays at the end of the log, or, with follow off, where it is.
+    fn changed(&mut self, change: Change) {
+        if let Change::Trimmed { dropped, .. } = change {
+            self.dropped += dropped;
+        }
+        if change != Change::None && self.follow {
+            self.scroll_to = Some(self.tail.lines().len().saturating_sub(1));
+        }
+    }
 }
 
 pub struct App {
@@ -708,8 +724,8 @@ impl App {
                 };
                 if change == Change::Restarted {
                     l.scroll_to = Some(l.tail.error().unwrap_or(l.tail.lines().len().saturating_sub(1)));
-                } else if change != Change::None && l.follow {
-                    l.scroll_to = Some(l.tail.lines().len().saturating_sub(1));
+                } else {
+                    l.changed(change);
                 }
             }
             Msg::Event(ev) => {
@@ -999,6 +1015,8 @@ impl App {
             follow: matches!(v.phase, Phase::Building | Phase::Running),
             scroll_to,
             scroll_by: 0.0,
+            at: 0.0,
+            dropped: 0,
             polled: Instant::now() - Duration::from_secs(1),
             fetching: false,
         });
@@ -1075,12 +1093,8 @@ impl App {
             self.load_log(v);
             return;
         }
-        if l.tail.poll() == Change::None {
-            return;
-        }
-        if l.follow {
-            l.scroll_to = Some(l.tail.lines().len().saturating_sub(1));
-        }
+        let change = l.tail.poll();
+        l.changed(change);
     }
 
     fn log_key(&mut self, k: char) {
@@ -2070,6 +2084,7 @@ impl App {
         let Some(l) = self.log.as_mut() else { return };
         let scroll_to = l.scroll_to.take();
         let scroll_by = std::mem::take(&mut l.scroll_by);
+        let dropped = std::mem::take(&mut l.dropped);
         egui::Frame::new().fill(well()).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
             // Keep show_rows stride exact: single-line non-wrapping rows with zero vertical spacing.
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -2084,8 +2099,10 @@ impl App {
                     (target.saturating_sub(3) as f32 * row_h).max(0.0)
                 };
                 scroll = scroll.vertical_scroll_offset(offset_y);
+            } else if dropped > 0 {
+                scroll = scroll.vertical_scroll_offset((l.at - dropped as f32 * row_h).max(0.0));
             }
-            scroll.show_rows(ui, row_h, total_lines, |ui, range| {
+            let shown = scroll.show_rows(ui, row_h, total_lines, |ui, range| {
                 if scroll_by != 0.0 {
                     ui.scroll_with_delta(vec2(0.0, -scroll_by * want));
                 }
@@ -2112,6 +2129,7 @@ impl App {
                     }
                 }
             });
+            l.at = shown.state.clamped_offset().y;
         });
         ui.add_space(6.0);
         let has_err = v.error.is_some();

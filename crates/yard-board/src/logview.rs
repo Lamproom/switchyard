@@ -342,10 +342,16 @@ impl LogView {
     }
 
     fn show_change(&self, change: Change) {
+        if let Change::Trimmed { dropped, .. } = change {
+            let buf = self.text.buffer();
+            if let Some(mut to) = buf.iter_at_line(dropped as i32) {
+                buf.delete(&mut buf.start_iter(), &mut to);
+            }
+        }
         match change {
             Change::None => return,
             Change::Restarted => self.show_all(),
-            Change::Added(from) => {
+            Change::Added(from) | Change::Trimmed { from, .. } => {
                 let buf = self.text.buffer();
                 let text = self.tail.borrow().lines()[from..].join("\n");
                 if (from as i32) < buf.line_count() {
