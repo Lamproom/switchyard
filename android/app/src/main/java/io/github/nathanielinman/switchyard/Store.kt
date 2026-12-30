@@ -27,6 +27,7 @@ object Store {
     private const val WATCHED_JOBS = "watched_jobs"
     private const val WATCH_LINE = "watch_line"
     private const val WATCH_LINE_HUB = "watch_line_hub"
+    private const val WATCH_LINE_BUSY = "watch_line_busy"
 
     private val peersSerializer = ListSerializer(PeerEndpoint.serializer())
     private val watchedSerializer = MapSerializer(String.serializer(), WatchedMeta.serializer())
@@ -147,5 +148,13 @@ object Store {
     fun setWatchLine(ctx: Context, on: Boolean, hub: String? = null) = prefs(ctx).edit {
         putBoolean(WATCH_LINE, on)
         if (on && hub != null) putString(WATCH_LINE_HUB, hub) else remove(WATCH_LINE_HUB)
+        remove(WATCH_LINE_BUSY)
+    }
+
+    /** Whether the main line of [hub] was seen busy since it is watched. Kept, as the service may not be. */
+    fun lineBusy(ctx: Context, hub: String?): Boolean = prefs(ctx).getString(WATCH_LINE_BUSY, null) == (hub ?: "")
+
+    fun setLineBusy(ctx: Context, hub: String?) {
+        if (!lineBusy(ctx, hub)) prefs(ctx).edit { putString(WATCH_LINE_BUSY, hub ?: "") }
     }
 }

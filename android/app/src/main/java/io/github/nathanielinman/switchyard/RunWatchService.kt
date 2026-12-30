@@ -120,8 +120,8 @@ class RunWatchService : Service() {
     private var running = false
     @Volatile private var lastNotifKey: List<Any?>? = null
 
-    /** Hubs whose main line was seen busy since it is watched. */
-    private val busyLines = HashSet<String?>()
+    /** The latest start: a stop for an older one leaves the service up. */
+    @Volatile private var startId = 0
 
     /** Watched `exec.*` jobs that a hub no longer shows, and since when. */
     private val vanishedAt = HashMap<String, Double>()
@@ -129,6 +129,7 @@ class RunWatchService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        this.startId = startId
         Notices.channels(this)
         if (intent?.action == ACTION_STOP) {
             Store.setWatchedJobs(this, emptyMap())
@@ -138,10 +139,8 @@ class RunWatchService : Service() {
         }
         val jobs = Store.watchedJobs(this)
         val line = Store.watchLine(this)
-        if (jobs.isEmpty() && !line) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
+        // Before anything else, also when what was watched has ended by now:
+        // Android crashes an app whose service was started for this and does not.
         val initial = buildProgressNotification(jobs, line, FleetFeed.updates.value.screen)
         lastNotifKey = null
         try {
@@ -156,8 +155,10 @@ class RunWatchService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        // Watched again later, a line that is idle by then has not just cleared.
-        if (!line) scope.launch { busyLines.clear() }
+        if (jobs.isEmpty() && !line) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         if (!running) {
             running = true
             scope.launch { watchLoop() }
@@ -248,8 +249,8 @@ class RunWatchService : Service() {
         val lineHub = Store.watchLineHub(this)
         if (Store.watchLine(this) && (lineHub == null || lineHub == hub)) {
             if (screen.headline.active + screen.headline.queued > 0) {
-                busyLines += hub
-            } else if (busyLines.remove(hub)) {
+                Store.setLineBusy(this, hub)
+            } else if (Store.lineBusy(this, hub)) {
                 Store.setWatchLine(this, false)
                 Notices.lineCleared(this, screen)
             }
@@ -261,7 +262,8 @@ class RunWatchService : Service() {
         val jobs = Store.watchedJobs(this)
         val line = Store.watchLine(this)
         if ((jobs.isEmpty() && !line) || Store.peers(this).isEmpty()) {
-            stopSelf()
+            // Not when it was just started again: that start has yet to be answered.
+            stopSelf(startId)
             return
         }
         val (title, body, pct) = progressContent(jobs, line, screen)
