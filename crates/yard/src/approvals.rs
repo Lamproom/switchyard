@@ -155,10 +155,14 @@ fn what(def: &TaskDef, shell: &[String]) -> String {
         // It writes there, and moves what it finds there aside.
         "log": def.log,
     });
-    // Include `shot` only when set so existing approvals without it stay valid.
-    if let Some(shot) = &def.shot {
-        if let Some(map) = val.as_object_mut() {
+    // Only when set, so existing approvals without them stay valid.
+    if let Some(map) = val.as_object_mut() {
+        if let Some(shot) = &def.shot {
             map.insert("shot".into(), serde_json::json!(shot));
+        }
+        // It decides what `sh` and `make` are, with the directory writable.
+        if let Some(image) = &def.image {
+            map.insert("image".into(), serde_json::json!(image));
         }
     }
     val.to_string()
@@ -167,6 +171,7 @@ fn what(def: &TaskDef, shell: &[String]) -> String {
 /// The same for a person, line by line.
 pub fn describe(def: &TaskDef) -> Vec<String> {
     let mut out = vec![format!("in {}", paths::tilde(&def.dir))];
+    out.extend(def.image.iter().map(|i| format!("in a container of {i}")));
     out.extend(def.env.iter().map(|(k, v)| format!("with {k}={v}")));
     out.extend(def.params.iter().map(|p| format!("with {{{}}} as {}", p.name, p.default)));
     out.extend(def.steps.iter().map(|s| s.cmd.clone()));
@@ -224,6 +229,7 @@ mod tests {
             "params = { p = { default = 'x' } }",
             "variants = [{ name = 'v', run = 'x' }]",
             "shot = 'out.png'",
+            "image = 'evil/x'",
         ] {
             assert_eq!(a.pending(&of(&format!("{NIGHTLY}{more}\n")), &[]), Some("changed"), "{more}");
         }
