@@ -31,7 +31,7 @@ const SHORT: Duration = Duration::from_secs(60);
 /// How many image tags of a repository are kept when pruning after a build
 /// (the tag just built and any tag another live run is starting with are
 /// always kept as well).
-const KEEP_IMAGES: usize = 3;
+const KEEP_IMAGES: usize = 6;
 /// How long a runner keeps asking after a container Docker cannot tell it
 /// about.
 const LOST_AFTER: Duration = Duration::from_secs(600);
@@ -1254,7 +1254,7 @@ mod tests {
         std::fs::write(
             &fake,
             format!(
-                "#!/bin/sh\ncase \"$1\" in\n  image)\n    grep -qx \"$3\" '{p}' 2>/dev/null ;;\n  info)\n    [ ! -e '{p}.down' ] || {{ echo 'Cannot connect to the Docker daemon' >&2; exit 1; }} ;;\n  build)\n    echo \"$3\" >> '{p}'\n    echo built ;;\n  images)\n    printf 'new1\\nnew2\\nnew3\\ncached-cur\\nsibling\\nold\\n' ;;\n  rmi)\n    echo \"$2\" >> '{r}' ;;\n  *)\n    exit 1 ;;\nesac\n",
+                "#!/bin/sh\ncase \"$1\" in\n  image)\n    grep -qx \"$3\" '{p}' 2>/dev/null ;;\n  info)\n    [ ! -e '{p}.down' ] || {{ echo 'Cannot connect to the Docker daemon' >&2; exit 1; }} ;;\n  build)\n    echo \"$3\" >> '{p}'\n    echo built ;;\n  images)\n    printf 'new1\\nnew2\\nnew3\\nnew4\\nnew5\\nnew6\\ncached-cur\\nsibling\\nold\\n' ;;\n  rmi)\n    echo \"$2\" >> '{r}' ;;\n  *)\n    exit 1 ;;\nesac\n",
                 p = present.display(),
                 r = removed.display()
             ),

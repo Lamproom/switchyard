@@ -1173,7 +1173,9 @@ seconds later is stopped as a unit. A container of the place's own that no
 run there knows, because its runner died with the machine, is removed when
 the place next probes its Docker. A stage goes at a later stage's start once
 nothing points at it and it is a day old and collected (or never got a run),
-or a week old and its container is gone.
+or a week old and its container is gone. The last tree from a directory is
+kept for the next to link to until that directory has sent nothing for two
+weeks.
 
 ### The line with places
 

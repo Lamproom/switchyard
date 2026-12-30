@@ -9,7 +9,8 @@
 //! through a symbolic link or outside the stage. The runner marks a stage
 //! `run` (its run here) when it starts and `held` when it ends; `serve_release`
 //! marks it `collected`. Stages go when a later one is opened: a day after
-//! they were collected or never ran, a week after they ended uncollected. They
+//! they were collected or never ran, a week after they ended uncollected; the
+//! last one from a directory stays two weeks for the next to link to. They
 //! go beside the request (through `<work>/gone`), never before its answer.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,6 +19,9 @@ use yard_core::config::ServeConfig;
 use yard_core::serve::{rel_ok, stage_ok, Chunk, FileEntry, CHUNK};
 
 const DAY: u64 = 86_400;
+/// How long a directory that sends nothing keeps its last tree here: most are
+/// worktrees and clones long gone, each with all its last job wrote.
+const LAST_KEPT: u64 = 14 * DAY;
 
 /// What a stage needs between the verbs of one link.
 #[derive(Default)]
@@ -308,22 +312,27 @@ fn sweep(work: &Path, docker: &[String]) {
         return;
     }
     let trash = work.join("gone");
-    let kept: BTreeSet<String> = std::fs::read_dir(work.join("last"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| std::fs::read_link(e.path()).ok())
-        .filter_map(|t| t.file_name().map(|n| n.to_string_lossy().to_string()))
-        .collect();
     let now = std::time::SystemTime::now();
+    let age = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|m| now.duration_since(m).ok()).map(|a| a.as_secs());
+    let mut kept = BTreeSet::<String>::new();
+    for e in std::fs::read_dir(work.join("last")).into_iter().flatten().flatten() {
+        let Ok(to) = std::fs::read_link(e.path()) else { continue };
+        match to.file_name() {
+            Some(n) if age(&e.path()).is_some_and(|a| a <= LAST_KEPT) => {
+                kept.insert(n.to_string_lossy().to_string());
+            }
+            _ => {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
     for e in std::fs::read_dir(work.join("runs")).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if kept.contains(&name) {
             continue;
         }
         let d = e.path();
-        let age = std::fs::metadata(&d).and_then(|m| m.modified()).ok().and_then(|m| now.duration_since(m).ok()).map(|a| a.as_secs());
-        let Some(age) = age else { continue };
+        let Some(age) = age(&d) else { continue };
         let ran = std::fs::read_to_string(d.join("run")).ok().map(|r| r.trim().to_string());
         let done = d.join("collected").exists() || (ran.is_none() && !d.join("held").exists());
         let gone = (age > DAY && done) || (age > 7 * DAY && ran.as_deref().is_none_or(|r| !running(docker, r)));
