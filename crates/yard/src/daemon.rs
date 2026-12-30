@@ -95,6 +95,13 @@ const EXPIRE_EVERY: Duration = Duration::from_secs(6 * 3600);
 const CONFIG_DEBOUNCE: Duration = Duration::from_millis(250);
 const CONFIG_SETTLE: Duration = Duration::from_millis(300);
 const CONFIG_POLL: Duration = Duration::from_secs(3);
+/// The longest that one change after another puts off a look at the files:
+/// something writes in a watched `scripts` folder all day.
+const CONFIG_LIMIT: Duration = Duration::from_secs(5);
+/// How often the files are looked at while inotify watches them, for what it
+/// does not tell: a change from another machine on a network mount, a new repo
+/// deep under a glob.
+const CONFIG_LOOK: Duration = Duration::from_secs(60);
 const IDLE_MAX_SLEEP: Duration = Duration::from_secs(60);
 const BATTERY_EVERY: Duration = Duration::from_secs(60);
 const HISTORY_SAVE_DELAY: Duration = Duration::from_secs(10);
@@ -562,9 +569,9 @@ pub struct Daemon {
     task_idx: HashMap<String, usize>,
     problems: Vec<Problem>,
     fp: manifest::Fingerprint,
-    /// A change seen on the last look: loaded once it looks the same again, so
-    /// a file is not read while it is being written.
-    settling: Option<manifest::Fingerprint>,
+    /// A change seen on a look, and when: loaded once it has stood for
+    /// [`CONFIG_SETTLE`], so a file is not read while it is being written.
+    settling: Option<(manifest::Fingerprint, Instant)>,
     /// What each file said when it last parsed.
     good: LastGood,
     /// Every file was read as it is: a task that is not known is gone.
@@ -689,6 +696,10 @@ pub struct Daemon {
     cfg_watch: crate::watch::ConfigWatch,
     rearm_watch: bool,
     reload_at: Option<Instant>,
+    /// The first change that has not been loaded yet.
+    changed_at: Option<Instant>,
+    /// When the files were last looked at.
+    looked: Instant,
     next_expire: Instant,
     history_dirty_since: Option<Instant>,
     last_run_tick: Option<Instant>,
@@ -1171,6 +1182,8 @@ impl Daemon {
             cfg_watch,
             rearm_watch: false,
             reload_at: None,
+            changed_at: None,
+            looked: Instant::now(),
             next_expire: now_i,
             history_dirty_since: None,
             last_run_tick: None,
@@ -1237,7 +1250,9 @@ impl Daemon {
         }
         if let Some(at) = self.reload_at {
             consider_instant(&mut best, at);
-        } else if !self.cfg_watch.is_active() {
+        } else if self.cfg_watch.is_active() {
+            consider_instant(&mut best, self.looked + CONFIG_LOOK);
+        } else {
             consider_instant(&mut best, self.last_tick + CONFIG_POLL);
         }
         if self.board_visible {
@@ -1266,7 +1281,10 @@ impl Daemon {
             Msg::Closed(conn) => self.unfollow(conn),
             Msg::ConfigChanged => {
                 self.rearm_watch = true;
-                self.reload_at = Some(Instant::now() + CONFIG_DEBOUNCE);
+                let first = *self.changed_at.get_or_insert_with(Instant::now);
+                if self.reload_at.is_none() || first.elapsed() < CONFIG_LIMIT {
+                    self.reload_at = Some(Instant::now() + CONFIG_DEBOUNCE);
+                }
             }
             Msg::Git(r) => {
                 self.git_busy = false;
@@ -1381,12 +1399,24 @@ impl Daemon {
     /// Loads what changed, once it has stopped changing.
     fn reload_changed(&mut self) {
         let fp = manifest::fingerprint(&self.cfg);
+        self.looked = Instant::now();
         if fp == self.fp {
             self.settling = None;
-        } else if self.settling.as_ref() == Some(&fp) {
-            self.reload();
-        } else {
-            self.settling = Some(fp);
+            self.changed_at = None;
+            return;
+        }
+        // Something that saves in a `scripts` folder all day changes its time
+        // each time: after a while only what is read whole has to stand still.
+        let long = self.changed_at.get_or_insert(self.looked).elapsed() >= CONFIG_LIMIT;
+        let whole =
+            |fp: &manifest::Fingerprint| fp.iter().filter(|(p, _)| p.extension().is_some_and(|e| e == "toml")).cloned().collect::<Vec<_>>();
+        match &self.settling {
+            Some((was, since)) if *was == fp || (long && whole(was) == whole(&fp)) => {
+                if since.elapsed() >= CONFIG_SETTLE {
+                    self.reload();
+                }
+            }
+            _ => self.settling = Some((fp, self.looked)),
         }
     }
 
@@ -1436,6 +1466,8 @@ impl Daemon {
     fn reload(&mut self) {
         let (cfg, cfg_problems, known) = Config::load_good(&mut self.good);
         self.settling = None;
+        self.changed_at = None;
+        self.looked = Instant::now();
         self.fp = manifest::fingerprint(&cfg);
         let inspection_changed = self.cfg.inspection != cfg.inspection;
         self.cfg = cfg;
@@ -3702,7 +3734,11 @@ impl Daemon {
         if !self.queue.is_empty() {
             self.schedule();
         }
-        if self.reload_at.is_some_and(|at| now_i >= at) || (!self.cfg_watch.is_active() && self.reload_at.is_none()) {
+        let look = match self.reload_at {
+            Some(at) => now_i >= at,
+            None => !self.cfg_watch.is_active() || self.looked.elapsed() >= CONFIG_LOOK,
+        };
+        if look {
             self.reload_at = None;
             self.reload_changed();
             if self.settling.is_some() {

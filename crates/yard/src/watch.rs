@@ -61,11 +61,13 @@ mod linux {
             self.names.extend(other.names);
         }
 
-        fn matches(&self, name: &OsStr, is_dir: bool) -> bool {
+        /// `entry`: something of this name came or went, rather than changed.
+        /// A repo may come as a link to a folder, which is no folder itself.
+        fn matches(&self, name: &OsStr, entry: bool) -> bool {
             if self.any {
                 return true;
             }
-            if self.dirs && is_dir {
+            if self.dirs && entry {
                 return true;
             }
             if self.toml && Path::new(name).extension().is_some_and(|e| e == "toml") {
@@ -108,11 +110,18 @@ mod linux {
             }
         };
         add(file);
-        if let Ok(target) = std::fs::canonicalize(file) {
+        if let Some(target) = link_target(file) {
             if target != file {
                 add(&target);
             }
         }
+    }
+
+    /// Where `file` really is. For a link whose target is away for a moment
+    /// (a branch switched in the repo it was stowed from) that is where it will
+    /// be back.
+    fn link_target(file: &Path) -> Option<PathBuf> {
+        std::fs::canonicalize(file).ok().or_else(|| Some(file.parent()?.join(std::fs::read_link(file).ok()?)))
     }
 
     fn scan_base(pattern: &str) -> PathBuf {
@@ -142,9 +151,9 @@ mod linux {
             if !p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
                 continue;
             }
-            if let Ok(target) = std::fs::canonicalize(&p) {
+            if let Some(target) = link_target(&p) {
                 let same_parent = target.parent() == Some(dir) || (dir_canon.is_some() && target.parent() == dir_canon.as_deref());
-                if target.is_file() && !same_parent {
+                if (target.is_file() || !target.exists()) && !same_parent {
                     watch_file(map, &target);
                 }
             }
@@ -215,16 +224,18 @@ mod linux {
         }
     }
 
-    fn sync_watches(inotify_fd: i32, plan: &HashMap<PathBuf, DirRule>, cur: &mut HashMap<i32, (PathBuf, DirRule)>) -> bool {
-        let desired_dirs: HashSet<&PathBuf> = plan.keys().collect();
-        let stale: Vec<i32> = cur.iter().filter(|(_, (p, _))| !desired_dirs.contains(p)).map(|(wd, _)| *wd).collect();
-        for wd in stale {
-            cur.remove(&wd);
-            unsafe {
-                libc::inotify_rm_watch(inotify_fd, wd);
-            }
-        }
-        let existing: HashMap<PathBuf, i32> = cur.iter().map(|(wd, (p, _))| (p.clone(), *wd)).collect();
+    /// What each watched folder is watched for, by inotify's number for it.
+    type Watches = HashMap<i32, DirRule>;
+
+    /// Watches what `plan` names and nothing else: whether that added any
+    /// folder, or None when inotify has no more room.
+    ///
+    /// Every folder is asked for each time. One that is watched gets the number
+    /// it has, and one made anew at an old path gets a new number, also while
+    /// something still sits in the old one, which then says nothing of its end.
+    /// Two paths to one folder share its number, so their rules go together.
+    fn sync_watches(inotify_fd: i32, plan: &HashMap<PathBuf, DirRule>, cur: &mut Watches) -> Option<bool> {
+        let mut next = Watches::new();
         let mask = libc::IN_CLOSE_WRITE
             | libc::IN_CREATE
             | libc::IN_DELETE
@@ -234,25 +245,26 @@ mod linux {
             | libc::IN_DELETE_SELF
             | libc::IN_MOVE_SELF;
         for (dir, rule) in plan {
-            if let Some(&wd) = existing.get(dir) {
-                if let Some(entry) = cur.get_mut(&wd) {
-                    entry.1 = rule.clone();
-                }
-                continue;
-            }
             let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else { continue };
             let wd = unsafe { libc::inotify_add_watch(inotify_fd, cpath.as_ptr(), mask) };
             if wd < 0 {
                 let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
                 if matches!(err, libc::ENOSPC | libc::EMFILE | libc::ENFILE) {
                     eprintln!("switchyard: inotify limit reached (errno {err}); falling back to polling");
-                    return false;
+                    return None;
                 }
                 continue;
             }
-            cur.insert(wd, (dir.clone(), rule.clone()));
+            next.entry(wd).or_default().merge(rule.clone());
         }
-        true
+        for wd in cur.keys().filter(|wd| !next.contains_key(wd)) {
+            unsafe {
+                libc::inotify_rm_watch(inotify_fd, *wd);
+            }
+        }
+        let added = next.keys().any(|wd| !cur.contains_key(wd));
+        *cur = next;
+        Some(added)
     }
 
     #[repr(C, align(8))]
@@ -284,7 +296,7 @@ mod linux {
             active.store(true, Ordering::Release);
             let (active_t, stop_t, plan_t) = (active.clone(), stop.clone(), plan_cfg.clone());
             let thread = std::thread::Builder::new().name("yard-watch".into()).spawn(move || {
-                let mut cur: HashMap<i32, (PathBuf, DirRule)> = HashMap::new();
+                let mut cur = Watches::new();
                 let mut buf = EventBuf([0u8; 8192]);
                 loop {
                     let mut fds = [
@@ -339,12 +351,12 @@ mod linux {
                                     cur.remove(&ev.wd);
                                     continue;
                                 }
-                                let Some((_, rule)) = cur.get(&ev.wd) else { continue };
+                                let Some(rule) = cur.get(&ev.wd) else { continue };
                                 let raw = &buf.0[name_start..name_end];
                                 let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
                                 let name = OsStr::from_bytes(&raw[..nul]);
-                                let is_dir = ev.mask & libc::IN_ISDIR != 0;
-                                if rule.matches(name, is_dir) {
+                                let entry = ev.mask & (libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO) != 0;
+                                if rule.matches(name, entry) {
                                     changed = true;
                                 }
                             }
@@ -360,10 +372,16 @@ mod linux {
                         }
                         if let Some(cfg) = plan_t.lock().ok().and_then(|mut g| g.take()) {
                             let next = build_plan(&cfg);
-                            if !sync_watches(inotify_fd, &next, &mut cur) {
-                                active_t.store(false, Ordering::Release);
-                                on_change();
-                                break;
+                            match sync_watches(inotify_fd, &next, &mut cur) {
+                                // What changed in a folder before it was
+                                // watched sent no event: look once more.
+                                Some(true) => on_change(),
+                                Some(false) => {}
+                                None => {
+                                    active_t.store(false, Ordering::Release);
+                                    on_change();
+                                    break;
+                                }
                             }
                         }
                     }
@@ -450,6 +468,12 @@ mod linux {
             assert!(!toml_map[&ext].matches(OsStr::new("notes.txt"), false));
             assert!(!toml_map[&ext].matches(OsStr::new("tool"), false));
 
+            // Its target goes and comes back, as in a branch switch.
+            std::fs::remove_file(&toml_target).unwrap();
+            let mut away = HashMap::new();
+            watch_symlink_targets(&mut away, &watched, true);
+            assert!(away[&ext].matches(OsStr::new("job.toml"), false));
+
             let mut script_map = HashMap::new();
             watch_symlink_targets(&mut script_map, &watched, false);
             assert!(script_map[&ext].matches(OsStr::new("tool"), false));
@@ -466,26 +490,19 @@ mod linux {
             std::fs::create_dir_all(&dir).unwrap();
             let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
             assert!(fd >= 0);
-            let mut cur = HashMap::new();
+            let mut cur = Watches::new();
             let mut plan = HashMap::new();
             plan.insert(dir.clone(), DirRule { toml: true, ..Default::default() });
-            assert!(sync_watches(fd, &plan, &mut cur));
+            assert_eq!(sync_watches(fd, &plan, &mut cur), Some(true));
+            assert_eq!(sync_watches(fd, &plan, &mut cur), Some(false));
             assert_eq!(cur.len(), 1);
             let old_wd = *cur.keys().next().unwrap();
 
             // Move the watched directory aside and recreate a new inode at `dir`.
             std::fs::rename(&dir, &moved).unwrap();
             std::fs::create_dir_all(&dir).unwrap();
-            let mut buf = EventBuf([0u8; 8192]);
-            let n = unsafe { libc::read(fd, buf.0.as_mut_ptr().cast::<libc::c_void>(), buf.0.len()) };
-            assert!(n > 0);
-            let ev = unsafe { std::ptr::read_unaligned(buf.0.as_ptr().cast::<libc::inotify_event>()) };
-            assert!(ev.mask & libc::IN_MOVE_SELF != 0);
-            cur.remove(&ev.wd);
-            unsafe {
-                libc::inotify_rm_watch(fd, ev.wd);
-            }
-            assert!(sync_watches(fd, &plan, &mut cur));
+            // Nothing said so yet: the new one is watched all the same.
+            assert_eq!(sync_watches(fd, &plan, &mut cur), Some(true));
             assert_eq!(cur.len(), 1);
             let new_wd = *cur.keys().next().unwrap();
             assert_ne!(new_wd, old_wd);
