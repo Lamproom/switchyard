@@ -5,8 +5,7 @@ PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
-Environment=MALLOC_ARENA_MAX=2
-ExecStart=@BINDIR@/yard daemon
+ExecStart=/usr/bin/yard daemon
 Restart=on-failure
 RestartSec=2
 # Tasks run in their own transient units, so only the daemon itself stops

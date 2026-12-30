@@ -32,6 +32,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       wayland-protocols \
       libdbus-1-dev \
       libssl-dev \
+      libpam0g-dev \
+      libxkbcommon-dev \
       meson \
       ninja-build \
       libpipewire-0.3-dev \

@@ -7,7 +7,7 @@ Wants=switchyard.service
 Requisite=graphical-session.target
 
 [Service]
-ExecStart=@BINDIR@/yard-board
+ExecStart=/usr/bin/yard-board
 Restart=on-failure
 RestartSec=2
 
