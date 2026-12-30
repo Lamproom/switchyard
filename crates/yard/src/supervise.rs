@@ -401,7 +401,7 @@ impl Tree {
         if let Some(s) = self.sys.as_mut() {
             s.refresh_processes_specifics(
                 sysinfo::ProcessesToUpdate::Some(pids),
-                false,
+                true,
                 sysinfo::ProcessRefreshKind::nothing().with_memory(),
             );
         }
@@ -756,17 +756,18 @@ pub mod job {
     struct State {
         job: HANDLE,
         cpu_prev: Option<(i64, std::time::Instant)>,
+        /// When its processes were last read, and which there were.
+        read: Option<(std::time::Instant, Vec<u32>)>,
     }
 
     pub struct Job {
         state: HashMap<String, State>,
         tree: Tree,
-        last_refresh: Option<std::time::Instant>,
     }
 
     impl Job {
         pub fn new() -> Job {
-            Job { state: HashMap::new(), tree: Tree::new(), last_refresh: None }
+            Job { state: HashMap::new(), tree: Tree::new() }
         }
 
         fn job_handle(&mut self, name: &str) -> Option<HANDLE> {
@@ -779,7 +780,7 @@ pub mod job {
             if h.is_null() {
                 return None;
             }
-            self.state.insert(name.to_string(), State { job: h, cpu_prev: None });
+            self.state.insert(name.to_string(), State { job: h, cpu_prev: None, read: None });
             Some(h)
         }
     }
@@ -915,7 +916,7 @@ pub mod job {
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
-            self.state.insert(s.name.clone(), State { job, cpu_prev: None });
+            self.state.insert(s.name.clone(), State { job, cpu_prev: None, read: None });
             Ok(Handle { name: s.name.clone(), pid: Some(pid), mem_cap: s.mem, ..Default::default() })
         }
 
@@ -935,10 +936,16 @@ pub mod job {
             }
             st.cpu_prev = Some((busy, now));
             let job_pids = pids(job);
-            if self.last_refresh.is_none_or(|t| t.elapsed().as_millis() > 500) {
-                let spids: Vec<sysinfo::Pid> = job_pids.iter().map(|&p| sysinfo::Pid::from_u32(p)).collect();
+            // Each job by its own clock: they are asked after one by one, and one
+            // shared left every job but the first without a reading.
+            if st.read.as_ref().is_none_or(|(t, _)| t.elapsed().as_millis() > 500) {
+                // The ones that ended since are asked for too, which drops them.
+                // No process twice: sysinfo takes the second time for its end.
+                let before = st.read.take().map(|(_, p)| p).unwrap_or_default();
+                let ended = before.iter().filter(|p| !job_pids.contains(p));
+                let spids: Vec<sysinfo::Pid> = job_pids.iter().chain(ended).map(|&p| sysinfo::Pid::from_u32(p)).collect();
                 self.tree.refresh_pids(&spids);
-                self.last_refresh = Some(now);
+                st.read = Some((now, job_pids.clone()));
             }
             let mem: u64 = job_pids.into_iter().filter_map(|p| self.tree.memory_of(p)).sum();
             Usage { alive: true, mem: (mem > 0).then_some(mem), cpu }
@@ -987,6 +994,34 @@ mod tests {
         assert!(which(sh).is_some());
         assert!(which("definitely-not-a-program-xyz").is_none());
         assert!(!default_shell().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_jobs_memory_is_read_at_every_look() {
+        let mut j = job::Job::new();
+        let dir = std::env::temp_dir();
+        let h = j
+            .spawn(&Spawn {
+                name: format!("switchyard-t-{}", std::process::id()),
+                description: "test".into(),
+                dir: &dir,
+                program: "cmd".into(),
+                args: vec!["/c".into(), "ping -n 12 127.0.0.1".into()],
+                mem: None,
+                idle: false,
+                nice: 0,
+            })
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        let mut seen = vec![];
+        for _ in 0..3 {
+            let u = j.poll(&h);
+            seen.push((u.alive, u.mem));
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        }
+        j.stop(&h);
+        assert!(seen.iter().all(|(alive, mem)| *alive && mem.is_some()), "{seen:?}");
     }
 
     #[cfg(unix)]
