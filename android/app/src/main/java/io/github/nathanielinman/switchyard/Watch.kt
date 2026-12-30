@@ -29,8 +29,8 @@ class Watch(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, param
                 stale = stale ?: g
             }
             stale
-        } ?: return Result.success()
-        Store.setGlance(applicationContext, glance)
+        }
+        if (glance != null) Store.setGlance(applicationContext, glance) else Store.setGlanceAway(applicationContext)
         WidgetProvider.update(applicationContext)
         LampTile.refresh(applicationContext)
         return Result.success()

@@ -20,9 +20,13 @@ class LampTile : TileService() {
             tile.subtitle = if (Store.peers(this).isEmpty()) "not paired" else "offline"
         } else {
             val failed = g.needs.count { it.kind == "failed" }
-            tile.state = if (failed > 0 || g.activeCount > 0) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+            val down = g.probesDown.size
+            val lit = !g.away && (failed > 0 || down > 0 || g.activeCount > 0)
+            tile.state = if (lit) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
             tile.subtitle = when {
+                g.away -> "offline"
                 failed > 0 -> "$failed failed"
+                down > 0 -> "$down down"
                 g.activeCount > 0 && g.clearsIn > 0 -> "${g.activeCount} running · ~${approx(g.clearsIn)}"
                 g.activeCount > 0 -> "${g.activeCount} running"
                 else -> "all quiet"

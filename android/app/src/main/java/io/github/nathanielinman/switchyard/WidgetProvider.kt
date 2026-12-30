@@ -6,8 +6,10 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.text.format.DateFormat
 import android.view.View
 import android.widget.RemoteViews
+import java.util.Date
 
 /** Home screen widget fed by the latest cached [Glance]. */
 class WidgetProvider : AppWidgetProvider() {
@@ -58,7 +60,7 @@ class WidgetProvider : AppWidgetProvider() {
             }.toInt()
             v.setTextColor(R.id.lamp, color)
             v.setTextViewText(R.id.machine, g.machine)
-            val count = g.activeCount + g.needs.count { it.kind == "failed" }
+            val count = g.activeCount + g.needs.count { it.kind == "failed" } + g.probesDown.size
             v.setTextViewText(R.id.count, if (g.away) "?" else if (count > 0) count.toString() else "✓")
             v.setTextColor(R.id.count, color)
             v.setTextViewText(
@@ -74,12 +76,15 @@ class WidgetProvider : AppWidgetProvider() {
                 v.setViewVisibility(id, if (text == null) View.GONE else View.VISIBLE)
                 v.setTextViewText(id, text.orEmpty())
             }
+            // Refreshed every 15 minutes at best, and not at all without a network.
+            val asOf = DateFormat.getTimeFormat(ctx).format(Date((g.now * 1000.0).toLong()))
             val footer = buildList {
+                add("as of $asOf")
                 if (g.queuedCount > 0) add("${g.queuedCount} queued")
                 if (g.clearsIn > 0) add("clears ~${approx(g.clearsIn)}")
                 if (g.peersDown.isNotEmpty()) add("${g.peersDown.size} offline")
             }.joinToString(" · ")
-            v.setTextViewText(R.id.footer, footer.ifBlank { "read-only" })
+            v.setTextViewText(R.id.footer, footer)
             return v
         }
     }
