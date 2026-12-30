@@ -24,6 +24,8 @@ data class LogSheetState(
     val id: String,
     val title: String,
     val run: Long? = null,
+    /** The hub it is read from, whichever the app follows by now. */
+    val hub: String? = null,
     val reply: LogReply? = null,
     val text: String = "",
     val lines: List<String> = emptyList(),
@@ -129,6 +131,7 @@ class Model(app: Application) : AndroidViewModel(app) {
                     if (_state.value.tab == "history" && screen.historyRev != _state.value.historyRev) {
                         loadHistory()
                     }
+                    Store.markStarted(ctx, startedJobs(_state.value.watchedJobs, screen, snap.activePeer?.url))
                     val finished = detectFinishedJobs(_state.value.watchedJobs, screen, snap.activePeer?.url)
                     if (finished.isNotEmpty()) {
                         finished.forEach { ev ->
@@ -230,12 +233,13 @@ class Model(app: Application) : AndroidViewModel(app) {
 
     fun closeRunStrip() = _state.update { it.copy(runStrip = null) }
 
-    fun openLog(id: String, title: String? = null, run: Long? = null) {
+    fun openLog(id: String, title: String? = null, run: Long? = null, hub: String? = null) {
         val resolvedTitle = title ?: _state.value.screen?.task(id)?.label ?: id
         val followDefault = run == null && (_state.value.screen?.task(id)?.active == true)
         _state.update {
+            val from = hub?.takeIf { url -> Store.peers(ctx).any { p -> p.url == url } } ?: it.activePeer?.url
             it.copy(
-                logSheet = LogSheetState(id = id, title = resolvedTitle, run = run, follow = followDefault, loading = true),
+                logSheet = LogSheetState(id = id, title = resolvedTitle, run = run, hub = from, follow = followDefault, loading = true),
             )
         }
         startLogPolling(id, run)
@@ -276,10 +280,10 @@ class Model(app: Application) : AndroidViewModel(app) {
             val maxLines = 4_000
             while (true) {
                 shown.first { it }
-                // Opened from a notice, the log is asked for before a hub has answered.
-                val ep = _state.value.activePeer ?: _state.mapNotNull { it.activePeer }.first()
                 val sheet = _state.value.logSheet ?: return@launch
                 if (sheet.id != id || sheet.run != run) return@launch
+                // Opened from a notice, the log is asked for before a hub has answered.
+                val ep = Store.peers(ctx).firstOrNull { it.url == sheet.hub } ?: _state.mapNotNull { it.activePeer }.first()
                 try {
                     var reply = withContext(Dispatchers.IO) { Api(ep).log(id, run, offset) }
                     if (offset != null && head != 0L && reply.head != 0L && reply.head != head) {
@@ -378,15 +382,15 @@ class Model(app: Application) : AndroidViewModel(app) {
     }
 
     fun toggleWatchJob(id: String, label: String) {
-        val current = _state.value.watchedJobs.toMutableMap()
-        if (current.containsKey(id)) {
-            current.remove(id)
+        if (_state.value.watchedJobs.containsKey(id)) {
+            Store.claimFinishedWatch(ctx, id)
         } else {
             val now = _state.value.screen?.now ?: (System.currentTimeMillis() / 1000.0)
-            current[id] = WatchedMeta(id = id, label = label, since = now, peerUrl = _state.value.activePeer?.url)
+            val hub = _state.value.logSheet?.takeIf { it.id == id }?.hub ?: _state.value.activePeer?.url
+            val phase = _state.value.screen?.task(id)?.phase
+            Store.addWatch(ctx, WatchedMeta(id, label, since = now, peerUrl = hub, started = phase != "queued" && phase != "waiting"))
         }
-        Store.setWatchedJobs(ctx, current)
-        _state.update { it.copy(watchedJobs = current) }
+        _state.update { it.copy(watchedJobs = Store.watchedJobs(ctx)) }
         RunWatchService.sync(ctx)
     }
 
@@ -409,7 +413,7 @@ class Model(app: Application) : AndroidViewModel(app) {
         val next = Store.removePeer(ctx, url)
         val pref = Store.preferredUrl(ctx)
         // Nobody is left to say how what was watched there ends.
-        Store.setWatchedJobs(ctx, Store.watchedJobs(ctx).filterValues { it.peerUrl != url })
+        Store.dropWatchesOf(ctx, url)
         if (Store.watchLineHub(ctx) == url) Store.setWatchLine(ctx, false)
         _state.update {
             it.copy(

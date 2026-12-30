@@ -87,4 +87,24 @@ class WireTest {
         val stopped = screen.copy(recent = screen.recent.map { it.copy(outcome = "stopped", code = 143) })
         assertEquals("Stopped: godot export", detectFinishedJobs(watched, stopped)[0].title)
     }
+
+    @Test
+    fun aRunTakenOffTheQueueNeverRan() {
+        fun screen(phase: String, since: Double, last: LastRun?) = Fixtures.screen.copy(
+            recent = emptyList(),
+            tasks = listOf(TaskLine(id = "web", label = "web", phase = phase, active = phase == "queued" || phase == "running", since = since, last = last)),
+        )
+        val queued = mapOf("web" to WatchedMeta("web", "web", since = 150.0, started = false))
+        val before = LastRun(outcome = "ok", at = 90.0)
+        assertTrue(detectFinishedJobs(queued, screen("queued", 140.0, before)).isEmpty())
+        // How the task stands is how the run before ended.
+        for (left in listOf(screen("idle", 160.0, before), screen("failed", 90.0, before.copy(outcome = "failed")))) {
+            assertEquals("Taken off the queue: web", detectFinishedJobs(queued, left)[0].title)
+        }
+        assertEquals("Done: web", detectFinishedJobs(queued, screen("idle", 170.0, LastRun(outcome = "ok", at = 170.0)))[0].title)
+        assertEquals(setOf("web"), startedJobs(queued, screen("running", 155.0, before)))
+        // Queued again right after it failed: that end is not the watched run's.
+        val again = screen("queued", 150.0, before).copy(recent = listOf(LineRun(task = "web", ended = 149.0, outcome = "failed", code = 1)))
+        assertTrue(detectFinishedJobs(queued, again).isEmpty())
+    }
 }

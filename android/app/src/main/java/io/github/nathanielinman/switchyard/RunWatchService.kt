@@ -31,14 +31,27 @@ data class WatchEvent(
     val outcome: String,
     val detail: String,
     val ok: Boolean,
+    /** Where it ran, for its log. */
+    val hub: String? = null,
 ) {
     val title: String
         get() = when {
             ok -> "Done: $label"
+            outcome == UNQUEUED -> "Taken off the queue: $label"
             outcome == "stopped" -> "Stopped: $label"
             else -> "Failed: $label"
         }
 }
+
+/** The outcome of a watched run that left the queue and never began. */
+const val UNQUEUED = "unqueued"
+
+private fun waits(phase: String) = phase == "queued" || phase == "waiting"
+
+/** The runs watched on [hub] that its [screen] shows past the queue. */
+fun startedJobs(watched: Map<String, WatchedMeta>, screen: Screen, hub: String? = null): Set<String> =
+    watched.filterValues { it.peerUrl == null || hub == null || it.peerUrl == hub }.keys
+        .filterTo(HashSet()) { id -> screen.task(id)?.let { it.active && !waits(it.phase) } == true }
 
 /**
  * Pure completion detector shared by [RunWatchService] and unit tests.
@@ -56,8 +69,13 @@ fun detectFinishedJobs(
     val out = mutableListOf<WatchEvent>()
     for ((id, meta) in watched) {
         if (meta.peerUrl != null && hub != null && meta.peerUrl != hub) continue
+        val on = meta.peerUrl ?: hub
+        val task = screen.task(id)
+        // A little leeway for the clocks, but not to take the run before for
+        // one that is still going.
+        val from = if (task?.active == true) meta.since else meta.since - 2.0
         val recent = screen.recent
-            .filter { it.task == id && it.ended >= meta.since - 2.0 }
+            .filter { it.task == id && it.ended > from }
             .maxByOrNull { it.ended }
         if (recent != null) {
             val ok = recent.outcome == "ok"
@@ -67,11 +85,16 @@ fun detectFinishedJobs(
                 !recent.error.isNullOrBlank() -> "exit ${recent.code}: ${recent.error}"
                 else -> "${recent.outcome} (exit ${recent.code}) after $took"
             }
-            out += WatchEvent(id, meta.label.ifBlank { recent.label }, recent.outcome, detail, ok)
+            out += WatchEvent(id, meta.label.ifBlank { recent.label }, recent.outcome, detail, ok, on)
             continue
         }
-        val task = screen.task(id)
-        if (task != null && !task.active && task.since >= meta.since - 2.0) {
+        if (task == null || task.active) continue
+        if (!meta.started && (task.last?.at ?: 0.0) <= from) {
+            // No run of it was recorded since: how the task stands is of an earlier one.
+            out += WatchEvent(id, meta.label.ifBlank { task.label }, UNQUEUED, "It never started.", false, on)
+            continue
+        }
+        if (task.since >= from) {
             val ok = task.phase == "ok" || (task.phase == "idle" && task.last?.outcome == "ok")
             val outcome = if (task.phase == "failed" || task.last?.outcome == "failed") "failed" else task.last?.outcome ?: task.phase
             val detail = when {
@@ -79,7 +102,7 @@ fun detectFinishedJobs(
                 !task.statusLine.isBlank() -> task.statusLine
                 else -> outcome
             }
-            out += WatchEvent(id, meta.label.ifBlank { task.label }, outcome, detail, ok)
+            out += WatchEvent(id, meta.label.ifBlank { task.label }, outcome, detail, ok, on)
         }
     }
     return out
@@ -133,6 +156,8 @@ class RunWatchService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        // Watched again later, a line that is idle by then has not just cleared.
+        if (!line) scope.launch { busyLines.clear() }
         if (!running) {
             running = true
             scope.launch { watchLoop() }
@@ -196,6 +221,7 @@ class RunWatchService : Service() {
 
     /** What is watched on [hub] and has ended, by its [screen], is announced. */
     private fun judge(hub: String?, screen: Screen, steady: Boolean) {
+        Store.markStarted(this, startedJobs(Store.watchedJobs(this), screen, hub))
         for (ev in detectFinishedJobs(Store.watchedJobs(this), screen, hub)) {
             if (Store.claimFinishedWatch(this, ev.id)) Notices.jobFinished(this, ev)
             vanishedAt.remove(ev.id)
@@ -210,8 +236,10 @@ class RunWatchService : Service() {
                 if (present) {
                     vanishedAt.remove(id)
                 } else if (screen.now - vanishedAt.getOrPut(id) { screen.now } >= 30.0) {
-                    Store.claimFinishedWatch(this, id)
                     vanishedAt.remove(id)
+                    if (Store.claimFinishedWatch(this, id) && !meta.started) {
+                        Notices.jobFinished(this, WatchEvent(id, meta.label, UNQUEUED, "It never started.", false, hub))
+                    }
                 }
             }
         } else {
@@ -349,6 +377,8 @@ object Notices {
     const val WATCH = "watch"
     const val DONE = "done"
     const val EXTRA_LOG_TASK = "log_task"
+    const val EXTRA_LOG_TITLE = "log_title"
+    const val EXTRA_LOG_HUB = "log_hub"
 
     fun channels(ctx: Context) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
@@ -394,6 +424,8 @@ object Notices {
         val openLog = Intent(ctx, MainActivity::class.java)
             .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             .putExtra(EXTRA_LOG_TASK, ev.id)
+            .putExtra(EXTRA_LOG_TITLE, ev.label)
+            .putExtra(EXTRA_LOG_HUB, ev.hub)
         val pi = PendingIntent.getActivity(
             ctx,
             ev.id.hashCode(),
@@ -402,7 +434,7 @@ object Notices {
         )
         val color = when {
             ev.ok -> 0xffa3be8c
-            ev.outcome == "stopped" -> 0xffebcb8b
+            ev.outcome == "stopped" || ev.outcome == UNQUEUED -> 0xffebcb8b
             else -> 0xffbf616a
         }.toInt()
         val n = NotificationCompat.Builder(ctx, DONE)

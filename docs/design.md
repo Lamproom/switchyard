@@ -1571,7 +1571,10 @@ confirmation and adds the hub alongside any existing paired hubs.
 foreground service (`RunWatchService`) that shows an ongoing progress
 notification and sends a high-priority alert when the watched job completes or
 fails (checking `screen.recent` so ephemeral `yard exec` jobs are caught as
-soon as they finish) or when the main line clears.
+soon as they finish) or when the main line clears. A run that was taken off
+the queue before it started is said to be that, not finished. What is watched
+is kept with the hub it is on, so a notice opens the log there, and opening the
+app starts the service again when the phone or an update had ended it.
 
 ## Inspection
 

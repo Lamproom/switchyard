@@ -15,6 +15,8 @@ data class WatchedMeta(
     val label: String,
     val since: Double,
     val peerUrl: String? = null,
+    /** It was seen past the queue: one that was not and is gone never ran. */
+    val started: Boolean = true,
 )
 
 /** Private app preferences (no cloud backup; tokens belong to this install only). */
@@ -111,6 +113,21 @@ object Store {
         val raw = wireJson.encodeToString(watchedSerializer, copy)
         cachedWatched = Cached(raw, copy)
         prefs(ctx).edit { putString(WATCHED_JOBS, raw) }
+    }
+
+    @Synchronized
+    fun addWatch(ctx: Context, meta: WatchedMeta) = setWatchedJobs(ctx, watchedJobs(ctx) + (meta.id to meta))
+
+    /** Forgets what was watched on the hub at [url]. */
+    @Synchronized
+    fun dropWatchesOf(ctx: Context, url: String) = setWatchedJobs(ctx, watchedJobs(ctx).filterValues { it.peerUrl != url })
+
+    /** Notes the watched runs that have left the queue. */
+    @Synchronized
+    fun markStarted(ctx: Context, ids: Set<String>) {
+        val current = watchedJobs(ctx)
+        if (current.none { (id, m) -> id in ids && !m.started }) return
+        setWatchedJobs(ctx, current.mapValues { (id, m) -> if (id in ids) m.copy(started = true) else m })
     }
 
     /** Atomically removes [id] from watched jobs; returns true only for the caller that claimed it. */

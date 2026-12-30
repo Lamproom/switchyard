@@ -121,6 +121,9 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         model.refreshStateFromPrefs()
         FleetFeed.nudge(this)
+        // What is watched outlives its service: a restart of the phone or an
+        // update of the app ends that, and nothing else starts it again.
+        if (Store.watchedJobs(this).isNotEmpty() || Store.watchLine(this)) RunWatchService.sync(this)
         // Before Android 13 notices need no permission, and asking for it is refused.
         if (Build.VERSION.SDK_INT >= 33 && Store.peers(this).isNotEmpty() && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
@@ -130,7 +133,9 @@ class MainActivity : ComponentActivity() {
     private fun handle(intent: Intent?) {
         intent ?: return
         intent.data?.toString()?.takeIf { it.startsWith("switchyard://pair") }?.let(model::propose)
-        intent.getStringExtra(Notices.EXTRA_LOG_TASK)?.let { model.openLog(it) }
+        intent.getStringExtra(Notices.EXTRA_LOG_TASK)?.let {
+            model.openLog(it, title = intent.getStringExtra(Notices.EXTRA_LOG_TITLE), hub = intent.getStringExtra(Notices.EXTRA_LOG_HUB))
+        }
         setIntent(Intent(this, MainActivity::class.java))
     }
 }
