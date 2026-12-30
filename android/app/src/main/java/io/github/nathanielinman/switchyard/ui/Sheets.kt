@@ -260,6 +260,8 @@ fun LogSheet(log: LogSheetState, watching: Boolean, actions: ViewerActions) {
                 log.reply?.phase?.let(::add)
                 log.run?.let { add("run $it") }
                 if (lines.isNotEmpty()) add("${lines.size} lines")
+                // What is there stays readable while it is asked for again.
+                if (lines.isNotEmpty()) log.error?.let(::add)
             }.joinToString(" · "),
             onClose = actions::onCloseLog,
             trailing = if (log.run == null && log.reply?.active == true) {
@@ -293,7 +295,7 @@ fun LogSheet(log: LogSheetState, watching: Boolean, actions: ViewerActions) {
                 log.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     T("Loading log…", Type.small, c.dim)
                 }
-                log.error != null -> Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
+                log.error != null && lines.isEmpty() -> Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
                     T(log.error, Type.small, c.bad)
                 }
                 lines.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

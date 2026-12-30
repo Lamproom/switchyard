@@ -368,9 +368,7 @@ class Model(app: Application) : AndroidViewModel(app) {
                     _state.update { st ->
                         val cur = st.logSheet ?: return@update st
                         if (cur.id != id || cur.run != run) return@update st
-                        // What is there stays readable while it is asked for again.
-                        val say = if (following && cur.lines.isNotEmpty()) null else e.message ?: "Log unavailable."
-                        st.copy(logSheet = cur.copy(loading = false, error = say))
+                        st.copy(logSheet = cur.copy(loading = false, error = e.message ?: "Log unavailable."))
                     }
                     if (!following) return@launch
                     delay(4_000)
