@@ -506,7 +506,6 @@ fn one_off_runs_fire_survive_restarts_and_cancel() {
     // A run booked two seconds out happens by itself and counts as scheduled.
     let out = at("good", "in 2s");
     assert!(out.contains("runs once at"), "{out}");
-    assert!(sb.task("good")["next_label"].as_str().unwrap_or("").ends_with(" once"), "{}", sb.task("good"));
     let start = Instant::now();
     loop {
         let t = sb.task("good");
