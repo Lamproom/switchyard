@@ -1398,7 +1398,10 @@ hooks = true                                    # also run hooks.on_finish/on_mi
   said, and dialed again after 10 seconds, doubling to 5 minutes while it
   stays away. Its last summary stays, so a board shows what it last knew.
 - **Changes.** A peer whose table changed is dialed again; a removed one is
-  hung up on.
+  hung up on. Hanging up (at a daemon stop too) closes the link's stdin, which
+  ends one that is up. A command still there after 0.8 seconds gets SIGTERM,
+  itself and not its group, so a wrapper around `ssh` can put its agent away.
+  After 2 seconds whatever is left of the group gets SIGKILL.
 - **Acting.** `run`, `run_at`, `stop` and `ack` with an id `<peer>.<id>`
   (`yard run rime.daily-report`, `yard ack rime.daily-report`) go to that
   peer when no task here has that id. They travel over a fresh attended

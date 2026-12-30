@@ -254,7 +254,7 @@ const GRACE: Duration = Duration::from_secs(10);
 /// SIGTERM, which the Docker CLI takes as "cancel the build" (BuildKit then
 /// stops the build too); `hard` is SIGKILL. Elsewhere the command alone is
 /// killed.
-fn end_group(child: &mut std::process::Child, hard: bool) {
+pub fn end_group(child: &mut std::process::Child, hard: bool) {
     #[cfg(unix)]
     {
         let sig = if hard { libc::SIGKILL } else { libc::SIGTERM };
@@ -270,8 +270,20 @@ fn end_group(child: &mut std::process::Child, hard: bool) {
     }
 }
 
+/// Asks a command alone, and nothing it started, to end.
+pub fn ask_to_end(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    // SAFETY: a plain signal to a child that has not been waited for.
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    // There is no softer way elsewhere.
+    #[cfg(not(unix))]
+    let _ = child.kill();
+}
+
 /// Whether anything is left in the command's process group.
-fn group_alive(child: &std::process::Child) -> bool {
+pub fn group_alive(child: &std::process::Child) -> bool {
     #[cfg(unix)]
     {
         // SAFETY: signal 0 only checks the group exists.

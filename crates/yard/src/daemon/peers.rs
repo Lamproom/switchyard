@@ -230,14 +230,59 @@ impl Peer {
         self.next_try
     }
 
+    /// Ends its link, within `GOODBYE`: first by closing its stdin.
     fn hang_up(&self) {
-        if let Ok(mut c) = self.child.lock() {
-            if let Some(mut ch) = c.take() {
-                let _ = ch.kill();
-                let _ = ch.wait();
+        // Not waited for: a thread that writes to a link that hangs holds
+        // this, and lets go once the link is dead.
+        let close = || {
+            if let Ok(mut w) = self.wire.try_lock() {
+                *w = Wire::default();
+            }
+        };
+        close();
+        let child = self.child.lock().ok().and_then(|mut c| c.take());
+        if let Some(mut c) = child {
+            finish(&mut c);
+        }
+        close();
+    }
+}
+
+/// How long a link's command has to end once its stdin is closed.
+const GOODBYE: Duration = Duration::from_secs(2);
+/// How much of that it has before it is asked again, by SIGTERM: a link that
+/// is up ends with its stdin, one whose `ssh` still dials or hangs does not.
+const ASK_AGAIN: Duration = Duration::from_millis(800);
+
+/// Waits for a link's command whose stdin was closed to end, and for all it
+/// started: `ssh` is often under a wrapper, which may have an agent with the
+/// key in it to put away. What is still there after `GOODBYE` is killed, since
+/// one left behind keeps the link open.
+///
+/// The SIGTERM goes to the command alone, and once. `broker` passes it on to
+/// the wrapper, and a shell that gets it twice, or whose `ssh-agent -k` gets
+/// it, leaves the agent behind.
+fn finish(child: &mut Child) -> Option<std::process::ExitStatus> {
+    let start = Instant::now();
+    let mut asked = false;
+    while start.elapsed() < GOODBYE {
+        let ended = child.try_wait().ok().flatten();
+        if ended.is_some() && !crate::remote::group_alive(child) {
+            return ended;
+        }
+        if start.elapsed() >= ASK_AGAIN {
+            if ended.is_some() {
+                // The wrapper is through; an `ssh` it left need not be.
+                crate::remote::end_group(child, false);
+            } else if !std::mem::replace(&mut asked, true) {
+                crate::remote::ask_to_end(child);
             }
         }
+        std::thread::sleep(Duration::from_millis(10));
     }
+    crate::remote::end_group(child, true);
+    let _ = child.kill();
+    child.wait().ok()
 }
 
 /// Where a peer's copied History is kept.
@@ -541,11 +586,13 @@ impl Daemon {
             .collect()
     }
 
-    /// Hangs up on every peer, as the daemon stops.
-    pub(super) fn close_peers(&mut self) {
-        for p in &self.peers {
-            p.hang_up();
-        }
+    /// Hangs up on every peer at once, as the daemon stops.
+    pub(super) fn close_peers(&self) {
+        std::thread::scope(|s| {
+            for p in &self.peers {
+                s.spawn(|| p.hang_up());
+            }
+        });
     }
 }
 
@@ -573,7 +620,10 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
     if runs_count > 0 {
         let _ = tx.send(Msg::Peer(cfg.name.clone(), gen, PeerEvent::Runs(vec![], runs_count, true)));
     }
-    let mut child = match link_command(&cfg.ssh, &cfg.host, &cfg.yard, false).spawn() {
+    let mut command = link_command(&cfg.ssh, &cfg.host, &cfg.yard, false);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => return format!("could not run {}: {e}", cfg.ssh.first().map(String::as_str).unwrap_or("ssh")),
     };
@@ -673,10 +723,7 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
     if let Ok(mut w) = wire.lock() {
         *w = Wire::default();
     }
-    let code = slot.lock().ok().and_then(|mut s| s.take()).and_then(|mut c| {
-        let _ = c.kill();
-        c.wait().ok()
-    });
+    let code = slot.lock().ok().and_then(|mut s| s.take()).and_then(|mut c| finish(&mut c));
     let said = said.lock().map(|s| s.clone()).unwrap_or_default();
     match (refused, said.is_empty(), code.and_then(|c| c.code())) {
         (Some(e), _, _) => e,
@@ -938,6 +985,35 @@ fn attended_request(cfg: &PeerConfig, attended: &[String], req: &Request) -> Res
 mod rh_tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_puts_its_agent_away_before_it_is_killed() {
+        use std::os::unix::process::CommandExt;
+        let done = std::env::temp_dir().join(format!("yard-goodbye-{}", std::process::id()));
+        let start = |script: String| {
+            let _ = std::fs::remove_file(&done);
+            let mut c = std::process::Command::new("sh").args(["-c", &script]).stdout(Stdio::piped()).process_group(0).spawn().unwrap();
+            std::io::Read::read_exact(c.stdout.as_mut().unwrap(), &mut [0u8; 3]).unwrap();
+            c
+        };
+        // The command passes SIGTERM on, as `broker` does, and the wrapper it
+        // started notes each one it gets: a second would cut its trap short.
+        let wrapper =
+            format!("trap 'echo >> \"{}\"; end=1' TERM; echo up; while [ -z \"$end\" ]; do sleep 0.05; done; sleep 0.3", done.display());
+        let mut c = start(format!("({wrapper}) & w=$!; trap 'kill $w' TERM; wait; wait"));
+        finish(&mut c);
+        assert_eq!(std::fs::read_to_string(&done).unwrap(), "\n");
+        assert!(!crate::remote::group_alive(&c));
+        // What the wrapper leaves is ended too, and one that will not go.
+        for left in ["sleep 60 & echo up", "trap '' TERM; echo up; while :; do sleep 0.05; done"] {
+            let mut c = start(left.into());
+            finish(&mut c);
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!crate::remote::group_alive(&c), "{left}");
+        }
+        let _ = std::fs::remove_file(&done);
+    }
 
     #[test]
     fn copy_same_ignores_moving_clocks() {
