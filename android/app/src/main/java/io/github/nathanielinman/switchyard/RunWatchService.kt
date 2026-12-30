@@ -33,6 +33,8 @@ data class WatchEvent(
     val ok: Boolean,
     /** Where it ran, for its log. */
     val hub: String? = null,
+    /** The watch it ends ([WatchedMeta.key]). */
+    val key: String = id,
 ) {
     val title: String
         get() = when {
@@ -46,16 +48,20 @@ data class WatchEvent(
 /** The outcome of a watched run that left the queue and never began. */
 const val UNQUEUED = "unqueued"
 
-/** What of it is watched on [hub]: a task of the same name may live on several. */
+/** Whether it is watched on [hub]. */
+fun WatchedMeta.isOn(hub: String?) = peerUrl == null || hub == null || peerUrl == hub
+
+/** What of it is watched on [hub], by task. */
 fun Map<String, WatchedMeta>.onHub(hub: String?): Map<String, WatchedMeta> =
-    filterValues { it.peerUrl == null || hub == null || it.peerUrl == hub }
+    values.filter { it.isOn(hub) }.associateBy { it.id }
 
 private fun waits(phase: String) = phase == "queued" || phase == "waiting"
 
-/** The runs watched on [hub] that its [screen] shows past the queue. */
+/** The watches on [hub] whose run its [screen] shows past the queue, by [WatchedMeta.key]. */
 fun startedJobs(watched: Map<String, WatchedMeta>, screen: Screen, hub: String? = null): Set<String> =
-    watched.onHub(hub).keys
-        .filterTo(HashSet()) { id -> screen.task(id)?.let { it.active && !waits(it.phase) } == true }
+    watched.onHub(hub).values
+        .filter { meta -> screen.task(meta.id)?.let { it.active && !waits(it.phase) } == true }
+        .mapTo(HashSet()) { it.key }
 
 /**
  * Pure completion detector shared by [RunWatchService] and unit tests.
@@ -86,19 +92,19 @@ fun detectFinishedJobs(
                 !recent.error.isNullOrBlank() -> "exit ${recent.code}: ${recent.error}"
                 else -> "${recent.outcome} (exit ${recent.code}) after $took"
             }
-            out += WatchEvent(id, meta.label.ifBlank { recent.label }, recent.outcome, detail, ok, on)
+            out += WatchEvent(id, meta.label.ifBlank { recent.label }, recent.outcome, detail, ok, on, meta.key)
             continue
         }
         if (task == null || task.active) continue
         if (!meta.started && (task.last?.at ?: 0.0) <= from) {
             // No run of it was recorded since: how the task stands is of an earlier one.
-            out += WatchEvent(id, meta.label.ifBlank { task.label }, UNQUEUED, "It never started.", false, on)
+            out += WatchEvent(id, meta.label.ifBlank { task.label }, UNQUEUED, "It never started.", false, on, meta.key)
             continue
         }
         val last = task.last?.takeIf { it.at > from }
         if (last != null && task.phase == "failed" && last.outcome != "failed") {
             // It is red again for a failure from before the run that was watched.
-            out += WatchEvent(id, meta.label.ifBlank { task.label }, last.outcome, last.message ?: last.outcome, last.outcome == "ok", on)
+            out += WatchEvent(id, meta.label.ifBlank { task.label }, last.outcome, last.message ?: last.outcome, last.outcome == "ok", on, meta.key)
         } else if (last != null || task.since >= from) {
             val ok = task.phase == "ok" || (task.phase == "idle" && task.last?.outcome == "ok")
             val outcome = if (task.phase == "failed" || task.last?.outcome == "failed") "failed" else task.last?.outcome ?: task.phase
@@ -107,7 +113,7 @@ fun detectFinishedJobs(
                 !task.statusLine.isBlank() -> task.statusLine
                 else -> outcome
             }
-            out += WatchEvent(id, meta.label.ifBlank { task.label }, outcome, detail, ok, on)
+            out += WatchEvent(id, meta.label.ifBlank { task.label }, outcome, detail, ok, on, meta.key)
         }
     }
     return out
@@ -146,7 +152,7 @@ class RunWatchService : Service() {
         val line = Store.watchLine(this)
         // Before anything else, also when what was watched has ended by now:
         // Android crashes an app whose service was started for this and does not.
-        val initial = buildProgressNotification(jobs, line, FleetFeed.updates.value.screen)
+        val initial = buildProgressNotification(jobs, line, watchedScreen(jobs, FleetFeed.updates.value))
         lastNotifKey = null
         try {
             if (Build.VERSION.SDK_INT >= 34) {
@@ -200,7 +206,7 @@ class RunWatchService : Service() {
                     judge(hub, screen, steady = hub == lastHub)
                     lastHub = hub
                 }
-                show(screen)
+                show(snap)
             }
         } finally {
             lease.close()
@@ -221,7 +227,7 @@ class RunWatchService : Service() {
                 val screen = withContext(Dispatchers.IO) { runCatching { Api(ep).screen() }.getOrNull() } ?: continue
                 if (!screen.away) judge(ep.url, screen, steady = true)
             }
-            show(FleetFeed.updates.value.screen)
+            show(FleetFeed.updates.value)
         }
     }
 
@@ -229,22 +235,21 @@ class RunWatchService : Service() {
     private fun judge(hub: String?, screen: Screen, steady: Boolean) {
         Store.markStarted(this, startedJobs(Store.watchedJobs(this), screen, hub))
         for (ev in detectFinishedJobs(Store.watchedJobs(this), screen, hub)) {
-            if (Store.claimFinishedWatch(this, ev.id)) Notices.jobFinished(this, ev)
-            vanishedAt.remove(ev.id)
+            if (Store.claimFinishedWatch(this, ev.key)) Notices.jobFinished(this, ev)
+            vanishedAt.remove(ev.key)
         }
         // Expire vanished ephemeral exec.* watches missing from the tasks for > 30s, only while
         // connected cleanly to the same hub (never during failover). A run of it that is still
         // among the recent ones is from before: one since then was announced above.
         if (steady) {
-            for ((id, meta) in Store.watchedJobs(this)) {
+            for ((id, meta) in Store.watchedJobs(this).onHub(hub)) {
                 if (!id.startsWith("exec.")) continue
-                if (meta.peerUrl != null && meta.peerUrl != hub) continue
                 if (screen.task(id) != null) {
-                    vanishedAt.remove(id)
-                } else if (screen.now - vanishedAt.getOrPut(id) { screen.now } >= 30.0) {
-                    vanishedAt.remove(id)
-                    if (Store.claimFinishedWatch(this, id) && !meta.started) {
-                        Notices.jobFinished(this, WatchEvent(id, meta.label, UNQUEUED, "It never started.", false, hub))
+                    vanishedAt.remove(meta.key)
+                } else if (screen.now - vanishedAt.getOrPut(meta.key) { screen.now } >= 30.0) {
+                    vanishedAt.remove(meta.key)
+                    if (Store.claimFinishedWatch(this, meta.key) && !meta.started) {
+                        Notices.jobFinished(this, WatchEvent(id, meta.label, UNQUEUED, "It never started.", false, hub, meta.key))
                     }
                 }
             }
@@ -263,7 +268,7 @@ class RunWatchService : Service() {
     }
 
     /** The ongoing notice as things stand, or the end of the service. */
-    private fun show(screen: Screen?) {
+    private fun show(snap: FleetSnapshot) {
         val jobs = Store.watchedJobs(this)
         val line = Store.watchLine(this)
         if ((jobs.isEmpty() && !line) || Store.peers(this).isEmpty()) {
@@ -271,12 +276,18 @@ class RunWatchService : Service() {
             stopSelf(startId)
             return
         }
-        val (title, body, pct) = progressContent(jobs, line, screen)
+        val (title, body, pct) = progressContent(jobs, line, watchedScreen(jobs, snap))
         val notifKey = listOf(title, body, pct, line, jobs.isEmpty())
         if (notifKey != lastNotifKey) {
             lastNotifKey = notifKey
             Notices.post(this, PROGRESS_ID, buildProgressNotification(title, body, pct, line && jobs.isEmpty()))
         }
+    }
+
+    /** The followed hub's screen, when what the notice is about is watched there: another hub's says nothing of it. */
+    private fun watchedScreen(jobs: Map<String, WatchedMeta>, snap: FleetSnapshot): Screen? {
+        val on = if (jobs.isEmpty()) Store.watchLineHub(this) else jobs.values.first().peerUrl
+        return snap.screen.takeIf { on == null || on == snap.activePeer?.url }
     }
 
     private fun progressContent(
@@ -435,7 +446,7 @@ object Notices {
             .putExtra(EXTRA_LOG_HUB, ev.hub)
         val pi = PendingIntent.getActivity(
             ctx,
-            ev.id.hashCode(),
+            ev.key.hashCode(),
             openLog,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -453,7 +464,7 @@ object Notices {
             .setAutoCancel(true)
             .setContentIntent(pi)
             .build()
-        post(ctx, ev.id.hashCode(), n)
+        post(ctx, ev.key.hashCode(), n)
     }
 
     fun lineCleared(ctx: Context, screen: Screen) {

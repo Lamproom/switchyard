@@ -135,7 +135,7 @@ class Model(app: Application) : AndroidViewModel(app) {
                     val finished = detectFinishedJobs(_state.value.watchedJobs, screen, snap.activePeer?.url)
                     if (finished.isNotEmpty()) {
                         finished.forEach { ev ->
-                            if (Store.claimFinishedWatch(ctx, ev.id)) {
+                            if (Store.claimFinishedWatch(ctx, ev.key)) {
                                 Notices.jobFinished(ctx, ev)
                             }
                         }
@@ -385,8 +385,9 @@ class Model(app: Application) : AndroidViewModel(app) {
         val st = _state.value
         val log = st.logSheet?.takeIf { it.id == id }
         val hub = log?.hub ?: st.activePeer?.url
-        if (st.watchedJobs.onHub(hub).containsKey(id)) {
-            Store.claimFinishedWatch(ctx, id)
+        val watch = st.watchedJobs.onHub(hub)[id]
+        if (watch != null) {
+            Store.claimFinishedWatch(ctx, watch.key)
         } else {
             // The screen is of the hub that is followed, a log may be of another.
             val screen = st.screen?.takeIf { hub == st.activePeer?.url }
