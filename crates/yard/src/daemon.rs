@@ -5342,9 +5342,12 @@ impl Daemon {
         if self.insp.status_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
             self.inspect_refresh(false);
         }
-        let Some(data) = self.insp.data.clone() else {
-            return Ok(InspectionData { scanning: true, ..Default::default() });
+        let Some(mut data) = self.insp.data.clone() else {
+            let mut empty = InspectionData { scanning: true, ..Default::default() };
+            empty.agent_storage = yard_core::agent_storage::load_summary(&yard_core::paths::agent_storage_report());
+            return Ok(empty);
         };
+        data.agent_storage = yard_core::agent_storage::load_summary(&yard_core::paths::agent_storage_report());
         let Some(w) = which else { return Ok(data) };
         let raw = paths::expand(w);
         let canon = raw.canonicalize().unwrap_or(raw.clone());
@@ -5353,7 +5356,9 @@ impl Daemon {
         if found.is_empty() {
             return Err(format!("{w} is not a repo on the Inspection tab"));
         }
-        Ok(yard_core::inspect::assemble(found, data.scanning, data.scanned_at))
+        let mut out = yard_core::inspect::assemble(found, data.scanning, data.scanned_at);
+        out.agent_storage = data.agent_storage;
+        Ok(out)
     }
 
     // ----------------------------------------------------------- persistence

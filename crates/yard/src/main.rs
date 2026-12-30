@@ -1,6 +1,7 @@
 //! `yard`: the Switchyard daemon, CLI, waybar module and in-unit runner.
 
 mod adopt;
+mod agent_storage;
 mod approvals;
 mod cli;
 mod daemon;
@@ -68,6 +69,8 @@ usage: yard <command> [args]
                            what each repo needs from you (needs [inspection])
   inspect <repo> --remove-worktrees | --delete-branches
                            clear merged worktrees or branches
+  agent-storage [--json] [--cold-days N] [--db-warn-gb F] [--apply --safe-only]
+                           scan agent worktrees, cold transcripts and DB bloat
   add [dir]                scaffold a .yard.toml for a repo
   adopt cron [--from file] [--print]
                            turn your crontab into scheduled tasks
@@ -136,6 +139,7 @@ fn dispatch(args: &[String]) -> Result<i32> {
         "status" => cli::status(rest),
         "history" => cli::history(rest),
         "inspect" | "inspection" => cli::inspect(rest),
+        "agent-storage" => agent_storage::run(rest),
         "add" => cli::add(rest),
         "adopt" => adopt::run(rest),
         "reload" => cli::simple(yard_core::protocol::Request::Reload),

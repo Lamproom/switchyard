@@ -414,6 +414,8 @@ pub struct InspectionData {
     /// A scan is under way; rows may still change.
     pub scanning: bool,
     pub scanned_at: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_storage: Option<crate::agent_storage::AgentStorageSummary>,
 }
 
 /// What the snapshot carries for the tab label.
@@ -1154,7 +1156,7 @@ pub fn assemble(mut repos: Vec<Repo>, scanning: bool, scanned_at: f64) -> Inspec
     }
     let mut tags: Vec<(String, usize)> = tags.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     tags.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    InspectionData { repos, tags, scanning, scanned_at }
+    InspectionData { repos, tags, scanning, scanned_at, agent_storage: None }
 }
 
 #[cfg(test)]

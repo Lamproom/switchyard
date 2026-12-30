@@ -1,6 +1,7 @@
 //! Shared pieces of Switchyard: config, manifests, the snapshot model, the
 //! socket protocol, schedules, error matchers, search ranking and Hyprland queries.
 
+pub mod agent_storage;
 pub mod config;
 pub mod errors;
 pub mod grid;

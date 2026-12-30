@@ -170,6 +170,10 @@ pub fn default_log_dir() -> PathBuf {
     state_dir().join("logs")
 }
 
+pub fn agent_storage_report() -> PathBuf {
+    state_dir().join("agent-storage.json")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
