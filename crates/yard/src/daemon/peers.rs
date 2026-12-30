@@ -336,21 +336,41 @@ fn mirror_count(name: &str) -> usize {
     count_lines(&mirror_file(name))
 }
 
-/// Where the copy leaves off: the last record's end, and the run ids that
-/// ended then (asked for again, they are dropped).
-fn mirror_cursor(name: &str) -> (f64, Vec<u64>) {
-    let mut recs: Vec<RunRecord> = Vec::with_capacity(200);
+/// How far back each ask goes past the last record copied. A record is not
+/// always written in the order runs ended: a watched timer's is, up to half a
+/// minute late, at its unit's own exit time.
+const LATE_SECS: f64 = 600.0;
+/// The most of a copy read to see where it leaves off.
+const CURSOR_LINES: usize = 5000;
+
+/// A record, told apart from the others: two timers may share an exit second,
+/// and so a run id.
+type Seen = HashMap<(u64, String), f64>;
+
+fn seen_key(r: &RunRecord) -> (u64, String) {
+    (r.run, r.task.clone())
+}
+
+/// Where the copy leaves off: the last record's end, and what it has from the
+/// `LATE_SECS` before it (asked for again, those are dropped).
+fn mirror_cursor(name: &str) -> (f64, Seen) {
+    let mut last = 0.0f64;
+    let mut seen = Seen::new();
+    let mut lines = 0;
     crate::runlog::for_each_line_rev(&mirror_file(name), |l| {
+        lines += 1;
         if let Ok(r) = serde_json::from_str::<RunRecord>(l) {
-            recs.push(r);
-            if recs.len() >= 200 {
+            last = last.max(r.ended);
+            // Records before the window, with room for one out of order.
+            if r.ended < last - 2.0 * LATE_SECS {
                 return false;
             }
+            seen.insert(seen_key(&r), r.ended);
         }
-        true
+        lines < CURSOR_LINES
     });
-    let last = recs.iter().map(|r| r.ended).fold(0.0, f64::max);
-    (last, recs.iter().filter(|r| r.ended == last).map(|r| r.run).collect())
+    seen.retain(|_, ended| *ended >= last - LATE_SECS);
+    (last, seen)
 }
 
 impl Daemon {
@@ -381,7 +401,8 @@ impl Daemon {
             if live || t < p.next_try {
                 continue;
             }
-            p.gen += 1;
+            self.peer_gen += 1;
+            p.gen = self.peer_gen;
             p.next_try = f64::MAX;
             let (cfg, gen, tx, child, wire) = (p.cfg.clone(), p.gen, self.tx.clone(), p.child.clone(), p.wire.clone());
             std::thread::spawn(move || {
@@ -569,8 +590,9 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
     let (mut after, mut seen) = mirror_cursor(&cfg.name);
     let mut first = after == 0.0;
     let ask = |req: &Request| -> bool { wire.lock().is_ok_and(|mut w| w.ask(req, None)) };
+    let runs_from = |after: f64| Request::Runs { after: (after - LATE_SECS).max(0.0), limit: None };
     let mut ok = ask(&Request::Subscribe { kind: SubKind::Snapshot });
-    ok = ok && ask(&Request::Runs { after, limit: None });
+    ok = ok && ask(&runs_from(after));
     let mut rev = None;
     let mut refused = None;
     let mut reader = BufReader::with_capacity(64 * 1024, stdout);
@@ -590,7 +612,7 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
                 Event::Snapshot(snap) => {
                     // A run finished there: copy it.
                     if rev.is_some_and(|r| r != snap.history_rev) {
-                        ok = ask(&Request::Runs { after, limit: None });
+                        ok = ask(&runs_from(after));
                     }
                     rev = Some(snap.history_rev);
                     let _ = tx.send(Msg::Peer(cfg.name.clone(), gen, PeerEvent::Snapshot(snap)));
@@ -611,23 +633,20 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
             continue;
         }
         if let Some(runs) = reply.runs {
-            let new: Vec<RunRecord> = runs.into_iter().filter(|r| !(r.ended == after && seen.contains(&r.run))).collect();
+            let new: Vec<RunRecord> = runs.into_iter().filter(|r| !seen.contains_key(&seen_key(r))).collect();
             if new.is_empty() {
                 first = false;
                 continue;
             }
             let count = append_mirror(&cfg.name, &new, &mut runs_count);
-            let last = new.iter().map(|r| r.ended).fold(after, f64::max);
-            if last > after {
-                seen.clear();
-            }
-            after = last;
-            seen.extend(new.iter().filter(|r| r.ended == after).map(|r| r.run));
+            after = new.iter().map(|r| r.ended).fold(after, f64::max);
+            seen.extend(new.iter().map(|r| (seen_key(r), r.ended)));
+            seen.retain(|_, ended| *ended >= after - LATE_SECS);
             // A full answer may have more behind it, still part of the first
             // copy when this one was.
             let full = new.len() >= crate::runlog::RUNS_MAX / 2;
             if full {
-                ok = ask(&Request::Runs { after, limit: None });
+                ok = ask(&runs_from(after));
             }
             let _ = tx.send(Msg::Peer(cfg.name.clone(), gen, PeerEvent::Runs(new, count, first)));
             first = first && full;

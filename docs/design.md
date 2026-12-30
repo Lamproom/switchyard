@@ -1357,7 +1357,8 @@ hooks = true                                    # also run hooks.on_finish/on_mi
 - **Dialing.** A worker thread runs `ssh host yard link`, subscribes to
   snapshots and asks for the runs since its copy left off. The link stays
   open; each snapshot that says a run finished there (`history_rev` moved)
-  asks for the runs again.
+  asks for the runs again, from ten minutes before the last one copied: a
+  watched timer's run is recorded late, under the time its unit ended.
 - **What is kept.** The peer's last snapshot, reduced to its summary (see
   Summary), its tasks and its probes, in
   `~/.local/state/switchyard/peers/<name>/copy.json`; and its History,

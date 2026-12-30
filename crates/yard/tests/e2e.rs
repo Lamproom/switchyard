@@ -950,11 +950,21 @@ fn a_peer_is_linked_copied_lost_and_found_again() {
     a.start();
     assert_eq!(task(&peer(&a), "bee.bad")["phase"], "failed", "{}", peer(&a));
     assert_eq!(peer(&a)["probes"][0]["id"], "itself", "{}", peer(&a));
+    // A record it wrote late, under a time before the last one copied, as a
+    // watched timer's is.
+    let theirs = b.root.join("state/history/runs.jsonl");
+    let text = std::fs::read_to_string(&theirs).unwrap();
+    let mut late: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    late["task"] = "late".into();
+    late["run"] = 1.into();
+    late["ended"] = (late["ended"].as_f64().unwrap() - 30.0).into();
+    std::fs::write(&theirs, format!("{text}{late}\n")).unwrap();
     b.start();
     until("bee linked again", 40, || peer(&a)["state"] == "up");
+    until("the late one copied", 20, || peer(&a)["runs"].as_u64() == Some(3));
     // Nothing copied twice.
     std::thread::sleep(Duration::from_secs(2));
-    assert_eq!(peer(&a)["runs"].as_u64(), Some(2));
+    assert_eq!(peer(&a)["runs"].as_u64(), Some(3));
 
     // Its tasks run from here only over an attended link, which needs a grant.
     let run_good = |a: &Sandbox| a.cmd().args(["run", "bee.good"]).output().unwrap();
