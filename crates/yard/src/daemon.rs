@@ -4643,7 +4643,8 @@ impl Daemon {
                     .collect()
             },
         };
-        let aggregate = Aggregate::from_tasks(&tasks);
+        let mut aggregate = Aggregate::from_tasks(&tasks);
+        self.beside_tasks(&mut aggregate, &problems);
         let tabs = if self.cfg.tabs.is_empty() {
             vec![TabView { name: "All".into(), tags: vec![] }]
         } else {
@@ -4801,7 +4802,16 @@ impl Daemon {
             let label = w.label.as_deref().unwrap_or_else(|| w.name());
             (label, r.phase, false)
         });
-        Aggregate::from_items(tasks.chain(timers))
+        let mut a = Aggregate::from_items(tasks.chain(timers));
+        self.beside_tasks(&mut a, &self.collect_problems());
+        a
+    }
+
+    /// Adds what is wrong here and is no task: a probe that is down, a file
+    /// that cannot be read.
+    fn beside_tasks(&self, a: &mut Aggregate, problems: &[Problem]) {
+        let down = self.probe_views().into_iter().filter(|p| p.status == yard_core::probe::Status::Down).map(|p| p.label);
+        a.add_beside(down, problems.iter().map(|p| p.file.clone()));
     }
 
     fn bar_line_from(&self, a: &Aggregate) -> String {

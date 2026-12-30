@@ -379,6 +379,9 @@ and leaves the task runnable by hand.
   a violet triangle for a lamp, "missed 03:00" or "missed 29 runs since 03:00"
   on its tile and in `yard ls` (`overdue` in JSON), and the bar's class is
   `overdue` while nothing failed, builds or waits, its text the icon and `!`.
+  (The bar counts more than tasks: a probe that is down makes it `failed`, and
+  a file with a problem `overdue`. `yard status --json` has them as `down` and
+  `problems`.)
   That lasts until a run of it finishes, ok or failed, or someone acknowledges
   it (`yard ack`, a right click). The slot planned next is kept in
   `state.json`, so the next daemon knows of one that passed while there was

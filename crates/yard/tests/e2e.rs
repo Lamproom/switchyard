@@ -1057,6 +1057,48 @@ fn probes_say_when_something_goes_down_and_comes_back() {
     assert_eq!(std::fs::read_to_string(&heard).unwrap().lines().count(), 3);
 }
 
+/// The bar is red for a probe that is down and says a broken file, and a check
+/// that leaves something running goes on being checked.
+#[test]
+#[cfg(unix)]
+fn the_bar_counts_probes_and_broken_files_and_a_check_outlives_what_it_left() {
+    let sb = Sandbox::new("beside");
+    let status =
+        || -> Value { serde_json::from_slice(&sb.cmd().args(["status", "--json"]).output().unwrap().stdout).unwrap_or(Value::Null) };
+    let flag = sb.root.join("up");
+    std::fs::write(&flag, "").unwrap();
+    std::fs::write(
+        sb.root.join("config/tasks.d/leaves.toml"),
+        format!("[probe.leaves]\ncmd = \"sleep 300 & test -e '{}'\"\nevery = \"10s\"\nfails = 1\n", flag.display()),
+    )
+    .unwrap();
+    sb.cmd().arg("reload").output().unwrap();
+    let probe = || -> String {
+        let v: Value = serde_json::from_slice(&sb.cmd().args(["probes", "--json"]).output().unwrap().stdout).unwrap_or(Value::Null);
+        v[0]["status"].as_str().unwrap_or("").to_string()
+    };
+    until("it up", 20, || probe() == "up");
+    assert_eq!(status()["class"], "idle", "{}", status());
+
+    let broken = sb.root.join("config/tasks.d/broken.toml");
+    std::fs::write(&broken, "[task.x\n").unwrap();
+    until("the file to count", 20, || {
+        sb.cmd().arg("reload").output().unwrap();
+        status()["class"] == "overdue"
+    });
+    assert_eq!(status()["problems"].as_array().map(Vec::len), Some(1), "{}", status());
+    let o = sb.cmd().args(["doctor", "--json"]).output().unwrap();
+    let said: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!((o.status.code(), said["ok"].as_bool()), (Some(1), Some(false)), "{said}");
+    std::fs::remove_file(&broken).unwrap();
+    sb.cmd().arg("reload").output().unwrap();
+
+    std::fs::remove_file(&flag).unwrap();
+    until("it down", 40, || probe() == "down");
+    until("the bar red", 10, || status()["class"] == "failed");
+    assert_eq!(status()["down"][0], "leaves", "{}", status());
+}
+
 /// Scheduled work may not lean on a person's broker grant: a scheduled run
 /// that broker refused says so, one started by hand does not, and each run
 /// knows what started it.

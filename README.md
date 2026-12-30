@@ -257,7 +257,8 @@ Use the full path: a waybar started by systemd usually does not have
 `~/.local/bin` on its `PATH`.
 
 The module's CSS class is the aggregate state (`idle`, `building`, `queued`,
-`running`, `ok`, `overdue`, `failed`), so you can color it in `style.css`:
+`running`, `ok`, `overdue`, `failed`), so you can color it in `style.css`.
+`failed` includes a probe that is down, and `overdue` a file with a problem:
 
 ```css
 #custom-switchyard.building { color: #ebcb8b; }

@@ -437,6 +437,12 @@ pub struct Aggregate {
     pub ok: Vec<String>,
     /// Quiet tasks whose scheduled run did not happen.
     pub overdue: Vec<String>,
+    /// Probes that are down. As red as a failed task.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub down: Vec<String>,
+    /// Files with a problem. They want someone as an overdue task does.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
 }
 
 impl Aggregate {
@@ -478,10 +484,25 @@ impl Aggregate {
         a
     }
 
+    /// Adds what is wrong and is no task: probes that are down, files with a
+    /// problem.
+    pub fn add_beside(&mut self, down: impl IntoIterator<Item = String>, problems: impl IntoIterator<Item = String>) {
+        self.down.extend(down);
+        for p in problems {
+            if !self.problems.contains(&p) {
+                self.problems.push(p);
+            }
+        }
+        if !self.down.is_empty() {
+            self.phase = Phase::Failed;
+        }
+    }
+
     /// The state as the bar shows it: the phase, or "overdue" when nothing
     /// more urgent than a running task is going on.
     pub fn class(&self) -> &'static str {
-        if !self.overdue.is_empty() && matches!(self.phase, Phase::Running | Phase::Ok | Phase::Idle) {
+        let waits = !self.overdue.is_empty() || !self.problems.is_empty();
+        if waits && matches!(self.phase, Phase::Running | Phase::Ok | Phase::Idle) {
             "overdue"
         } else {
             self.phase.as_str()
@@ -507,9 +528,11 @@ impl Aggregate {
             }
         };
         add("failed", &self.failed);
+        add("down", &self.down);
         add("building", &self.building);
         add("queued", &self.queued);
         add("overdue", &self.overdue);
+        add("problem in", &self.problems);
         add("running", &self.running);
         add("ok", &self.ok);
         if out.is_empty() {
@@ -521,10 +544,10 @@ impl Aggregate {
 
     pub fn count(&self) -> usize {
         if self.class() == "overdue" {
-            return self.overdue.len();
+            return self.overdue.len() + self.problems.len();
         }
         match self.phase {
-            Phase::Failed => self.failed.len(),
+            Phase::Failed => self.failed.len() + self.down.len(),
             Phase::Building => self.building.len(),
             Phase::Queued => self.queued.len(),
             Phase::Running => self.running.len(),
