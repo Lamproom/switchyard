@@ -81,7 +81,10 @@ fn need_row(ui: &mut egui::Ui, n: &Need) -> Option<Action> {
         NeedKind::Missed => caution(),
         NeedKind::Approval => caution(),
     };
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+    // Named for its task: by its place in the list, a click would land on
+    // whatever had moved there since the press.
+    let resp = ui.interact(rect, egui::Id::unique(("need", &n.id, n.action())), Sense::click());
     let act_word = if n.kind == NeedKind::Approval { "copy yard approve" } else { n.action() };
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{}, {}: {act_word}", n.label, n.why)));
     let p = ui.painter();
@@ -130,7 +133,8 @@ fn pin_chip(ui: &mut egui::Ui, c: char, t: &TaskView) -> Option<Action> {
     let name = ui.painter().layout_no_wrap(t.label.clone(), font.clone(), fg());
     let key = ui.painter().layout_no_wrap(c.to_string(), mono(10.5), bright());
     let size = vec2(8.0 + key.size().x + 10.0 + 6.0 + name.size().x + 18.0, 24.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let resp = ui.interact(rect, egui::Id::unique(("pin", &t.id)), Sense::click());
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Run {}", t.label)));
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(7), if resp.hovered() { tile_hover() } else { tile() });

@@ -2228,7 +2228,10 @@ impl App {
                         ui.label(egui::RichText::new(t).font(mono(11.0)).color(dim()));
                     }
                     ShelfRow::Task(_, name, desc) | ShelfRow::Tool(name, desc) | ShelfRow::Bind(name, desc) => {
-                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+                        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+                        // Two binds can have one name; a task's text is its clock.
+                        let which = (!matches!(r, ShelfRow::Task(..))).then_some(desc);
+                        let resp = ui.interact(rect, Id::unique(("shelf", r.key(), which)), Sense::click());
                         let selected = r.key() == self.shelf_sel;
                         if selected && reveal {
                             resp.scroll_to_me(None);
@@ -2285,7 +2288,8 @@ impl App {
                     .fill(Color32::TRANSPARENT)
                     .stroke(Stroke::new(1.0, border()))
                     .corner_radius(CornerRadius::same(10));
-                if ui.add(b).clicked() {
+                let named = egui::UiBuilder::new().scope_id(Id::unique(("recent", &id)));
+                if ui.scope_builder(named, |ui| ui.add(b)).inner.clicked() {
                     run = Some(id);
                 }
             }
