@@ -12,7 +12,8 @@ use yard_core::model::Outcome;
 use yard_core::paths;
 
 /// How long a record is kept, and the most the file may hold (tens of
-/// thousands of runs): past it the oldest go early.
+/// thousands of runs). Past it the oldest execs go first: a day of agents'
+/// builds is a megabyte, and would push a nightly job's year out in weeks.
 const KEEP_SECS: f64 = 400.0 * 86400.0;
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// How big `hooks.log` may grow before trimming, and how much tail stays.
@@ -30,6 +31,9 @@ const LOG_COPY_BYTES: u64 = 2 * 1024 * 1024;
 /// folders of log copies (one per task id) and the live logs (one per run).
 const EXEC_FOLDERS: (Duration, usize) = (Duration::from_secs(30 * 86400), 300);
 const EXEC_LOGS: (Duration, usize) = (Duration::from_secs(14 * 86400), 200);
+/// The most the live exec logs may hold together: one build that prints
+/// without end would otherwise fill the disk for two weeks.
+const EXEC_LOG_BYTES: u64 = 2 << 30;
 /// Nothing this young goes, whatever the count: a caller may still read it.
 const YOUNG: Duration = Duration::from_secs(3600);
 
@@ -493,7 +497,47 @@ fn trim_locked(path: &Path, since: f64, bytes: u64) -> bool {
 /// Keeps a file of records, such as a peer's copy, as small as History.
 /// Returns true if the file was trimmed.
 pub fn keep_small(path: &Path) -> bool {
-    keep_small_at(path, MAX_BYTES, MAX_BYTES / 4 * 3)
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) <= MAX_BYTES {
+        return false;
+    }
+    let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let thinned = thin_execs(path, MAX_BYTES / 4 * 3);
+    // Not enough execs to drop: the oldest go, whatever they are.
+    let over = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_BYTES;
+    (over && trim_locked(path, 0.0, MAX_BYTES / 4 * 3)) || thinned
+}
+
+/// Drops the oldest exec records until the file fits in `bytes`, or none are
+/// left. True when it was rewritten.
+fn thin_execs(path: &Path, bytes: u64) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Task {
+        #[serde(default)]
+        task: String,
+    }
+    let Ok(text) = std::fs::read(path) else { return false };
+    let mut over = (text.len() as u64).saturating_sub(bytes);
+    let mut left = Vec::with_capacity(text.len());
+    for line in text.split_inclusive(|b| *b == b'\n') {
+        if over > 0 && serde_json::from_slice::<Task>(line).is_ok_and(|t| t.task.starts_with("exec.")) {
+            over = over.saturating_sub(line.len() as u64);
+        } else {
+            left.extend_from_slice(line);
+        }
+    }
+    if left.len() == text.len() {
+        return false;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let written = std::fs::File::create(&tmp).and_then(|mut f| f.write_all(&left).and_then(|()| f.sync_all()));
+    if written.is_err() || std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    REWRITE_GEN.fetch_add(1, Ordering::AcqRel);
+    true
 }
 
 /// Trims a line-oriented log or JSONL file when it exceeds `max_bytes`,
@@ -508,7 +552,8 @@ pub fn keep_small_at(path: &Path, max_bytes: u64, keep_bytes: u64) -> bool {
 /// Drops records past their time.
 pub fn expire_records(now: f64) {
     let path = file();
-    trim(&path, now - KEEP_SECS, MAX_BYTES);
+    trim(&path, now - KEEP_SECS, u64::MAX);
+    keep_small(&path);
 }
 
 /// The newest `limit` records, oldest first, optionally for one task.
@@ -865,10 +910,23 @@ fn expire_in(copies: &Path, log_dir: &Path, keep: &HashSet<PathBuf>, now: System
     let is_log = |p: &Path| p.is_file() && p.file_name().is_some_and(|n| n.to_string_lossy().contains(".log"));
     let own = list(&yard_core::manifest::exec_log_dir(log_dir)).into_iter().filter(|p| is_log(p));
     let older = list(log_dir).into_iter().filter(|p| is_log(p) && exec(p));
-    let logs = own.chain(older).filter(|p| !keep.contains(p)).map(|p| (written(&p), p)).collect();
-    for f in due(logs, EXEC_LOGS) {
+    let logs: Vec<(SystemTime, PathBuf)> = own.chain(older).filter(|p| !keep.contains(p)).map(|p| (written(&p), p)).collect();
+    for f in due(logs.clone(), EXEC_LOGS).into_iter().chain(past_size(logs, EXEC_LOG_BYTES, now)) {
         let _ = std::fs::remove_file(f);
     }
+}
+
+/// The oldest of `logs` past `most` bytes together, except the young.
+fn past_size(mut logs: Vec<(SystemTime, PathBuf)>, most: u64, now: SystemTime) -> Vec<PathBuf> {
+    logs.sort_by(|a, b| b.cmp(a));
+    let mut sum = 0u64;
+    logs.into_iter()
+        .filter(|(at, p)| {
+            sum = sum.saturating_add(std::fs::metadata(p).map(|m| m.len()).unwrap_or(0));
+            sum > most && now.duration_since(*at).unwrap_or_default() > YOUNG
+        })
+        .map(|(_, p)| p)
+        .collect()
 }
 
 #[cfg(test)]
@@ -953,6 +1011,21 @@ mod tests {
         assert!(many[0].exists() && !many.last().unwrap().exists());
         assert!(std::fs::read_dir(logs.join("exec")).unwrap().count() <= EXEC_LOGS.1);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn execs_make_room_before_a_nightly_job_does() {
+        let f = std::env::temp_dir().join(format!("yard-thin-{}.jsonl", std::process::id()));
+        let named = |i: u64, task: &str| line(i, 1000.0 + i as f64).replace("\"task\":\"t\"", &format!("\"task\":\"{task}\"")) + "\n";
+        let text: String = (0..100).map(|i| named(1000 + i, if i % 10 == 0 { "backup" } else { "exec.r.make~1" })).collect();
+        std::fs::write(&f, &text).unwrap();
+        assert!(thin_execs(&f, text.len() as u64 / 2));
+        let left = std::fs::read_to_string(&f).unwrap();
+        assert!(left.len() <= text.len() / 2 + 200);
+        assert_eq!(left.matches("\"backup\"").count(), 10);
+        assert!(left.contains("\"run\":1099,") && !left.contains("\"run\":1001,"), "{left}");
+        assert!(!thin_execs(&f, u64::MAX));
+        let _ = std::fs::remove_file(&f);
     }
 
     #[test]

@@ -780,7 +780,10 @@ keeps a copy of the end of its log under `history/logs/<task>/<run>.log`, the
 20 written last per task. A run id is the milliseconds since 1970 its daemon
 started at, times a million, plus a counter, so ids grow across restarts; ids
 from before that scheme are smaller, and stay valid. Records are kept for 400
-days, and the newest 24 MB of them once the file passes 32.
+days. Once the file passes 32 MB the oldest execs go until 24 are left, so that a
+desktop's thousands of execs do not push out a nightly job's year; other
+records go only when no exec is left to drop. Run logs of execs are kept to
+2 GB in all.
 
 The daemon answers `{"cmd":"history"}` with the records, the episode feed and
 the week's numbers, computed in its local timezone:
