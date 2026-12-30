@@ -97,8 +97,17 @@ fn unique_tmp_index() -> PathBuf {
     std::env::temp_dir().join(format!("yard-once-{}-{}.index", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)))
 }
 
+/// Whether a line of `git status --porcelain=v2` is a submodule with changes
+/// of its own: the tree holds only its commit, so it cannot tell them apart.
+fn dirty_submodule(line: &str) -> bool {
+    let mut words = line.split(' ');
+    let changed = matches!(words.next(), Some("1" | "2" | "u"));
+    let sub = words.nth(1).unwrap_or_default();
+    changed && sub.starts_with('S') && (sub.contains('M') || sub.contains('U'))
+}
+
 /// The git tree of `dir`'s working tree as it stands, or None outside a
-/// repository (or when git cannot say).
+/// repository, with changes inside a submodule, or when git cannot say.
 pub fn tree(dir: &Path) -> Option<String> {
     let (top, gitdir, _commondir) = crate::sys::git_root_dirs_fast(dir).or_else(|| {
         let top = PathBuf::from(git(dir, None, &["rev-parse", "--show-toplevel"])?);
@@ -126,7 +135,17 @@ pub fn tree(dir: &Path) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok();
-    if let Some(st) = git_raw_opts(&top, None, true, &["status", "--porcelain=v1", "--untracked-files=normal"]) {
+    if let Some(st) = git_raw_opts(&top, None, true, &["status", "--porcelain=v2", "--untracked-files=normal", "--ignore-submodules=none"])
+    {
+        if st.lines().any(dirty_submodule) {
+            if let Some(mut ch) = add_child.take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(&tmp_lock);
+            return None;
+        }
         if st.is_empty() {
             if let Some(t) = git(&top, None, &["rev-parse", "HEAD^{tree}"]).filter(|t| !t.is_empty()) {
                 if let Some(mut ch) = add_child.take() {
@@ -168,6 +187,16 @@ mod tests {
         assert_eq!(find(&all, "/r", &["make".to_string(), "test".to_string()], "t1"), None);
         add(&mut all, p("/r", "t1", 5.0));
         assert_eq!((all.len(), find(&all, "/r", &argv, "t1")), (1, Some(5.0)));
+    }
+
+    #[test]
+    fn a_submodule_with_changes_of_its_own_is_told_apart() {
+        let at = "160000 160000 160000 abc abc lib";
+        assert!(dirty_submodule(&format!("1 .M S.M. {at}")));
+        assert!(dirty_submodule(&format!("1 .M S..U {at}")));
+        assert!(!dirty_submodule(&format!("1 .M SC.. {at}")), "another commit is in the tree");
+        assert!(!dirty_submodule("1 .M N... 100644 100644 100644 abc abc SUM"));
+        assert!(!dirty_submodule("? S.M."));
     }
 
     #[test]

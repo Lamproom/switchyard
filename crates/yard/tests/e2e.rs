@@ -1686,6 +1686,11 @@ fn an_exec_with_once_skips_what_passed_on_the_same_files() {
     assert!(once("echo other").1.contains("other"));
     std::fs::write(repo.join("a.txt"), "two").unwrap();
     assert!(once("echo ran").1.contains("ran"));
+    // Files that changed while it ran are not the ones it passed on.
+    let touch = cmds::pick("echo ran; echo more >> a.txt", "echo ran& echo more>> a.txt");
+    assert!(once(&touch).1.contains("ran"));
+    std::fs::write(repo.join("a.txt"), "two").unwrap();
+    assert!(once(&touch).1.contains("ran"));
     // A failure is never kept as a pass.
     let fail = cmds::pick("echo failing; exit 3", "echo failing& exit /b 3");
     assert_eq!(once(&fail).0, Some(3));

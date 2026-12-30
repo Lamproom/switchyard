@@ -449,8 +449,11 @@ pub fn exec(rest: &[String]) -> Result<i32> {
         return Ok(125);
     }
     let code = exec_follow(&ask);
+    // Files that changed while it waited or ran: nobody knows which it saw.
     if let (0, Some(t)) = (code, &tree) {
-        crate::once::record(&dir, &argv, t, now_secs());
+        if crate::once::tree(&cwd).as_ref() == Some(t) {
+            crate::once::record(&dir, &argv, t, now_secs());
+        }
     }
     Ok(code)
 }
