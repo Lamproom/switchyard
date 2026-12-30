@@ -792,6 +792,12 @@ impl Board {
             let notice = yard_core::protocol::mismatch(s.version, "the board").map(|m| capitalize(&m) + ".");
             let ids: std::collections::HashSet<&str> = s.tasks.iter().map(|t| t.id.as_str()).collect();
             self.tiles.borrow_mut().retain(|k, _| ids.contains(k.as_str()));
+            // A tile dropped while another page is open is still in the grid
+            // under it. Its task can be back, with a new tile, by the time
+            // the grid is shown again.
+            if self.order.borrow().iter().any(|id| !ids.contains(id.as_str())) {
+                self.empty_grid();
+            }
             (notice, s.inspection.is_none())
         };
         self.stand(notice);
@@ -1452,9 +1458,15 @@ impl Board {
             *p = Some(now);
         }
         *self.selected.borrow_mut() = None;
-        *self.order.borrow_mut() = vec![];
+        self.empty_grid();
         self.render_grid(true);
         self.render_recent();
+    }
+
+    /// Takes every tile off the grid; the next [`Board::render_grid`] fills it.
+    fn empty_grid(&self) {
+        self.flow.remove_all();
+        self.order.borrow_mut().clear();
     }
 
     fn render_grid(self: &Rc<Self>, animate: bool) {
@@ -1470,8 +1482,7 @@ impl Board {
         if monitors {
             self.empty.set_visible(false);
             if !self.order.borrow().is_empty() {
-                self.flow.remove_all();
-                self.order.borrow_mut().clear();
+                self.empty_grid();
             }
             *self.selected.borrow_mut() = None;
             self.hints.borrow_mut().clear();
