@@ -46,11 +46,15 @@ data class WatchEvent(
 /** The outcome of a watched run that left the queue and never began. */
 const val UNQUEUED = "unqueued"
 
+/** What of it is watched on [hub]: a task of the same name may live on several. */
+fun Map<String, WatchedMeta>.onHub(hub: String?): Map<String, WatchedMeta> =
+    filterValues { it.peerUrl == null || hub == null || it.peerUrl == hub }
+
 private fun waits(phase: String) = phase == "queued" || phase == "waiting"
 
 /** The runs watched on [hub] that its [screen] shows past the queue. */
 fun startedJobs(watched: Map<String, WatchedMeta>, screen: Screen, hub: String? = null): Set<String> =
-    watched.filterValues { it.peerUrl == null || hub == null || it.peerUrl == hub }.keys
+    watched.onHub(hub).keys
         .filterTo(HashSet()) { id -> screen.task(id)?.let { it.active && !waits(it.phase) } == true }
 
 /**
@@ -67,8 +71,7 @@ fun detectFinishedJobs(
 ): List<WatchEvent> {
     if (watched.isEmpty()) return emptyList()
     val out = mutableListOf<WatchEvent>()
-    for ((id, meta) in watched) {
-        if (meta.peerUrl != null && hub != null && meta.peerUrl != hub) continue
+    for ((id, meta) in watched.onHub(hub)) {
         val on = meta.peerUrl ?: hub
         val task = screen.task(id)
         // A little leeway for the clocks, but not to take the run before for

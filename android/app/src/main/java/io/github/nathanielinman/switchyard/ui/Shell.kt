@@ -29,6 +29,7 @@ import io.github.nathanielinman.switchyard.Shapes
 import io.github.nathanielinman.switchyard.Type
 import io.github.nathanielinman.switchyard.UiState
 import io.github.nathanielinman.switchyard.approx
+import io.github.nathanielinman.switchyard.onHub
 import kotlinx.coroutines.flow.StateFlow
 
 @Stable
@@ -88,6 +89,8 @@ fun Shell(
 ) {
     val c = LocalColors.current
     val failedCount = remember(screen.needs) { screen.needs.count { it.kind == "failed" } }
+    val hub = state.activePeer?.url
+    val watched = remember(state.watchedJobs, hub) { state.watchedJobs.onHub(hub) }
     val downProbes = remember(screen.monitors) {
         screen.monitors.sumOf { g -> if (g.unreachable == null) g.probes.count { it.status == "down" } else 0 }
     }
@@ -141,11 +144,11 @@ fun Shell(
             // Main content
             Box(Modifier.weight(1f)) {
                 when (state.tab) {
-                    "live" -> LiveView(screen, state.watchedJobs, state.watchLine, actions, clockNow)
-                    "tasks" -> TasksView(screen, state.watchedJobs, actions)
+                    "live" -> LiveView(screen, watched, state.watchLine, actions, clockNow)
+                    "tasks" -> TasksView(screen, watched, actions)
                     "history" -> HistoryView(state.history, state.historyLoading, state.historyError, actions)
                     "fleet" -> FleetView(state, screen, actions)
-                    else -> LiveView(screen, state.watchedJobs, state.watchLine, actions, clockNow)
+                    else -> LiveView(screen, watched, state.watchLine, actions, clockNow)
                 }
             }
 
@@ -182,7 +185,7 @@ fun Shell(
         val openTask = state.openTaskId?.let { screen.task(it) }
         if (openTask != null) {
             Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
-                TaskSheet(openTask, screen.now, state.watchedJobs.containsKey(openTask.id), actions)
+                TaskSheet(openTask, screen.now, watched.containsKey(openTask.id), actions)
             }
         }
         val strip = state.runStrip
@@ -194,7 +197,7 @@ fun Shell(
         val log = state.logSheet
         if (log != null) {
             Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
-                LogSheet(log, state.watchedJobs.containsKey(log.id), actions)
+                LogSheet(log, state.watchedJobs.onHub(log.hub ?: hub).containsKey(log.id), actions)
             }
         }
         if (state.showPeersSheet) {

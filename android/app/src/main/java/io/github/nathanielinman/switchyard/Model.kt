@@ -382,12 +382,16 @@ class Model(app: Application) : AndroidViewModel(app) {
     }
 
     fun toggleWatchJob(id: String, label: String) {
-        if (_state.value.watchedJobs.containsKey(id)) {
+        val st = _state.value
+        val log = st.logSheet?.takeIf { it.id == id }
+        val hub = log?.hub ?: st.activePeer?.url
+        if (st.watchedJobs.onHub(hub).containsKey(id)) {
             Store.claimFinishedWatch(ctx, id)
         } else {
-            val now = _state.value.screen?.now ?: (System.currentTimeMillis() / 1000.0)
-            val hub = _state.value.logSheet?.takeIf { it.id == id }?.hub ?: _state.value.activePeer?.url
-            val phase = _state.value.screen?.task(id)?.phase
+            // The screen is of the hub that is followed, a log may be of another.
+            val screen = st.screen?.takeIf { hub == st.activePeer?.url }
+            val now = screen?.now ?: (System.currentTimeMillis() / 1000.0)
+            val phase = if (screen != null) screen.task(id)?.phase else log?.reply?.phase
             Store.addWatch(ctx, WatchedMeta(id, label, since = now, peerUrl = hub, started = phase != "queued" && phase != "waiting"))
         }
         _state.update { it.copy(watchedJobs = Store.watchedJobs(ctx)) }
