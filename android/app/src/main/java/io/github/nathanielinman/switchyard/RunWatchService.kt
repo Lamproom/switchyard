@@ -61,22 +61,20 @@ fun startedJobs(watched: Map<String, WatchedMeta>, screen: Screen, hub: String? 
  * Pure completion detector shared by [RunWatchService] and unit tests.
  * Checks `screen.recent` first (handles `exec.*` jobs that vanish from `tasks`
  * immediately upon finishing), then falls back to phase transitions on `tasks`.
- * A run watched on another hub than [hub] is left alone: a task of the same
- * name may live on both.
+ * A run watched on another hub than [hub] is left alone.
  */
 fun detectFinishedJobs(
     watched: Map<String, WatchedMeta>,
     screen: Screen,
     hub: String? = null,
 ): List<WatchEvent> {
-    if (watched.isEmpty()) return emptyList()
     val out = mutableListOf<WatchEvent>()
     for ((id, meta) in watched.onHub(hub)) {
         val on = meta.peerUrl ?: hub
         val task = screen.task(id)
         // A little leeway for the clocks, but not to take the run before for
-        // one that is still going.
-        val from = if (task?.active == true) meta.since else meta.since - 2.0
+        // one that is still going or has not begun.
+        val from = if (task?.active == true || !meta.started) meta.since else meta.since - 2.0
         val recent = screen.recent
             .filter { it.task == id && it.ended > from }
             .maxByOrNull { it.ended }
@@ -97,7 +95,11 @@ fun detectFinishedJobs(
             out += WatchEvent(id, meta.label.ifBlank { task.label }, UNQUEUED, "It never started.", false, on)
             continue
         }
-        if (task.since >= from) {
+        val last = task.last?.takeIf { it.at > from }
+        if (last != null && task.phase == "failed" && last.outcome != "failed") {
+            // It is red again for a failure from before the run that was watched.
+            out += WatchEvent(id, meta.label.ifBlank { task.label }, last.outcome, last.message ?: last.outcome, last.outcome == "ok", on)
+        } else if (last != null || task.since >= from) {
             val ok = task.phase == "ok" || (task.phase == "idle" && task.last?.outcome == "ok")
             val outcome = if (task.phase == "failed" || task.last?.outcome == "failed") "failed" else task.last?.outcome ?: task.phase
             val detail = when {
@@ -230,14 +232,14 @@ class RunWatchService : Service() {
             if (Store.claimFinishedWatch(this, ev.id)) Notices.jobFinished(this, ev)
             vanishedAt.remove(ev.id)
         }
-        // Expire vanished ephemeral exec.* watches missing from both tasks and recent for > 30s
-        // only while connected cleanly to the same hub (never during failover).
+        // Expire vanished ephemeral exec.* watches missing from the tasks for > 30s, only while
+        // connected cleanly to the same hub (never during failover). A run of it that is still
+        // among the recent ones is from before: one since then was announced above.
         if (steady) {
             for ((id, meta) in Store.watchedJobs(this)) {
                 if (!id.startsWith("exec.")) continue
                 if (meta.peerUrl != null && meta.peerUrl != hub) continue
-                val present = screen.task(id) != null || screen.recent.any { it.task == id }
-                if (present) {
+                if (screen.task(id) != null) {
                     vanishedAt.remove(id)
                 } else if (screen.now - vanishedAt.getOrPut(id) { screen.now } >= 30.0) {
                     vanishedAt.remove(id)

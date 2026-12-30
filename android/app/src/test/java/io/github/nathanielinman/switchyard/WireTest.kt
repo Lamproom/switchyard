@@ -106,5 +106,9 @@ class WireTest {
         // Queued again right after it failed: that end is not the watched run's.
         val again = screen("queued", 150.0, before).copy(recent = listOf(LineRun(task = "web", ended = 149.0, outcome = "failed", code = 1)))
         assertTrue(detectFinishedJobs(queued, again).isEmpty())
+        // One that began and was stopped by hand, over a failure that is still red.
+        val began = mapOf("web" to WatchedMeta("web", "web", since = 150.0))
+        val stopped = screen("failed", 90.0, LastRun(outcome = "stopped", at = 170.0))
+        assertEquals("Stopped: web", detectFinishedJobs(began, stopped)[0].title)
     }
 }
