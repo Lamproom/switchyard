@@ -2668,6 +2668,7 @@ impl Daemon {
         };
         if p.place.is_some() && spec.remote.is_none() {
             self.release_mainline(&def.id);
+            self.cleanup_run(run);
             self.fail_now(&def.id, format!("{} is not a place any more", p.place.as_deref().unwrap_or_default()));
             return;
         }
@@ -2730,6 +2731,7 @@ impl Daemon {
         }
         if let Err(e) = write_private(&spec_file(run), &serde_json::to_string(&spec).unwrap_or_default()) {
             self.release_mainline(&def.id);
+            self.cleanup_run(run);
             self.fail_now(&def.id, format!("could not write the run spec: {e}"));
             return;
         }
@@ -2831,6 +2833,7 @@ impl Daemon {
         };
         if !def.dir.is_dir() {
             self.release_mainline(&def.id);
+            self.cleanup_run(rec.id);
             self.fail_now(&def.id, format!("directory not found: {}", paths::tilde(&def.dir)));
             return;
         }
