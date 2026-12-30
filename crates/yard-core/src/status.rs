@@ -1,8 +1,9 @@
 //! The words both boards use for a task: its status line, subtitle and the
 //! short code of an error.
 
+use crate::errors::ErrorHit;
 use crate::manifest::Confirm;
-use crate::model::{ago, clock, duration, Outcome, Overdue, Phase, TargetView, TaskView};
+use crate::model::{ago, clock, duration, LastRun, LineRun, Outcome, Overdue, Phase, TargetView, TaskView};
 use crate::press::RunArgs;
 use crate::size::human;
 
@@ -74,6 +75,7 @@ pub fn status_line(v: &TaskView, now: f64) -> String {
             }
             None => match &v.next_label {
                 Some(n) => format!("idle · next {n}"),
+                None if v.step.is_some() => "ended".into(),
                 None => "idle · never run".into(),
             },
         },
@@ -107,6 +109,38 @@ pub fn failure(v: &TaskView) -> Option<String> {
         _ => return None,
     };
     Some(message.unwrap_or_else(|| "failed".into()))
+}
+
+/// A task that left the snapshot while its log was open, as an exec does when
+/// it ends: as `v` last showed it, with how that run ended when it is among
+/// the line's `recent` ones. `v` keeps that, since a run is recent for an hour
+/// only. Without it the task just "ended" (it has a step, and no last run: the
+/// one `v` has is the run before).
+pub fn ended(v: &mut TaskView, recent: &[LineRun]) -> TaskView {
+    if !v.phase.active() {
+        return v.clone();
+    }
+    let mut e = TaskView { phase: Phase::Idle, stalled: None, queue_pos: None, last: None, ..v.clone() };
+    let Some(r) = recent.iter().find(|r| r.task == v.id && r.ended >= v.since) else {
+        e.step.get_or_insert_default();
+        return e;
+    };
+    (e.since, e.step) = (r.ended, None);
+    if e.error.is_none() {
+        e.error = r.error.clone().map(|text| ErrorHit { text, ..Default::default() });
+    }
+    let message = r.error.clone().or_else(|| (r.code != 0).then(|| format!("exit {}", r.code)));
+    e.last = Some(LastRun { outcome: r.outcome, at: r.ended, duration: r.ended - r.started, message });
+    v.clone_from(&e);
+    e
+}
+
+/// What `r` says on the log of one that a board cannot run.
+pub const NOT_OURS: &str = "yard exec started this one: run it again where it came from";
+
+/// Whether a board can run it again: an exec is its caller's to run.
+pub fn can_run(v: &TaskView) -> bool {
+    !v.id.starts_with("exec.")
 }
 
 /// The failure a board opens by itself when it is shown: the newest, once.
@@ -236,6 +270,34 @@ mod tests {
         assert_eq!(status_line(&v, 64.0), "bundle · 1:04");
         v.stalled = Some(64.0 - 25.0 * 60.0);
         assert_eq!(status_line(&v, 64.0), "bundle · 1:04 · stalled 25m");
+    }
+
+    #[test]
+    fn a_task_that_left_while_its_log_was_open_says_how_it_ended() {
+        let step = Some(StepInfo { index: 1, total: 1, name: "make".into(), attempt: 1 });
+        // The run before it, which is not how this one ended.
+        let last = Some(LastRun { outcome: Outcome::Failed, at: 90.0, duration: 5.0, message: Some("error: old".into()) });
+        let mut v = TaskView { id: "exec.a.make".into(), phase: Phase::Building, since: 100.0, step, last, ..Default::default() };
+        let run = |ended, outcome, error: Option<&str>| LineRun {
+            task: "exec.a.make".into(),
+            started: 100.0,
+            ended,
+            outcome,
+            error: error.map(String::from),
+            ..Default::default()
+        };
+        let before = run(90.0, Outcome::Ok, None);
+        let e = ended(&mut v, std::slice::from_ref(&before));
+        assert_eq!((status_line(&e, 130.0).as_str(), failure(&e)), ("ended", None));
+        // It went from the queue without a step.
+        let e = ended(&mut TaskView { phase: Phase::Queued, step: None, ..v.clone() }, &[]);
+        assert_eq!((status_line(&e, 130.0).as_str(), failure(&e)), ("ended", None));
+        let next = run(140.0, Outcome::Ok, None);
+        ended(&mut v, &[before, run(120.0, Outcome::Failed, Some("error: x")), next]);
+        // Still known when it is recent no more.
+        let e = ended(&mut v, &[]);
+        assert_eq!((e.phase, failure(&e).as_deref()), (Phase::Idle, Some("error: x")));
+        assert_eq!(e.error.map(|e| e.text).as_deref(), Some("error: x"));
     }
 
     #[test]

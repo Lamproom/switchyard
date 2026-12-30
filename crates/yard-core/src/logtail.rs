@@ -216,6 +216,12 @@ impl LogTail {
         LogTail { path: PathBuf::from(name), lines: text.lines().map(clean).collect(), fed: true, ..Default::default() }
     }
 
+    /// Whether `log` is another file than the one read here, and there: each
+    /// run of an exec has one of its own.
+    pub fn moved(&self, log: &str) -> bool {
+        !self.fed && self.path != Path::new(log) && Path::new(log).is_file()
+    }
+
     /// Whether it is fed rather than read.
     pub fn is_remote(&self) -> bool {
         self.fed

@@ -2249,7 +2249,7 @@ on any repo. The CLI has `yard inspect [repo] [--tag <tag>] [--json]
 | Log | `y` | copy the error with context, else the end of the log |
 | Log | ctrl+c | copy the text selected with the mouse |
 | Log | `e` | open the error location in the editor |
-| Log | `r` | run again |
+| Log | `r` | run again (not an exec: its caller runs it) |
 | Log | `f` | follow output |
 | Log | `a` | acknowledge (clear the red lamp) |
 | Log | `t` | the log in a terminal |

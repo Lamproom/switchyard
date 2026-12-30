@@ -26,7 +26,7 @@ pub struct LogView {
     pub follow: Cell<bool>,
     tail: RefCell<LogTail>,
     scroll_mark: RefCell<Option<gtk::TextMark>>,
-    last_head: RefCell<Option<(bar_anchor::widgets::Status, String, String, bool, bool, Option<u32>, bool, bool, bool)>>,
+    last_head: RefCell<Option<(bar_anchor::widgets::Status, String, String, bool, bool, Option<u32>, bool, bool, bool, bool)>>,
 }
 
 fn button(label: &str) -> gtk::Button {
@@ -150,7 +150,8 @@ impl LogView {
         let show_ack = v.phase == Phase::Failed;
         let show_open = v.machine.is_none();
         let follow = self.follow.get();
-        let key = (tone, v.label.clone(), msg, is_fail, has_err, err_line, show_ack, show_open, follow);
+        let show_run = yard_core::status::can_run(v);
+        let key = (tone, v.label.clone(), msg, is_fail, has_err, err_line, show_ack, show_open, follow, show_run);
         let prev = self.last_head.borrow();
         if prev.as_ref() == Some(&key) {
             return;
@@ -202,6 +203,11 @@ impl LogView {
                 self.follow_btn.add_css_class("active");
             } else {
                 self.follow_btn.remove_css_class("active");
+            }
+        }
+        if prev_ref.is_none_or(|p| p.9 != key.9) {
+            if let Some(c) = self.run_btn.parent() {
+                c.set_visible(key.9);
             }
         }
         drop(prev);
@@ -322,6 +328,11 @@ impl LogView {
             }
         };
         self.show_change(change);
+    }
+
+    /// Whether the task's log is another file by now.
+    pub fn moved(&self, v: &TaskView) -> bool {
+        self.tail.borrow().moved(&v.log)
     }
 
     /// Appends whatever the log gained since the last read.

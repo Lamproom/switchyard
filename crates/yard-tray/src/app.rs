@@ -114,6 +114,8 @@ struct LogState {
     /// Which opening of a log this is: a read asked for by an earlier one
     /// says nothing about it.
     open: u64,
+    /// Whose log it is, as the last snapshot that had that task did.
+    task: TaskView,
     tail: LogTail,
     follow: bool,
     scroll_to: Option<usize>,
@@ -971,7 +973,12 @@ impl App {
     }
 
     fn open_log(&mut self, id: &str) {
-        let Some(v) = self.task(id) else { return };
+        if let Some(v) = self.task(id) {
+            self.load_log(v);
+        }
+    }
+
+    fn load_log(&mut self, v: TaskView) {
         self.menu = None;
         self.log_guard.disarm();
         let path = std::path::Path::new(&v.log);
@@ -987,6 +994,7 @@ impl App {
         self.logs_opened += 1;
         self.log = Some(LogState {
             open: self.logs_opened,
+            task: v.clone(),
             tail,
             follow: matches!(v.phase, Phase::Building | Phase::Running),
             scroll_to,
@@ -999,7 +1007,25 @@ impl App {
             Mode::Log(_) => {}
             _ => self.log_from_overview = false,
         }
-        self.set_mode(Mode::Log(id.to_string()));
+        self.set_mode(Mode::Log(v.id));
+    }
+
+    /// The task `id`, whose log is open. An exec is in no snapshot once it has
+    /// ended: then as it was, and how that ended.
+    fn log_task(&mut self, id: &str) -> Option<TaskView> {
+        let now = self.task(id);
+        let last = self.log.as_mut().map(|l| &mut l.task).filter(|v| v.id == id);
+        match (now, last) {
+            (Some(now), Some(last)) => {
+                last.clone_from(&now);
+                Some(now)
+            }
+            (None, Some(last)) => {
+                let recent = self.snap.as_ref().map(|s| s.mainline.recent.as_slice()).unwrap_or_default();
+                Some(yard_core::status::ended(last, recent))
+            }
+            (now, None) => now,
+        }
     }
 
     /// Where leaving a log goes: the Overview it was opened from, else the grid.
@@ -1014,9 +1040,10 @@ impl App {
     fn poll_log(&mut self) {
         let Mode::Log(id) = self.mode.clone() else { return };
         let connected = self.connected;
+        let v = self.log_task(&id);
         let Some(l) = self.log.as_mut() else { return };
-        // A run can fail while its log is open.
-        if let Some(v) = self.snap.as_ref().and_then(|s| s.tasks.iter().find(|t| t.id == id)) {
+        if let Some(v) = &v {
+            // A run can fail while its log is open.
             l.tail.set_error(v.error.as_ref().map(|e| e.text.as_str()));
         }
         if l.tail.is_remote() {
@@ -1043,6 +1070,11 @@ impl App {
             return;
         }
         l.polled = Instant::now();
+        if let Some(v) = v.filter(|v| l.tail.moved(&v.log)) {
+            // Not by its id: that run can be over already.
+            self.load_log(v);
+            return;
+        }
         if l.tail.poll() == Change::None {
             return;
         }
@@ -1053,7 +1085,7 @@ impl App {
 
     fn log_key(&mut self, k: char) {
         let Mode::Log(id) = self.mode.clone() else { return };
-        let Some(v) = self.task(&id) else { return };
+        let Some(v) = self.log_task(&id) else { return };
         match k {
             'y' => {
                 let Some(l) = self.log.as_mut() else { return };
@@ -1067,10 +1099,12 @@ impl App {
                     return;
                 }
                 let (file, line) = v.error.as_ref().map(|e| (e.file.clone(), e.line)).unwrap_or((None, None));
-                if self.send(Request::Open { what: OpenWhat::Editor, id: Some(id), file, line, tool: None, dir: None }) {
+                // An exec that has ended is no task: its folder says where.
+                if self.send(Request::Open { what: OpenWhat::Editor, id: Some(id), file, line, tool: None, dir: Some(v.dir) }) {
                     self.hide();
                 }
             }
+            'r' if !yard_core::status::can_run(&v) => self.toast(yard_core::status::NOT_OURS, false),
             'r' => {
                 if !self.online() {
                     return;
@@ -1098,7 +1132,8 @@ impl App {
                     self.toast(format!("In a terminal: yard log {id} -f"), false);
                     return;
                 }
-                let open = Request::Open { what: OpenWhat::Log, id: Some(id.clone()), file: None, line: None, tool: None, dir: None };
+                let (what, file, dir) = (OpenWhat::Log, Some(v.log), Some(v.dir));
+                let open = Request::Open { what, id: Some(id.clone()), file, line: None, tool: None, dir };
                 if self.send(open) {
                     self.acknowledge(&id);
                     self.hide();
@@ -2019,7 +2054,7 @@ impl App {
 
     fn log_view(&mut self, ui: &mut egui::Ui, max_h: f32) {
         let Mode::Log(id) = self.mode.clone() else { return };
-        let Some(v) = self.task(&id) else { return };
+        let Some(v) = self.log_task(&id) else { return };
         let now = self.now();
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
@@ -2112,7 +2147,7 @@ impl App {
             if v.machine.is_none() && btn(ui, &open_label, false, false) {
                 clicked = Some('e');
             }
-            if btn(ui, "r  run again", false, false) {
+            if yard_core::status::can_run(&v) && btn(ui, "r  run again", false, false) {
                 clicked = Some('r');
             }
             if btn(ui, "f  follow", false, follow) {
@@ -2318,11 +2353,7 @@ impl App {
         let text = match (&self.menu, &self.log, self.page()) {
             (Some(m), ..) => keys::menu_footer(m.kind()),
             (None, Some(l), Page::Log) if l.tail.is_remote() => {
-                let m = match &self.mode {
-                    Mode::Log(id) => self.task(id).and_then(|v| v.machine).unwrap_or_default(),
-                    _ => String::new(),
-                };
-                format!("the log on {m}, read over its link")
+                format!("the log on {}, read over its link", l.task.machine.as_deref().unwrap_or_default())
             }
             (None, Some(l), Page::Log) => format!("{}   t tail in a terminal", l.tail.path().display()),
             (None, _, page) => keys::footer(page, self.line_switch()),

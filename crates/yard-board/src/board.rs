@@ -162,6 +162,8 @@ pub struct Board {
     /// Counts the logs opened: a read asked for by one closed since says
     /// nothing about the one that is open.
     log_open: Cell<u64>,
+    /// The task whose log is open, as the last snapshot that had it did.
+    log_task: RefCell<Option<TaskView>>,
     shelf_list: gtk::ListBox,
     shelf_scroller: gtk::ScrolledWindow,
     history: Rc<crate::historyview::HistoryView>,
@@ -390,6 +392,7 @@ impl Board {
             log,
             log_fetch: Cell::new((false, None)),
             log_open: Cell::new(0),
+            log_task: RefCell::new(None),
             shelf_list,
             shelf_scroller,
             history,
@@ -952,6 +955,20 @@ impl Board {
         self.snap.borrow().as_ref()?.tasks.iter().find(|t| t.id == id).cloned()
     }
 
+    /// The task `id`, whose log is open. An exec is in no snapshot once it has
+    /// ended: then as it was, and how that ended.
+    fn log_task(&self, id: &str) -> Option<TaskView> {
+        let now = self.task(id);
+        let mut last = self.log_task.borrow_mut();
+        if now.is_some() {
+            last.clone_from(&now);
+            return now;
+        }
+        let snap = self.snap.borrow();
+        let recent = snap.as_ref().map(|s| s.mainline.recent.as_slice()).unwrap_or_default();
+        last.as_mut().filter(|v| v.id == id).map(|v| yard_core::status::ended(v, recent))
+    }
+
     // ------------------------------------------------------------- show/hide
 
     fn show(self: &Rc<Self>, anchor: Option<Anchor>) {
@@ -1135,9 +1152,12 @@ impl Board {
         if let Some(id) = log_id {
             self.log.poll();
             self.fetch_log(&id);
-            let snap = self.snap.borrow();
-            if let Some(v) = snap.as_ref().and_then(|s| s.tasks.iter().find(|x| x.id == id)) {
-                self.log.update_head(v);
+            if let Some(v) = self.log_task(&id) {
+                if self.log.moved(&v) {
+                    self.log.load(&v);
+                    self.render_footer();
+                }
+                self.log.update_head(&v);
             }
         }
         self.ensure_anim_timer();
@@ -1175,7 +1195,7 @@ impl Board {
             Mode::Shelf => self.render_shelf(),
             Mode::History | Mode::Strip(_) | Mode::Inspection => {}
             Mode::Log(id) => {
-                if let Some(v) = self.task(&id) {
+                if let Some(v) = self.log_task(&id) {
                     self.log.update_head(&v);
                 }
             }
@@ -1616,7 +1636,7 @@ impl Board {
         }
         // The log's footer is its file.
         if let Mode::Log(id) = &*self.mode.borrow() {
-            if let Some(v) = self.task(id) {
+            if let Some(v) = self.log_task(id) {
                 match &v.machine {
                     Some(m) => self.footer.set_hints(&[("", &format!("the log on {m}, read over its link"))]),
                     None => self.footer.set_hints(&[("", &v.log), ("t", "tail in a terminal")]),
@@ -2007,7 +2027,7 @@ impl Board {
 
     fn log_key(self: &Rc<Self>, k: char) {
         let Mode::Log(id) = self.mode.borrow().clone() else { return };
-        let Some(v) = self.task(&id) else { return };
+        let Some(v) = self.log_task(&id) else { return };
         match k {
             'y' => {
                 self.log.update_head(&v);
@@ -2020,10 +2040,12 @@ impl Board {
                     return;
                 }
                 let (file, line) = v.error.as_ref().map(|e| (e.file.clone(), e.line)).unwrap_or((None, None));
-                if self.send(Request::Open { what: OpenWhat::Editor, id: Some(id.clone()), file, line, tool: None, dir: None }) {
+                // An exec that has ended is no task: its folder says where.
+                if self.send(Request::Open { what: OpenWhat::Editor, id: Some(id.clone()), file, line, tool: None, dir: Some(v.dir) }) {
                     self.hide(Close::Asked);
                 }
             }
+            'r' if !yard_core::status::can_run(&v) => self.toast(yard_core::status::NOT_OURS, false),
             'r' => {
                 if !self.online() {
                     return;
@@ -2046,7 +2068,8 @@ impl Board {
                     self.toast(&format!("In a terminal: yard log {id} -f"), false);
                     return;
                 }
-                if self.send(Request::Open { what: OpenWhat::Log, id: Some(id.clone()), file: None, line: None, tool: None, dir: None }) {
+                let (what, file, dir) = (OpenWhat::Log, Some(v.log), Some(v.dir));
+                if self.send(Request::Open { what, id: Some(id.clone()), file, line: None, tool: None, dir }) {
                     self.acknowledge(&id);
                     self.hide(Close::Asked);
                 }
