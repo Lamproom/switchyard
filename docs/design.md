@@ -1544,7 +1544,10 @@ stood; the app then tries its next hub, and says so when it has none.
 Live daemon snapshots are coalesced in `yard serve`: structural changes
 (phase, step, queue, failure, probe, place state) bump the version and wake
 long-polling clients immediately, while pure memory/CPU ticks while builds are
-active are throttled to once every 3 s (idle heartbeat every 60 s).
+active are throttled to once every 3 s (idle heartbeat every 60 s). Of a
+machine's health the level, which reasons it has and the battery count as
+structural; a reading that moves within a reason ("CPU is at 91°C") goes out
+with the next version.
 
 `yard pair [--url URL] [--new]` creates or rotates `phone.token` and prints
 `switchyard://pair?url=<url>&token=<token>&name=<machine>` (plus an ANSI QR

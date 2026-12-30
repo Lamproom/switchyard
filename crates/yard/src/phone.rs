@@ -268,47 +268,21 @@ fn hash_f64<H: Hasher>(h: &mut H, v: f64) {
     v.to_bits().hash(h);
 }
 
-fn hash_json_ignore_clock<H: Hasher>(h: &mut H, v: &serde_json::Value, depth: u8) {
-    match v {
-        serde_json::Value::Null => 0u8.hash(h),
-        serde_json::Value::Bool(b) => {
-            1u8.hash(h);
-            b.hash(h);
-        }
-        serde_json::Value::Number(n) => {
-            2u8.hash(h);
-            n.to_string().hash(h);
-        }
-        serde_json::Value::String(s) => {
-            3u8.hash(h);
-            s.hash(h);
-        }
-        serde_json::Value::Array(arr) => {
-            4u8.hash(h);
-            arr.len().hash(h);
-            for x in arr {
-                hash_json_ignore_clock(h, x, depth + 1);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            5u8.hash(h);
-            map.len().hash(h);
-            for (k, val) in map {
-                if depth == 0 && k == "now" {
-                    continue;
-                }
-                if depth == 1 && k == "uptime" {
-                    continue;
-                }
-                k.hash(h);
-                if depth == 0 && k == "host" {
-                    hash_json_ignore_clock(h, val, 1);
-                } else {
-                    hash_json_ignore_clock(h, val, depth + 1);
-                }
-            }
-        }
+/// What the phone shows of a machine's health: the level, which reasons and the
+/// battery. A reason's wording carries a reading ("CPU is at 91°C") that moves
+/// every few seconds, so it goes out with the next version, not as one.
+fn hash_health<H: Hasher>(h: &mut H, v: Option<&serde_json::Value>) {
+    let Some(v) = v else {
+        return 0u8.hash(h);
+    };
+    let lamp = v.get("lamp");
+    lamp.and_then(|l| l.get("level")).and_then(|x| x.as_str()).hash(h);
+    for r in lamp.and_then(|l| l.get("reasons")).and_then(|x| x.as_array()).into_iter().flatten() {
+        r.get("key").and_then(|k| k.as_str()).or_else(|| wire::reason_text(r)).hash(h);
     }
+    let battery = v.get("battery");
+    battery.and_then(|b| b.get("percent")).and_then(|x| x.as_u64()).hash(h);
+    battery.and_then(|b| b.get("charging")).and_then(|x| x.as_bool()).hash(h);
 }
 
 /// Zero-allocation structural hash ignoring volatile 1 Hz telemetry meters and clocks.
@@ -430,16 +404,13 @@ fn structural_hash(snap: &Snapshot) -> u64 {
             (&pr.id, &pr.label, &pr.kind, &pr.after, pr.fails_down, std::mem::discriminant(&pr.status), pr.since.to_bits(), &pr.reason)
                 .hash(&mut h);
         }
-        if let Some(hl) = &p.health {
-            hash_json_ignore_clock(&mut h, hl, 0);
-        }
+        hash_health(&mut h, p.health.as_ref());
+        hash_health(&mut h, p.summary.as_ref().and_then(|s| s.health.as_ref()));
     }
     if let Some(sv) = &snap.serve {
         (&sv.name, &sv.state, &sv.jobs, sv.max_jobs, sv.full).hash(&mut h);
     }
-    if let Some(hl) = &snap.health {
-        hash_json_ignore_clock(&mut h, hl, 0);
-    }
+    hash_health(&mut h, snap.health.as_ref());
     snap.inspection.as_ref().map(|i| (i.rev, i.act, i.tidy, i.repos)).hash(&mut h);
     snap.tabs.len().hash(&mut h);
     for t in &snap.tabs {
@@ -490,8 +461,9 @@ struct Current {
     built_at: Instant,
     machine: String,
     daemon_ok: bool,
-    /// The daemon is followed, and has said something since it was.
-    live: bool,
+    /// There is a word on the daemon since a phone last woke the follower: a
+    /// snapshot, or that it is away.
+    heard: bool,
     snap: Arc<Snapshot>,
     built_ver: u64,
     screen_json: Arc<String>,
@@ -530,7 +502,7 @@ impl Server {
                 built_at: Instant::now(),
                 machine,
                 daemon_ok: true,
-                live: demo,
+                heard: demo,
                 snap: Arc::new(snap),
                 built_ver: version,
                 screen_json,
@@ -561,7 +533,7 @@ impl Server {
     /// The daemon went or came back. The screen says which, so it is a new one.
     fn set_daemon_ok(&self, ok: bool) {
         let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        cur.live = false;
+        cur.heard = true;
         if cur.daemon_ok != ok {
             cur.daemon_ok = ok;
             cur.version = (cur.version + 1).max(model::now().max(0.0) as u64);
@@ -579,7 +551,7 @@ impl Server {
         self.wanted.notify_all();
         let until = Instant::now() + FIRST_WORD;
         let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        while !cur.live && cur.daemon_ok {
+        while !cur.heard {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -593,17 +565,14 @@ impl Server {
         self.asked_at.lock().unwrap_or_else(|e| e.into_inner()).elapsed() > QUIET
     }
 
-    /// Blocks until a phone asks.
+    /// Blocks until a phone asks. What is here is old by then, whichever way
+    /// the daemon was, so that phone waits for the first word.
     fn wait_for_a_phone(&self) {
         let mut at = self.asked_at.lock().unwrap_or_else(|e| e.into_inner());
         while at.elapsed() > QUIET {
+            self.current.lock().unwrap_or_else(|e| e.into_inner()).heard = false;
             at = self.wanted.wait(at).unwrap_or_else(|e| e.into_inner());
         }
-    }
-
-    /// The daemon is no longer followed: what is here is old, not wrong.
-    fn unfollowed(&self) {
-        self.current.lock().unwrap_or_else(|e| e.into_inner()).live = false;
     }
 
     fn ingest(&self, snap: Snapshot) {
@@ -611,7 +580,7 @@ impl Server {
         let active = snap.tasks.iter().any(|t| t.phase.active()) || !snap.mainline.queue.is_empty();
         let now_s = model::now();
         let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        let first = !std::mem::replace(&mut cur.live, true);
+        let first = !std::mem::replace(&mut cur.heard, true);
         if first {
             self.changed.notify_all();
         }
@@ -621,7 +590,9 @@ impl Server {
         let telemetry_due = active && elapsed >= TELEMETRY_INTERVAL;
         let heartbeat_due = elapsed >= HEARTBEAT_INTERVAL;
         if !structural_changed && !telemetry_due && !heartbeat_due && cur.version > 0 {
+            // No version of its own, but what the next one is built from.
             cur.daemon_ok = true;
+            cur.snap = Arc::new(snap);
             return;
         }
         let version = (cur.version + 1).max(now_s.max(0.0) as u64);
@@ -634,6 +605,25 @@ impl Server {
         cur.snap = Arc::new(snap);
         // Leave `built_ver` behind so screen/glance JSON is built lazily on demand.
         drop(cur);
+        self.changed.notify_all();
+    }
+
+    /// How long until the next heartbeat; none while there is nothing to say,
+    /// or the daemon was not heard since a quiet time.
+    fn until_beat(&self, cur: &Current) -> Option<Duration> {
+        (cur.heard && cur.daemon_ok && cur.version > 0 && !self.demo).then(|| HEARTBEAT_INTERVAL.saturating_sub(cur.built_at.elapsed()))
+    }
+
+    /// An idle daemon pushes nothing, yet "ok 5 min ago" moves on: the same
+    /// state again, as of now, when it is time.
+    fn beat(&self, cur: &mut Current) {
+        if self.until_beat(cur) != Some(Duration::ZERO) {
+            return;
+        }
+        let now = model::now();
+        Arc::make_mut(&mut cur.snap).now = now;
+        cur.version = (cur.version + 1).max(now.max(0.0) as u64);
+        cur.built_at = Instant::now();
         self.changed.notify_all();
     }
 
@@ -709,9 +699,15 @@ impl Server {
                     if left.is_zero() {
                         break;
                     }
+                    self.beat(&mut cur);
+                    if cur.version != after {
+                        break;
+                    }
+                    let left = self.until_beat(&cur).map_or(left, |b| left.min(b));
                     cur = self.changed.wait_timeout(cur, left).unwrap_or_else(|e| e.into_inner()).0;
                 }
             }
+            self.beat(&mut cur);
             cur.version
         };
         let tag = format!("\"v{ver}\"");
@@ -723,7 +719,11 @@ impl Server {
     }
 
     fn glance(&self, if_none_match: Option<&str>, want_gz: bool) -> (u16, Body, Option<String>) {
-        let ver = self.current.lock().unwrap_or_else(|e| e.into_inner()).version;
+        let ver = {
+            let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
+            self.beat(&mut cur);
+            cur.version
+        };
         let tag = format!("\"v{ver}\"");
         if etag_matches(if_none_match, &tag) {
             return (304, Body::Owned(String::new()), Some(tag));
@@ -857,7 +857,6 @@ fn follow_daemon(server: Arc<Server>) {
                 }
             }
             if quiet {
-                server.unfollowed();
                 continue;
             }
         }
@@ -1247,7 +1246,11 @@ fn history_record(id: &str, run: Option<u64>) -> Option<yard_core::history::RunR
     if !r.ok {
         return None;
     }
-    r.history?.records.into_iter().max_by(|a, b| a.ended.total_cmp(&b.ended))
+    let mut records = r.history?.records.into_iter();
+    match run {
+        Some(run) => records.find(|r| r.run == run),
+        None => records.max_by(|a, b| a.ended.total_cmp(&b.ended)),
+    }
 }
 
 fn inspection_route(server: &Server, want_gz: bool) -> (u16, Body, Option<String>) {
@@ -1316,7 +1319,6 @@ fn inspection_route(server: &Server, want_gz: bool) -> (u16, Body, Option<String
 fn handle(server: &Server, tcp: TcpStream, tls: Option<Arc<rustls::ServerConfig>>) {
     let peer = tcp.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
     let _ = tcp.set_nodelay(true);
-    let _ = tcp.set_read_timeout(Some(ARRIVE));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(15)));
     let deadline: Deadline = Rc::new(Cell::new(Some(Instant::now() + ARRIVE)));
     let tcp = UntilStream { tcp, deadline: deadline.clone() };
@@ -1466,6 +1468,41 @@ mod tests {
         assert_eq!(structural_hash(&a), structural_hash(&b));
         a.tasks[0].phase = Phase::Failed;
         assert_ne!(structural_hash(&a), structural_hash(&b));
+    }
+
+    #[test]
+    fn a_machines_health_says_why_and_a_moving_reading_is_no_new_screen() {
+        let health = |level: &str, key: &str, text: &str| {
+            let mut s = wire::demo::snapshot();
+            s.health = Some(json!({"lamp": {"level": level, "reasons": [{"level": level, "key": key, "text": text}]}}));
+            s
+        };
+        let a = health("heads-up", "cpu.temp", "CPU is at 91°C (limit 95°C)");
+        assert_eq!(structural_hash(&a), structural_hash(&health("heads-up", "cpu.temp", "CPU is at 92°C (limit 95°C)")));
+        assert_ne!(structural_hash(&a), structural_hash(&health("heads-up", "fs:/", "/ is nearly full")));
+        let screen = serde_json::to_string(&wire::build_screen(&a, 1, false, WirePalette::nord())).unwrap();
+        assert!(screen.contains("CPU is at 91°C (limit 95°C)"), "{screen}");
+    }
+
+    #[test]
+    fn the_first_phone_after_a_quiet_time_hears_that_the_daemon_is_back() {
+        let mut s = test_server();
+        s.demo = false;
+        s.set_daemon_ok(false);
+        *s.asked_at.lock().unwrap() = Instant::now().checked_sub(QUIET * 2).unwrap();
+        let s = Arc::new(s);
+        let follower = s.clone();
+        let t = std::thread::spawn(move || {
+            follower.wait_for_a_phone();
+            std::thread::sleep(Duration::from_millis(100));
+            follower.ingest(wire::demo::snapshot());
+        });
+        while s.current.lock().unwrap().heard {
+            std::thread::yield_now();
+        }
+        let (_, body, _) = route(&s, &req("GET", "/v1/glance", "", Some(&"a".repeat(64))), Duration::ZERO);
+        assert!(!serde_json::from_str::<wire::Glance>(body.as_str()).unwrap().away);
+        t.join().unwrap();
     }
 
     #[test]

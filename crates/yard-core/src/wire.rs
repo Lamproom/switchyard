@@ -498,6 +498,12 @@ fn step_label(v: &TaskView) -> Option<String> {
     })
 }
 
+/// The wording of one reason a machine's lamp gives: Roundhouse's reasons are
+/// objects with a `text`, others may be plain strings.
+pub fn reason_text(r: &serde_json::Value) -> Option<&str> {
+    r.get("text").unwrap_or(r).as_str()
+}
+
 fn extract_health(v: Option<&serde_json::Value>) -> (Option<String>, Vec<String>) {
     let Some(lamp) = v.and_then(|h| h.get("lamp")) else {
         return (None, vec![]);
@@ -506,7 +512,7 @@ fn extract_health(v: Option<&serde_json::Value>) -> (Option<String>, Vec<String>
     let reasons = lamp
         .get("reasons")
         .and_then(|x| x.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|arr| arr.iter().filter_map(reason_text).map(String::from).collect())
         .unwrap_or_default();
     (level, reasons)
 }
