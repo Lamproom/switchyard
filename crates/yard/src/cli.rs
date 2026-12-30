@@ -1006,11 +1006,19 @@ pub fn approve(rest: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-pub fn status() -> Result<i32> {
+/// `yard status [--json]`
+pub fn status(rest: &[String]) -> Result<i32> {
     let a = match send(Request::Status) {
         Ok(r) if r.aggregate.is_some() => r.aggregate.unwrap(),
         _ => snapshot()?.aggregate,
     };
+    if rest.iter().any(|a| a == "--json") {
+        let mut v = serde_json::to_value(&a)?;
+        v["class"] = a.class().into();
+        v["tooltip"] = a.tooltip().into();
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(0);
+    }
     println!("{}: {}", a.class(), a.tooltip().replace('\n', "; "));
     Ok(0)
 }
@@ -1229,77 +1237,171 @@ pub fn bar() -> Result<i32> {
     }
 }
 
-fn check(ok: bool, what: &str, hint: &str) -> bool {
-    let p = Paint::new();
-    if ok {
-        println!("{} {what}", p.c("32", "ok  "));
-    } else {
-        println!("{} {what}: {hint}", p.c("31", "fail"));
-    }
-    ok
+/// How one line of `yard doctor` came out.
+#[derive(Clone, Copy, PartialEq)]
+enum Found {
+    Ok,
+    /// Works without it, or only a guess: no failure.
+    Warn,
+    Fail,
 }
 
-pub fn doctor() -> Result<i32> {
-    let mut all = true;
+impl Found {
+    fn word(self) -> &'static str {
+        match self {
+            Found::Ok => "ok",
+            Found::Warn => "warn",
+            Found::Fail => "fail",
+        }
+    }
+}
+
+struct Checks {
+    json: bool,
+    all: Vec<serde_json::Value>,
+    failed: bool,
+}
+
+impl Checks {
+    fn add(&mut self, found: Found, what: &str, hint: &str) {
+        self.failed |= found == Found::Fail;
+        if self.json {
+            let hint = (found != Found::Ok).then_some(hint);
+            self.all.push(serde_json::json!({ "level": found.word(), "check": what, "hint": hint }));
+            return;
+        }
+        let color = match found {
+            Found::Ok => "32",
+            Found::Warn => "33",
+            Found::Fail => "31",
+        };
+        let word = Paint::new().c(color, &format!("{:<4}", found.word()));
+        match found {
+            Found::Ok => println!("{word} {what}"),
+            _ => println!("{word} {what}: {hint}"),
+        }
+    }
+
+    /// Something Switchyard does not work without.
+    fn must(&mut self, ok: bool, what: &str, hint: &str) {
+        self.add(if ok { Found::Ok } else { Found::Fail }, what, hint);
+    }
+
+    /// Something it does with less without.
+    fn may(&mut self, ok: bool, what: &str, hint: &str) {
+        self.add(if ok { Found::Ok } else { Found::Warn }, what, hint);
+    }
+
+    fn note(&self, text: &str) {
+        if !self.json {
+            println!("     {text}");
+        }
+    }
+}
+
+/// `yard doctor [--json]`: 1 when something is broken, a manifest that does
+/// not read included.
+pub fn doctor(rest: &[String]) -> Result<i32> {
+    let mut c = Checks { json: rest.iter().any(|a| a == "--json"), all: vec![], failed: false };
     let (cfg, problems) = Config::load();
-    all &= check(
+    c.must(
         problems.is_empty(),
         &format!("config {}", paths::tilde(&paths::config_file())),
         &problems.iter().map(|p| p.message.clone()).collect::<Vec<_>>().join("; "),
     );
     let which = |b: &str| crate::supervise::which(b).is_some();
     let backend = crate::supervise::pick();
-    check(true, &format!("task backend: {}", backend.name()), "");
+    c.must(true, &format!("task backend: {}", backend.name()), "");
     #[cfg(target_os = "linux")]
     if backend.name() != "systemd" {
-        println!("     (no systemd user manager: memory caps are enforced by the daemon, not the kernel)");
+        c.note("(no systemd user manager: memory caps are enforced by the daemon, not the kernel)");
     }
     let shell = if cfg.shell.is_empty() { crate::supervise::default_shell() } else { cfg.shell.clone() };
-    check(which(&shell[0]), &format!("shell: {}", shell.join(" ")), "set `shell` in the config");
+    c.must(which(&shell[0]), &format!("shell: {}", shell.join(" ")), "no such program: set `shell` in the config");
     #[cfg(target_os = "linux")]
-    check(which("notify-send"), "notify-send", "install libnotify for failure notifications");
-    check(which("git"), "git", "repo badges need git");
-    let board_name = if cfg!(target_os = "linux") { "yard-board" } else { "yard-tray" };
-    let board = sys::sibling_binary(board_name);
-    all &= check(board.exists() || which(board_name), board_name, "install the board next to yard");
-    let compositor = bar_anchor::compositor();
-    if cfg!(target_os = "linux") {
-        let label = match compositor {
-            Some(wm) => format!("{wm} IPC"),
-            None => "compositor IPC".into(),
-        };
-        check(compositor.is_some(), &label, "not under Hyprland, sway or niri: the board opens centered");
+    c.may(which("notify-send"), "notify-send", "install libnotify for failure notifications");
+    c.may(which("git"), "git", "repo badges need git");
+    // A machine that only runs its peers' jobs has no board.
+    #[cfg(target_os = "linux")]
+    let headless = sys::system_scope();
+    #[cfg(not(target_os = "linux"))]
+    let headless = false;
+    if !headless {
+        let board_name = if cfg!(target_os = "linux") { "yard-board" } else { "yard-tray" };
+        let board = sys::sibling_binary(board_name);
+        c.must(board.exists() || which(board_name), board_name, "install the board next to yard");
     }
-    if compositor.is_some() {
-        let a = bar_anchor::anchor(&cfg.board.bar_namespace, bar_anchor::BarHint::default(), false);
-        let edge = a.as_ref().map(|a| a.edge.as_str()).unwrap_or_default();
-        check(
-            a.is_some(),
-            &format!("bar \"{}\" found, {edge} edge", cfg.board.bar_namespace),
-            "set board.bar_namespace to your bar's layer namespace",
-        );
+    if cfg!(target_os = "linux") {
+        doctor_bar(&mut c, &cfg);
     }
     let daemon = request(&Request::Ping);
-    all &= check(daemon.is_ok(), "daemon", "run `yard setup`, or `yard daemon` in a terminal");
+    c.must(daemon.is_ok(), "daemon", "run `yard setup`, or `yard daemon` in a terminal");
     if let Ok(r) = &daemon {
         let mismatch = yard_core::protocol::mismatch(r.version.unwrap_or(0), "yard");
-        let hint = mismatch.clone().unwrap_or_default();
-        all &= check(
+        c.must(
             mismatch.is_none(),
             &format!("{}, this yard {}", r.message.as_deref().unwrap_or("daemon"), env!("CARGO_PKG_VERSION")),
-            &hint,
+            &mismatch.clone().unwrap_or_default(),
         );
         let snap = snapshot()?;
-        check(!snap.tasks.is_empty(), &format!("{} tasks", snap.tasks.len()), "add `scan` paths or manifests");
+        c.may(!snap.tasks.is_empty(), &format!("{} tasks", snap.tasks.len()), "add `scan` paths or manifests");
         for p in &snap.problems {
-            check(false, &p.file, &p.message);
+            // A schedule that waits for a yes is nothing broken.
+            let asks = p.message.contains("yard approve");
+            c.add(if asks { Found::Warn } else { Found::Fail }, &p.file, &p.message);
         }
     }
     let (phone_ok, phone_msg) = crate::phone::check_doctor(&cfg);
-    all &= check(phone_ok, &format!("phone: {phone_msg}"), "check [phone] cert and key");
-    let scan = cfg.scan_dirs();
-    println!("     scanning {} directories, {} script dirs", scan.len(), cfg.scripts.len());
-    Ok(if all { 0 } else { 1 })
+    c.must(phone_ok, &format!("phone: {phone_msg}"), "check [phone] cert and key");
+    c.note(&format!("scanning {} directories, {} script dirs", cfg.scan_dirs().len(), cfg.scripts.len()));
+    if c.json {
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "ok": !c.failed, "checks": c.all }))?);
+    }
+    Ok(if c.failed { 1 } else { 0 })
+}
+
+/// Where the board opens. Only Hyprland says where the bar is; elsewhere it is
+/// Gantry's own word, or a guess, and is called one.
+fn doctor_bar(c: &mut Checks, cfg: &Config) {
+    let Some(wm) = bar_anchor::compositor() else {
+        c.may(false, "compositor IPC", "not under Hyprland, sway or niri: the board opens centered");
+        return;
+    };
+    c.may(true, &format!("{wm} IPC"), "");
+    let found = bar_anchor::anchor(&cfg.board.bar_namespace, bar_anchor::BarHint::default(), false);
+    let edge = found.as_ref().map(|a| a.edge.as_str()).unwrap_or_default();
+    #[cfg(unix)]
+    let gantry = bar_anchor::gantry::running();
+    #[cfg(not(unix))]
+    let gantry = false;
+    if gantry {
+        c.may(found.is_some(), &format!("bar: Gantry, {edge} edge"), "the board opens centered");
+    } else if wm == "Hyprland" {
+        let what = format!("bar \"{}\", {edge} edge", cfg.board.bar_namespace);
+        c.may(found.is_some(), &what, "not found: set board.bar_namespace to your bar's layer namespace");
+    } else {
+        let hint = format!("{wm} does not say where a bar is, so the board assumes the {edge} edge unless a click says otherwise");
+        c.may(false, "bar position", &hint);
+    }
+}
+
+/// `yard restart`: a fresh daemon. What runs goes on and is picked up again.
+pub fn restart() -> Result<i32> {
+    let old = request(&Request::Ping).is_ok();
+    if crate::setup::restart_service() {
+        println!("restarted");
+    } else {
+        if old {
+            let _ = request(&Request::Shutdown);
+            let until = Instant::now() + Duration::from_secs(10);
+            while request(&Request::Ping).is_ok() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        ensure_daemon()?;
+        println!("{}", if old { "restarted" } else { "started" });
+    }
+    Ok(0)
 }
 
 /// Writes a starting `.yard.toml` from what the directory contains.

@@ -375,7 +375,9 @@ yard mark <id>             record a deploy done outside Switchyard
 yard add                   scaffold a .yard.toml in the current repo
 yard adopt cron            turn your crontab into scheduled tasks
 yard bar                   waybar module: stream the aggregate state
-yard doctor                check the setup
+yard status [--json]       one line: the state the bar shows, and why
+yard doctor [--json]       check the setup; exits 1 when something is broken
+yard restart               restart the daemon; what runs goes on
 yard daemon                run the daemon (the user unit does this)
 ```
 

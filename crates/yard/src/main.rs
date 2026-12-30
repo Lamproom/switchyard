@@ -62,7 +62,7 @@ usage: yard <command> [args]
                            by hand): ok at head or sha, or failed
   where [--json]           what each task's target has: at head, behind or
                            failed, by repo
-  status                   one-line summary
+  status [--json]          one-line summary
   history [id] [--json]    what ran, folded into episodes by day
   inspect [repo] [--tag t] [--json] [--refresh]
                            what each repo needs from you (needs [inspection])
@@ -77,9 +77,13 @@ usage: yard <command> [args]
   pair [--url URL] [--new] print pairing link and QR code for the phone app
   bar                      waybar module: stream the aggregate state
   setup [--uninstall]      start Switchyard at login, write a starter config
-  doctor                   check the setup
+  doctor [--json]          check the setup; 1 when something is broken
+  restart                  restart the daemon; what runs goes on
   daemon                   run the daemon (the user unit does this)
   version
+
+config: ~/.config/switchyard/config.toml, tasks in tasks.d beside it and in
+each repo's .yard.toml
 ";
 
 fn main() {
@@ -129,7 +133,7 @@ fn dispatch(args: &[String]) -> Result<i32> {
         "summary" => cli::summary(rest),
         "peers" => cli::peers(rest),
         "link" => link::serve(rest),
-        "status" => cli::status(),
+        "status" => cli::status(rest),
         "history" => cli::history(rest),
         "inspect" | "inspection" => cli::inspect(rest),
         "add" => cli::add(rest),
@@ -138,7 +142,8 @@ fn dispatch(args: &[String]) -> Result<i32> {
         "serve" => phone::serve(rest),
         "pair" => phone::pair(rest),
         "bar" => cli::bar(),
-        "doctor" => cli::doctor(),
+        "doctor" => cli::doctor(rest),
+        "restart" => cli::restart(),
         "setup" => setup::run(rest),
         // Sends one raw JSON request and prints the reply (tests, debugging).
         "__request" => {

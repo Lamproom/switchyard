@@ -139,13 +139,32 @@ fn remove() -> Result<()> {
 /// should start the daemon itself.
 #[cfg(target_os = "linux")]
 pub fn start_service() -> bool {
-    units::installed(DAEMON_UNIT).is_some() && units::systemctl(&["start", DAEMON_UNIT]).unwrap_or(false)
+    has_service() && units::systemctl(&["start", DAEMON_UNIT]).unwrap_or(false)
+}
+
+/// Restarts the installed service. False when there is none to restart.
+#[cfg(target_os = "linux")]
+pub fn restart_service() -> bool {
+    !paths::isolated() && has_service() && units::systemctl(&["restart", DAEMON_UNIT]).unwrap_or(false)
+}
+
+/// Whether systemd runs the daemon: a unit `yard setup` wrote, or the
+/// package's own, enabled.
+#[cfg(target_os = "linux")]
+fn has_service() -> bool {
+    units::installed(DAEMON_UNIT).is_some() || bar_anchor::systemd::owns(DAEMON_UNIT)
+}
+
+/// Elsewhere the caller stops the daemon and starts it again.
+#[cfg(not(target_os = "linux"))]
+pub fn restart_service() -> bool {
+    false
 }
 
 #[cfg(target_os = "linux")]
 fn hints() {
     println!(
-        "\nnext:\n  1. waybar: add \"custom/switchyard\" to a modules list and define it as\n       \"custom/switchyard\": {{ \"exec\": \"{0} bar\", \"return-type\": \"json\", \"on-click\": \"{0} toggle\", \"on-click-right\": \"{0} ack\" }}\n  2. Hyprland: hl.bind(\"SUPER + Y\", hl.dsp.exec_cmd(\"{0} toggle --center\"))\n  3. in a repo: yard add",
+        "\nnext:\n  1. Gantry shows the lamp by itself. waybar: add \"custom/switchyard\" to a modules list and define it as\n       \"custom/switchyard\": {{ \"exec\": \"{0} bar\", \"return-type\": \"json\", \"on-click\": \"{0} toggle\", \"on-click-right\": \"{0} ack\" }}\n  2. a key: niri: Mod+Y {{ spawn \"{0}\" \"toggle\" \"--center\"; }}\n            Hyprland: hl.bind(\"SUPER + Y\", hl.dsp.exec_cmd(\"{0} toggle --center\"))\n  3. in a repo: yard add",
         bin("yard").display()
     );
 }
