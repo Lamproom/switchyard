@@ -233,7 +233,8 @@ object FleetFeed {
                         problem = when {
                             misses >= ordered.size -> "No paired hub is up."
                             _updates.value.screen == null -> "Trying next hub…"
-                            else -> null
+                            // Out of reach before, and not in reach yet.
+                            else -> _updates.value.problem
                         },
                     )
                     backoffDelay(gen, backoffMs.coerceAtMost(10_000))
