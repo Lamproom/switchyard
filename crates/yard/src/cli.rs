@@ -1126,23 +1126,40 @@ pub fn log(rest: &[String]) -> Result<i32> {
     };
     loop {
         std::thread::sleep(Duration::from_millis(400));
-        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if len == pos {
+        // Gone for the moment between two runs.
+        let Ok(m) = std::fs::metadata(&path) else { continue };
+        let rotated = m.len() < pos || !same_file(&f, &m);
+        if m.len() == pos && !rotated {
             continue;
         }
-        if len < pos {
-            // A new run rotated the log.
-            f = std::fs::File::open(&path)?;
-            pos = 0;
-            writeln!(out, "----- new run -----")?;
-        }
         f.seek(SeekFrom::Start(pos))?;
-        let mut buf = Vec::with_capacity((len - pos) as usize);
+        let mut buf = Vec::new();
         f.read_to_end(&mut buf)?;
         pos += buf.len() as u64;
         out.write_all(&buf)?;
+        if rotated {
+            // That was the end of the last run; a new one moved its log aside.
+            let Ok(new) = std::fs::File::open(&path) else { continue };
+            (f, pos) = (new, 0);
+            writeln!(out, "----- new run -----")?;
+        }
         out.flush()?;
     }
+}
+
+/// Whether `f` is still the file `now` was read from its path. The length
+/// alone does not say: a new run's log can be past the old one's by the next
+/// look.
+#[cfg(unix)]
+fn same_file(f: &std::fs::File, now: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    f.metadata().is_ok_and(|m| (m.dev(), m.ino()) == (now.dev(), now.ino()))
+}
+
+/// Windows tells a file's identity to nightly Rust only.
+#[cfg(not(unix))]
+fn same_file(_f: &std::fs::File, _now: &std::fs::Metadata) -> bool {
+    true
 }
 
 /// `yard log <peer>.<id>`: the log on the peer, read over its link.
