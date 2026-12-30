@@ -307,6 +307,7 @@ impl HistoryView {
         self.rebuild_strip_cache();
         self.render_feed();
         if self.strip_task.borrow().is_some() {
+            self.render_strip_head();
             let sel = self.strip_pos().or(self.strip_cache.borrow().len().checked_sub(1));
             self.select_run(sel);
         }
@@ -593,6 +594,14 @@ impl HistoryView {
     pub fn open_strip(self: &Rc<Self>, task: &str) {
         *self.strip_task.borrow_mut() = Some(task.to_string());
         self.rebuild_strip_cache();
+        self.render_strip_head();
+        self.select_run(self.strip_runs().len().checked_sub(1));
+    }
+
+    /// What is said over a task's runs: its name, how many, and how the last
+    /// one went.
+    fn render_strip_head(&self) {
+        let Some(task) = self.strip_task.borrow().clone() else { return };
         let (len, label_text, days, lamp, spoken) = {
             let runs = self.strip_runs();
             let label_text = runs.last().map(|r| r.label.clone()).unwrap_or_else(|| task.to_string());
@@ -624,7 +633,6 @@ impl HistoryView {
             })
             .unwrap_or_default();
         self.strip_callout.set_text(&callout);
-        self.select_run(len.checked_sub(1));
     }
 
     pub fn step_run(self: &Rc<Self>, d: i32) {
