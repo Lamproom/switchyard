@@ -1152,7 +1152,9 @@ to stderr, leaving stdout the command's own.
    stage, `held` marked in it. The sender collects `outputs` with
    `serve_collect` into the exec's directory, failed and stopped runs
    included, so an agent reads what a failure left, then `serve_release`
-   marks the stage `collected`.
+   marks the stage `collected`. Only what `outputs` names is written, whatever
+   the place sends: a link is made only when it leads nowhere outside the
+   outputs, and a link the job left is never written through.
 
 **A dropped link loses nothing.** The run goes on at the place whatever
 happens to the sender: the desktop sleeping, a grant running out, the

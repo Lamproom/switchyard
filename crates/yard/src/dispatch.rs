@@ -680,6 +680,74 @@ fn relay(log: &mut impl Write, bytes: &[u8]) -> Vec<(usize, String)> {
     steps
 }
 
+/// The output a path from the place belongs to: the widest that holds it.
+fn output_of<'a>(outputs: &'a [String], path: &str) -> Option<&'a str> {
+    let holds = |o: &str| path == o || path.strip_prefix(o).is_some_and(|rest| rest.starts_with('/'));
+    outputs.iter().map(String::as_str).filter(|o| holds(o)).min_by_key(|o| o.len())
+}
+
+/// Whether an output that is itself a link leads to another output. What a
+/// later run leaves there is written through it, so it must not lead anywhere
+/// else (`out -> .git/hooks`).
+fn link_stays(outputs: &[String], path: &str, target: &str) -> bool {
+    if target.starts_with('/') || target.contains(['\\', ':']) {
+        return false;
+    }
+    let mut at: Vec<&str> = path.split('/').collect();
+    at.pop();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if at.pop().is_none() {
+                    return false;
+                }
+            }
+            p => at.push(p),
+        }
+    }
+    output_of(outputs, &at.join("/")).is_some_and(|_| at != path.split('/').collect::<Vec<_>>())
+}
+
+/// Whether the output `top` is a link a job may have left (see `link_stays`)
+/// that ends up outside the other outputs all the same, by way of a link that
+/// was left in one of them. Those that are such links themselves say nothing.
+fn link_strays(here: &Path, outputs: &[String], top: &str) -> bool {
+    let left = |o: &str| std::fs::read_link(here.join(o)).is_ok_and(|t| link_stays(outputs, o, &t.to_string_lossy().replace('\\', "/")));
+    left(top)
+        && !here.join(top).canonicalize().is_ok_and(|to| {
+            outputs
+                .iter()
+                .filter(|o| output_of(outputs, o) == Some(o) && !left(o))
+                .any(|o| here.join(o).canonicalize().is_ok_and(|o| to.starts_with(o)))
+        })
+}
+
+/// Makes the folders above `path`, the output `top` and all below it. The way
+/// to `top` may lead through a link of the user's own (`target` on another
+/// disk); a link below it was left by a job, and is replaced, not followed.
+fn own_dirs(here: &Path, outputs: &[String], top: &str, path: &str) -> std::io::Result<()> {
+    let Some((dirs, _)) = path.rsplit_once('/') else { return Ok(()) };
+    let mut at = here.join(top);
+    let Some(below) = dirs.strip_prefix(top) else {
+        return at.parent().map_or(Ok(()), std::fs::create_dir_all);
+    };
+    if link_strays(here, outputs, top) {
+        std::fs::remove_file(&at)?;
+    }
+    std::fs::create_dir_all(&at)?;
+    for part in below.split('/').filter(|p| !p.is_empty()) {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.is_dir() => continue,
+            Ok(_) => std::fs::remove_file(&at)?,
+            Err(_) => {}
+        }
+        std::fs::create_dir(&at)?;
+    }
+    Ok(())
+}
+
 /// Brings back what the run left. Err when the link failed (to be tried
 /// again); Ok(Err) when the place could not send it.
 fn collect(r: &RemoteSpec, stage: &str, reach: &mut Reach, log: &File) -> Result<Result<(), String>, String> {
@@ -693,6 +761,8 @@ fn collect(r: &RemoteSpec, stage: &str, reach: &mut Reach, log: &File) -> Result
         reach.link = None;
         return Err(e);
     }
+    let outputs: Vec<String> =
+        r.outputs.iter().map(|o| o.replace('\\', "/").trim_start_matches("./").trim_end_matches('/').to_string()).collect();
     let mut open: Option<(String, File)> = None;
     let mut wrote = vec![];
     let mut made_dirs = std::collections::HashSet::<PathBuf>::new();
@@ -719,25 +789,34 @@ fn collect(r: &RemoteSpec, stage: &str, reach: &mut Reach, log: &File) -> Result
             break;
         }
         let Ok(ChunkLine { file: c }) = serde_json::from_str::<ChunkLine>(&line) else { continue };
-        if !rel_ok(&c.path) {
-            return Ok(Err(format!("{}: not a path inside the run's folder", c.path)));
-        }
+        let Some(top) = output_of(&outputs, &c.path).filter(|_| rel_ok(&c.path)) else {
+            return Ok(Err(format!("{}: not one of the outputs asked for", c.path)));
+        };
         let to = here.join(&c.path);
+        if let Some(target) = c.link.as_ref().filter(|_| c.path == top) {
+            if !link_stays(&outputs, &c.path, target) {
+                let _ = writeln!(&mut &*log, "switchyard: {} left out: a link to {target}, which is not an output", c.path);
+                continue;
+            }
+        }
         let r = (|| -> std::io::Result<()> {
             if let Some(parent) = to.parent() {
                 if made_dirs.insert(parent.to_path_buf()) {
-                    std::fs::create_dir_all(parent)?;
+                    own_dirs(&here, &outputs, top, &c.path)?;
                 }
             }
             if c.dir {
-                return std::fs::create_dir_all(&to);
+                return own_dirs(&here, &outputs, top, &format!("{}/", c.path));
             }
             if let Some(target) = &c.link {
                 let _ = std::fs::remove_file(&to);
+                // The way to a folder looked at before may lead through it.
+                made_dirs.clear();
                 return crate::stage::symlink(target, &to);
             }
             if open.as_ref().is_none_or(|(p, _)| *p != c.path) {
-                if std::fs::symlink_metadata(&to).is_ok_and(|m| m.file_type().is_symlink()) {
+                // Never written into: it may be a link, read only, or running.
+                if std::fs::symlink_metadata(&to).is_ok_and(|m| !m.is_dir()) {
                     std::fs::remove_file(&to)?;
                 }
                 open = Some((c.path.clone(), File::create(&to)?));
@@ -1205,6 +1284,57 @@ mod tests {
         let rig = d.join("rime/enemies/rig/a.blend").display().to_string();
         assert!(st(&["blender", "--", &rig], &root).is_some());
         assert_eq!(stranded(&v(&["blender", "--", &rig]), &root, &root, &also, &[d.join("rime/enemies")]), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn what_comes_back_stays_in_the_outputs() {
+        let outs: Vec<String> = ["out", "build/app", "latest"].map(String::from).to_vec();
+        assert_eq!(output_of(&outs, "out/a/b"), Some("out"));
+        assert_eq!(output_of(&outs, "build/app"), Some("build/app"));
+        for p in [".git/hooks/post-checkout", "outer", "build", "build/apple"] {
+            assert_eq!(output_of(&outs, p), None, "{p}");
+        }
+        assert!(link_stays(&outs, "latest", "out/v3") && link_stays(&outs, "latest", "./build/app"));
+        for t in ["/etc", ".git/hooks", "../elsewhere", "build", "out/../.git", "latest", "."] {
+            assert!(!link_stays(&outs, "latest", t), "{t}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_a_job_left_is_not_written_through_but_the_users_own_is() {
+        let d = std::env::temp_dir().join(format!("yard-own-dirs-{}", std::process::id()));
+        let (here, home) = (d.join("repo"), d.join("home"));
+        std::fs::create_dir_all(here.join("out")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(&home, here.join("out/esc")).unwrap();
+        let outs: Vec<String> = ["out", "target", "a/b/c", "latest", "next"].map(String::from).to_vec();
+        own_dirs(&here, &outs, "out", "out/esc/keys").unwrap();
+        assert!(!here.join("out/esc").is_symlink() && here.join("out/esc").is_dir());
+        // `target` kept on another disk.
+        std::os::unix::fs::symlink(&home, here.join("target")).unwrap();
+        own_dirs(&here, &outs, "target", "target/debug/app").unwrap();
+        assert!(here.join("target").is_symlink() && home.join("debug").is_dir());
+        own_dirs(&here, &outs, "a/b/c", "a/b/c").unwrap();
+        assert!(here.join("a/b").is_dir() && !here.join("a/b/c").exists());
+        // An output that leads to another is written through, but not when a
+        // link left in that one leads on to elsewhere.
+        std::fs::create_dir_all(here.join("out/v2")).unwrap();
+        std::os::unix::fs::symlink("out/v2", here.join("latest")).unwrap();
+        own_dirs(&here, &outs, "latest", "latest/new/x").unwrap();
+        assert!(here.join("latest").is_symlink() && here.join("out/v2/new").is_dir());
+        let away = d.join("away");
+        std::fs::create_dir_all(&away).unwrap();
+        std::os::unix::fs::symlink(&away, here.join("out/v3")).unwrap();
+        for (o, to) in [("latest", "out/v3"), ("next", "latest")] {
+            let _ = std::fs::remove_file(here.join(o));
+            std::os::unix::fs::symlink(to, here.join(o)).unwrap();
+        }
+        for o in ["next", "latest"] {
+            own_dirs(&here, &outs, o, &format!("{o}/keys/x")).unwrap();
+            assert!(!here.join(o).is_symlink() && here.join(o).join("keys").is_dir() && !away.join("keys").exists(), "{o}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
