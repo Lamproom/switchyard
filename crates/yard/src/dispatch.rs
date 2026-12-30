@@ -30,8 +30,15 @@ const LOST_AFTER: Duration = Duration::from_secs(24 * 3600);
 /// How long a stopped run waits to reach the place to say so before it ends
 /// here without it.
 const STOP_REACH: Duration = Duration::from_secs(30);
-/// How often a run there is asked after while its log is quiet.
+/// How often a run there is asked after while its log is quiet: this once it
+/// has been in its phase for 2 seconds, and more often before (see [`nap`]).
 const POLL: Duration = Duration::from_millis(500);
+
+/// How long to wait before asking after a run that has been in its phase for
+/// `t`: a quarter of that, so a short one is not kept waiting for its end.
+fn nap(t: Duration) -> Duration {
+    (t / 4).clamp(Duration::from_millis(25), POLL)
+}
 /// How long a place may keep a job queued, judging itself full, before a
 /// job with another lane is taken back from it for that lane.
 pub(crate) const HELD_AFTER: Duration = Duration::from_secs(120);
@@ -599,6 +606,7 @@ fn follow(
     let mut asked_stop = false;
     let mut said: Option<String> = None;
     let mut saved = Instant::now();
+    let mut phase = (String::new(), Instant::now());
     // Since when the place keeps it queued, and whether it was asked back.
     let mut queued: Option<Instant> = None;
     let mut asked_back = false;
@@ -645,6 +653,9 @@ fn follow(
                 }
             }
             let _ = bw.flush();
+        }
+        if p.phase != phase.0 {
+            phase = (p.phase.clone(), Instant::now());
         }
         if p.phase != "building" && p.phase != "done" && p.message != said {
             if let Some(m) = &p.message {
@@ -719,7 +730,7 @@ fn follow(
             return Ok((end.code, end.oom));
         }
         if bytes.is_empty() {
-            std::thread::sleep(POLL);
+            std::thread::sleep(nap(phase.1.elapsed()));
         }
     }
 }
