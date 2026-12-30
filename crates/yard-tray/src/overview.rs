@@ -2,7 +2,7 @@
 //! what needs you, the next scheduled runs and the pinned tasks with their
 //! letters (`yard_core::overview`).
 
-use crate::draw::{border, bright, caution, dim, fg, frost, hint, mono, phase_color, state_lamp, stop, tile, tile_hover, violet, Shape};
+use crate::draw::{border, bright, caution, dim, fg, frost, hint, mono, phase_color, state_lamp, stop, tile, tile_hover, Shape};
 use eframe::egui::{self, pos2, vec2, Align2, CornerRadius, Rect, Role, Sense, Stroke, StrokeKind, WidgetInfo};
 use yard_core::model::{Snapshot, TaskView};
 use yard_core::overview::{self, Need, NeedKind};
@@ -78,7 +78,7 @@ pub fn view(ui: &mut egui::Ui, s: &Snapshot, now: f64, max_h: f32) -> (Vec<(char
 fn need_row(ui: &mut egui::Ui, n: &Need) -> Option<Action> {
     let tint = match n.kind {
         NeedKind::Failed => stop(),
-        NeedKind::Missed => violet(),
+        NeedKind::Missed => caution(),
         NeedKind::Approval => caution(),
     };
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
@@ -139,7 +139,7 @@ fn pin_chip(ui: &mut egui::Ui, c: char, t: &TaskView) -> Option<Action> {
     p.rect_filled(kr, CornerRadius::same(4), hint());
     p.galley(pos2(kr.left() + 5.0, kr.center().y - key.size().y / 2.0), key, bright());
     p.galley(pos2(kr.right() + 6.0, rect.center().y - name.size().y / 2.0), name, fg());
-    let lamp = if status::overdue(t).is_some() { violet() } else { phase_color(t.phase) };
+    let lamp = if status::overdue(t).is_some() { caution() } else { phase_color(t.phase) };
     p.circle_filled(pos2(rect.right() - 9.0, rect.center().y), 3.0, lamp);
     if resp.secondary_clicked() {
         return Some(Action::Menu(t.id.clone()));

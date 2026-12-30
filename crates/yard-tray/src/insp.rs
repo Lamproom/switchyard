@@ -8,9 +8,8 @@ use std::rc::Rc;
 use std::time::Instant;
 use yard_core::inspect::{span, ActionKind, InspectionData, Lamp, Repo, Severity};
 use yard_core::model::ago;
+use yard_core::press::HOLD;
 use yard_core::size::human;
-
-const HOLD_MS: f32 = 1200.0;
 
 pub enum Action {
     Act(String, ActionKind),
@@ -210,7 +209,7 @@ impl InspState {
 
     /// Fires a hold that has run its course.
     pub fn check_hold(&mut self) -> Option<Action> {
-        let done = self.hold.as_ref().is_some_and(|h| h.started.elapsed().as_secs_f32() * 1000.0 >= HOLD_MS);
+        let done = self.hold.as_ref().is_some_and(|h| h.started.elapsed() >= HOLD);
         if !done {
             return None;
         }
@@ -220,7 +219,7 @@ impl InspState {
 
     fn progress(&self, dir: &str, kind: ActionKind) -> f32 {
         match &self.hold {
-            Some(h) if h.dir == dir && h.kind == kind => (h.started.elapsed().as_secs_f32() * 1000.0 / HOLD_MS).min(1.0),
+            Some(h) if h.dir == dir && h.kind == kind => (h.started.elapsed().as_secs_f32() / HOLD.as_secs_f32()).min(1.0),
             _ => 0.0,
         }
     }

@@ -429,7 +429,7 @@ private fun NeedCard(need: NeedLine, actions: ViewerActions) {
     val c = LocalColors.current
     val col = when (need.kind) {
         "failed" -> c.bad
-        "missed" -> c.violet
+        "missed" -> c.warn
         else -> c.warn
     }
     CardBox(

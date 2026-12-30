@@ -47,7 +47,7 @@ pub fn lamp(p: &egui::Painter, c: egui::Pos2, l: &Lamp) {
         Lamp::Stop => (stop(), Shape::Cross),
         Lamp::Fix => (go(), Shape::Halves),
         Lamp::Caution => (caution(), Shape::Triangle),
-        Lamp::Missed => (violet(), Shape::Triangle),
+        Lamp::Missed => (caution(), Shape::Triangle),
         Lamp::Frost => (frost(), Shape::Ring),
     };
     state_lamp(p, c, col, shape, true);

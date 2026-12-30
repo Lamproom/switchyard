@@ -260,7 +260,7 @@ impl OverviewView {
         row.add_css_class("need");
         let class = match n.kind {
             NeedKind::Failed => "stop",
-            NeedKind::Missed => "violet",
+            NeedKind::Missed => "caution",
             NeedKind::Approval => "caution",
         };
         row.add_css_class(class);

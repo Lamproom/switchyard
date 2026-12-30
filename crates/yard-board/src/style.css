@@ -106,7 +106,6 @@ levelbar.meter.job-bar trough, levelbar.meter.job-bar block { min-height: 2px; }
 .tile.caution .status { color: @ba_caution; }
 .tile.frost .status { color: @ba_frost; }
 .tile.go .status { color: @ba_go; }
-.tile.violet .status { color: @ba_fg; }
 /* Targets: what each place has (manifest `target`). */
 .tile.target-behind:not(.selected) { border-color: alpha(@ba_caution, 0.7); }
 .tile.target-failed:not(.selected) { border-color: alpha(@ba_stop, 0.7); }
@@ -153,12 +152,10 @@ levelbar.meter.job-bar trough, levelbar.meter.job-bar block { min-height: 2px; }
   border-radius: 8px;
   padding: 6px 10px;
 }
-.need.violet { border-color: alpha(@ba_violet, 0.6); }
 .need.caution { border-color: alpha(@ba_caution, 0.5); }
 .need:hover { background: @ba_tile_hover; }
 .need-mark { font-weight: bold; }
 .need-mark.stop { color: @ba_stop; }
-.need-mark.violet { color: @ba_violet; }
 .need-mark.caution { color: @ba_caution; }
 .need-what { font-weight: bold; }
 .need-why, .need-act { font-size: 11.5px; }

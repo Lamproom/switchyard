@@ -263,7 +263,7 @@ The module's CSS class is the aggregate state (`idle`, `building`, `queued`,
 ```css
 #custom-switchyard.building { color: #ebcb8b; }
 #custom-switchyard.failed   { color: #bf616a; }
-#custom-switchyard.overdue  { color: #b48ead; }
+#custom-switchyard.overdue  { color: #ebcb8b; }
 #custom-switchyard.ok       { color: #a3be8c; }
 ```
 

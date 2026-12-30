@@ -178,7 +178,7 @@ pub fn ls(rest: &[String]) -> Result<i32> {
         let tags = if t.tags.is_empty() { String::new() } else { p.c("90", &format!(" [{}]", t.tags.join(" "))) };
         let heavy = if t.heavy { p.c("33", " heavy") } else { String::new() };
         let next = t.next_label.as_ref().map(|n| p.c("36", &format!(" · next {n}"))).unwrap_or_default();
-        let lamp = if yard_core::status::overdue(t).is_some() { p.c("35", "▲") } else { p.phase(t.phase) };
+        let lamp = if yard_core::status::overdue(t).is_some() { p.c("33", "▲") } else { p.phase(t.phase) };
         println!("{lamp} {:w$}  {}{}{}{}", t.id, state_text(t, snap.now), next, heavy, tags, w = w);
     }
     for pr in &snap.problems {

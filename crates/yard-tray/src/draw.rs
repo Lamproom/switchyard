@@ -282,7 +282,7 @@ pub fn draw_tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
         place_color(edge).gamma_multiply(0.7)
     } else {
         match v.phase {
-            _ if overdue => violet().gamma_multiply(0.55),
+            _ if overdue => caution().gamma_multiply(0.55),
             Phase::Idle => Color32::TRANSPARENT,
             Phase::Queued | Phase::Waiting => pc.gamma_multiply(0.3),
             _ => pc.gamma_multiply(0.5),
@@ -299,8 +299,8 @@ pub fn draw_tile(p: &egui::Painter, rect: Rect, v: &TaskView, look: &TileLook) {
     let inner = rect.shrink2(vec2(10.0, 9.0));
     let mut y = inner.top() + 8.0;
     if overdue {
-        // A shape of its own: not red, and not the amber of a build.
-        state_lamp(p, pos2(inner.left() + 5.0, y), violet().gamma_multiply(o), Shape::Triangle, false);
+        // The amber of anything that wants a look, in a shape no build has.
+        state_lamp(p, pos2(inner.left() + 5.0, y), caution().gamma_multiply(o), Shape::Triangle, false);
     } else {
         lamp(p, pos2(inner.left() + 5.0, y), v.phase, look.pulse, look.hold, o);
     }

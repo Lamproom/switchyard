@@ -52,14 +52,14 @@ class WidgetProvider : AppWidgetProvider() {
             }
             val color = when (g.lamp.state) {
                 "failed" -> 0xffbf616a
-                "building", "queued" -> 0xffebcb8b
-                "overdue" -> 0xffb48ead
+                "building", "queued", "overdue" -> 0xffebcb8b
+                "offline" -> 0xff7c838e
                 else -> 0xffa3be8c
             }.toInt()
             v.setTextColor(R.id.lamp, color)
             v.setTextViewText(R.id.machine, g.machine)
             val count = g.activeCount + g.needs.count { it.kind == "failed" }
-            v.setTextViewText(R.id.count, if (count > 0) count.toString() else "✓")
+            v.setTextViewText(R.id.count, if (g.away) "?" else if (count > 0) count.toString() else "✓")
             v.setTextColor(R.id.count, color)
             v.setTextViewText(
                 R.id.headline,

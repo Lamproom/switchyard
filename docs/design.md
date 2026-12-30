@@ -376,7 +376,7 @@ and leaves the task runnable by hand.
   no failure, no hook, no part of any duration or of the week's figures, and
   one per gap, however many slots it took (the 29 an `every 15m` task slept
   through, or all those one long run was in the way of). Its task is overdue:
-  a violet triangle for a lamp, "missed 03:00" or "missed 29 runs since 03:00"
+  an amber triangle for a lamp, "missed 03:00" or "missed 29 runs since 03:00"
   on its tile and in `yard ls` (`overdue` in JSON), and the bar's class is
   `overdue` while nothing failed, builds or waits, its text the icon and `!`.
   (The bar counts more than tasks: a probe that is down makes it `failed`, and
@@ -761,7 +761,7 @@ words (`status`) and log reading (`logtail`). Their colors are bar-anchor's
   every background they sit on; tests in bar-anchor's `palette` hold them to
   it, and one in the board holds its stylesheet to the palette's tokens. Amber means building, so letter hints are neutral. History and
   Inspection say a state by shape as well: a cross for failed, a triangle for
-  worth a look (a violet one for a missed run, also on its tile), a ring for
+  worth a look (a missed run too, also on its tile), a ring for
   stopped or quiet, taller bars for worse runs.
 - **Screen readers.** Tiles, tabs, buttons, menu rows and lamps carry names,
   roles and states, through GTK on Linux and AccessKit on macOS and Windows.

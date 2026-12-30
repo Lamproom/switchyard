@@ -26,8 +26,8 @@ fun hex(s: String?, fallback: Color = Color.Magenta): Color {
 
 /**
  * Shared Nord palette delivered by `yard serve` from `bar-anchor`.
- * Color has fixed meaning: ok (green) idle/passed, warn (amber) building/queued,
- * bad (red) failed/down, violet missed/overdue, dim unreachable/stopped.
+ * Color has fixed meaning: ok (green) idle/passed, warn (amber) building/queued/overdue
+ * or missed, bad (red) failed/down, dim unreachable/stopped.
  */
 @Immutable
 data class Colors(
@@ -50,8 +50,7 @@ data class Colors(
 ) {
     fun lamp(state: String): Color = when (state) {
         "failed", "red", "down", "Stop" -> bad
-        "building", "queued", "waiting", "busy", "amber", "Caution", "held" -> warn
-        "overdue", "Missed" -> violet
+        "building", "queued", "waiting", "busy", "amber", "Caution", "held", "overdue", "Missed" -> warn
         "ok", "running", "green", "up", "Go" -> ok
         "Fix" -> burn
         else -> dim

@@ -179,7 +179,7 @@ fun RunStripSheet(strip: RunStripState, now: Double, actions: ViewerActions) {
                             val col = when (rec.outcome) {
                                 "ok" -> c.ok
                                 "failed" -> c.bad
-                                "missed" -> c.violet
+                                "missed" -> c.warn
                                 else -> c.dim
                             }
                             Box(

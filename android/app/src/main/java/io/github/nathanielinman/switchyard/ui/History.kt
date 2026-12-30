@@ -139,7 +139,7 @@ private fun EpisodeCard(ep: Episode, actions: ViewerActions) {
                 val mc = when (m) {
                     "stop" -> c.bad
                     "retry" -> c.warn
-                    "missed" -> c.violet
+                    "missed" -> c.warn
                     else -> c.ok
                 }
                 Box(Modifier.width(5.dp).height(9.dp).clip(Shapes.r2).background(mc))

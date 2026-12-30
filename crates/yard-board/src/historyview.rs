@@ -124,7 +124,7 @@ fn lamp_widget(lamp: Lamp) -> gtk::DrawingArea {
         Lamp::Stop => (|i| i.stop, Shape::Cross),
         Lamp::Fix => (|i| i.go, Shape::Halves),
         Lamp::Caution => (|i| i.caution, Shape::Triangle),
-        Lamp::Missed => (|i| i.violet, Shape::Triangle),
+        Lamp::Missed => (|i| i.caution, Shape::Triangle),
         Lamp::Frost => (|i| i.frost, Shape::Ring),
     };
     state_lamp(c, shape, true, lamp.word())

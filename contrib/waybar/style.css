@@ -5,5 +5,6 @@
 #custom-switchyard.building { color: #ebcb8b; }
 #custom-switchyard.running  { color: #88c0d0; }
 #custom-switchyard.ok       { color: #a3be8c; }
+#custom-switchyard.overdue  { color: #ebcb8b; }
 #custom-switchyard.failed   { color: #bf616a; }
 #custom-switchyard.offline  { color: #4c566a; }

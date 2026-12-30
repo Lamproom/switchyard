@@ -1,9 +1,10 @@
-// Add "custom/switchyard" to one of your modules-* lists. Full paths, because
-// a waybar started by systemd rarely has ~/.local/bin on its PATH.
+// Add "custom/switchyard" to one of your modules-* lists. When yard is in
+// ~/.local/bin (install.sh), write its full path: a waybar started by systemd
+// rarely has that folder on its PATH.
 "custom/switchyard": {
-  "exec": "~/.local/bin/yard bar",
+  "exec": "yard bar",
   "return-type": "json",
-  "on-click": "~/.local/bin/yard toggle",
-  "on-click-right": "~/.local/bin/yard ack",
+  "on-click": "yard toggle",
+  "on-click-right": "yard ack",
   "tooltip": true
 }

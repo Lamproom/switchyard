@@ -21,7 +21,7 @@ pub fn status_of(v: &TaskView) -> Status {
         return Status::Idle;
     }
     if status::overdue(v).is_some() {
-        return Status::Violet;
+        return Status::Caution;
     }
     match v.phase {
         Phase::Failed => Status::Stop,

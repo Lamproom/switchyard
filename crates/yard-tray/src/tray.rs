@@ -82,7 +82,7 @@ fn icon_for(a: &Aggregate) -> Icon {
     let p = crate::draw::active_palette();
     let rgb = |c: (u8, u8, u8)| [c.0, c.1, c.2];
     if a.class() == "overdue" {
-        return signal([None, Some(rgb(p.violet)), None]);
+        return signal([None, Some(rgb(p.caution)), None]);
     }
     match a.phase {
         Phase::Failed => signal([Some(rgb(p.stop)), None, None]),

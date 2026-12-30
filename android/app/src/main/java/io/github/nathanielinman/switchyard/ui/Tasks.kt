@@ -180,7 +180,7 @@ private fun TaskCard(task: TaskLine, watching: Boolean, actions: ViewerActions) 
             task.target?.let { tg -> Chip(tg.chip, c.target(tg.state)) }
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            T(task.statusLine, Type.small, if (task.phase == "failed") c.bad else if (task.overdue) c.violet else c.dim, lines = 1, modifier = Modifier.weight(1f))
+            T(task.statusLine, Type.small, if (task.phase == "failed") c.bad else if (task.overdue) c.warn else c.dim, lines = 1, modifier = Modifier.weight(1f))
             if (task.active) {
                 WatchButton(watching, onClick = { actions.onToggleWatchJob(task.id, task.label) })
             }
