@@ -1023,8 +1023,12 @@ fn random_u64() -> u64 {
 
 /// `random:u30` and friends become a number; anything else is literal.
 fn resolve_value(v: &str) -> String {
-    let Some(kind) = v.strip_prefix("random") else { return v.to_string() };
-    let bits = kind.trim_start_matches(':').trim_start_matches('u').parse::<u32>().unwrap_or(30).clamp(1, 63);
+    let bits = match v.strip_prefix("random") {
+        Some("") => Some(30),
+        Some(kind) => kind.strip_prefix(":u").and_then(|n| n.parse::<u32>().ok()),
+        None => None,
+    };
+    let Some(bits) = bits.map(|b| b.clamp(1, 63)) else { return v.to_string() };
     (random_u64() & ((1u64 << bits) - 1)).to_string()
 }
 
@@ -1426,11 +1430,17 @@ impl Daemon {
         }
         let mut tasks = found.tasks;
         let present: HashSet<String> = tasks.iter().map(|n| n.id.clone()).collect();
-        // A task that disappears while it runs stays until it finishes.
+        // A task that disappears while it runs stays until it finishes, and
+        // its schedule goes at once: nothing starts it again.
+        self.leaving.clear();
         for t in &self.tasks {
             let active = self.rt.get(&t.id).is_some_and(|r| r.phase.active());
             if active && !present.contains(&t.id) {
-                tasks.push((**t).clone());
+                let exec = t.origin == manifest::Origin::Exec;
+                if !exec {
+                    self.leaving.insert(t.id.clone());
+                }
+                tasks.push(TaskDef { schedule: if exec { t.schedule.clone() } else { None }, ..(**t).clone() });
             }
         }
         self.set_tasks(tasks);
@@ -2472,6 +2482,8 @@ impl Daemon {
     /// Starts a task's build phase (or its run phase when it has no steps).
     fn start(&mut self, def: &TaskDef, p: Pending) {
         let at = now();
+        // What the last run was stopped for (its timeout) is not this one's.
+        self.rt(&def.id).why = None;
         let variant = p.variant.as_ref().and_then(|v| def.variant(v)).cloned();
         let mut params: BTreeMap<String, String> = BTreeMap::new();
         for pd in &def.params {
@@ -2913,11 +2925,12 @@ impl Daemon {
         self.schedule();
     }
 
-    /// An exec's task leaves once nothing of it is queued or running; its
-    /// History stays.
+    /// An exec's task leaves once nothing of it is queued or running, and so
+    /// does one its manifest no longer has; their History stays.
     fn drop_exec(&mut self, id: &str) {
-        let done = self.def(id).is_some_and(|d| d.origin == manifest::Origin::Exec) && !self.rt.get(id).is_some_and(|r| r.phase.active());
-        if done {
+        let passing = self.leaving.contains(id) || self.def(id).is_some_and(|d| d.origin == manifest::Origin::Exec);
+        if passing && !self.rt.get(id).is_some_and(|r| r.phase.active()) {
+            self.leaving.remove(id);
             self.remove_task(id);
             self.rt.remove(id);
         }
@@ -5515,6 +5528,15 @@ fn is_executable_file(_path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_random_value_is_made_random() {
+        assert!(resolve_value("random").parse::<u64>().unwrap() < 1 << 30);
+        assert!(resolve_value("random:u8").parse::<u64>().unwrap() < 256);
+        for v in ["random-walk", "randomized", "random:seed", "7"] {
+            assert_eq!(resolve_value(v), v);
+        }
+    }
 
     #[test]
     #[cfg(unix)]
