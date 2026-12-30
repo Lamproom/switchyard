@@ -103,6 +103,8 @@ object FleetFeed {
         var lastPreferredProbe = SystemClock.elapsedRealtime()
         var backoffMs = 1_000L
         val offline = linkedSetOf<String>()
+        // Hubs in a row that had no live screen: as many as are paired, and none has.
+        var misses = 0
 
         while (currentCoroutineContext().isActive && gen == lastGeneration) {
             val ordered = orderedPeers(Store.peers(ctx), Store.preferredUrl(ctx))
@@ -141,6 +143,7 @@ object FleetFeed {
                 if (gen != lastGeneration) return
                 when (res) {
                     ScreenResult.NotModified -> {
+                        misses = 0
                         offline.remove(endpoint.displayName)
                         backoffMs = 1_000L
                         val cur = _updates.value
@@ -164,22 +167,24 @@ object FleetFeed {
                         // Its Switchyard is down and the screen is how it stood before:
                         // another hub may know better, and none is said to be live.
                         if (screen.away) {
+                            misses++
                             offline += endpoint.displayName
                             val more = ordered.size > 1
                             if (more) idx = (idx + 1) % ordered.size
                             lastVersion = null
                             lastEtag = null
-                            _updates.value = FleetSnapshot(
-                                activePeer = endpoint,
+                            // Whichever screen stays, it goes with the hub it came from.
+                            val kept = _updates.value.takeIf { more && it.screen != null }
+                                ?: FleetSnapshot(activePeer = endpoint, screen = screen)
+                            _updates.value = kept.copy(
                                 offlinePeers = offline.toList(),
-                                screen = _updates.value.screen?.takeIf { more } ?: screen,
                                 problem = "Switchyard is not running on ${endpoint.displayName}.",
-                                receivedAtMs = _updates.value.receivedAtMs.takeIf { more } ?: 0L,
                             )
                             backoffDelay(gen, backoffMs.coerceAtLeast(3_000).coerceAtMost(30_000))
                             backoffMs = (backoffMs * 2).coerceAtMost(30_000)
                             continue
                         }
+                        misses = 0
                         offline.remove(endpoint.displayName)
                         backoffMs = 1_000L
                         lastVersion = screen.version
@@ -198,6 +203,7 @@ object FleetFeed {
             } catch (e: ApiError) {
                 currentCoroutineContext().ensureActive()
                 if (gen != lastGeneration) return
+                misses++
                 offline += if (e.status == 401) "${endpoint.displayName} (re-pair)" else endpoint.displayName
                 if (ordered.size > 1) {
                     idx = (idx + 1) % ordered.size
@@ -217,13 +223,18 @@ object FleetFeed {
                 currentCoroutineContext().ensureActive()
                 if (gen != lastGeneration) return
                 offline += endpoint.displayName
+                misses++
                 if (ordered.size > 1) {
                     idx = (idx + 1) % ordered.size
                     lastVersion = null
                     lastEtag = null
                     _updates.value = _updates.value.copy(
                         offlinePeers = offline.toList(),
-                        problem = if (_updates.value.screen == null) "Trying next hub…" else null,
+                        problem = when {
+                            misses >= ordered.size -> "No paired hub is up."
+                            _updates.value.screen == null -> "Trying next hub…"
+                            else -> null
+                        },
                     )
                     backoffDelay(gen, backoffMs.coerceAtMost(10_000))
                 } else {
