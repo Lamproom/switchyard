@@ -31,25 +31,16 @@ const MISSES_FORGIVEN: u8 = 1;
 const STOP_GRACE: Duration = Duration::from_secs(90);
 
 /// Where an exec came from, worked out off the event loop: its repository,
-/// that repository's `[remote]` table, and HEAD resolved in-process.
+/// and that repository's `[remote]` table.
 pub struct ExecFrom {
     pub repo: String,
     pub root: Option<PathBuf>,
     pub remote: Result<Option<Remote>, String>,
-    pub head: Option<GitRef>,
 }
 
 impl ExecFrom {
     pub fn of(dir: &Path, skip_remote: bool) -> ExecFrom {
-        let fast = sys::git_root_dirs_fast(dir);
-        let (root, head) = match &fast {
-            Some((r, g, c)) => (Some(r.clone()), sys::git_head_from_dirs(g, c)),
-            None => {
-                let r = sys::git_root(dir);
-                let h = r.as_deref().and_then(|_| sys::git_head_fast(dir));
-                (r, h)
-            }
-        };
+        let root = sys::git_root_dirs_fast(dir).map(|(r, _, _)| r).or_else(|| sys::git_root(dir));
         let repo = match &root {
             Some(r) => sys::repo_name(r),
             None => dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "root".into()),
@@ -62,7 +53,7 @@ impl ExecFrom {
                 None => Ok(None),
             }
         };
-        ExecFrom { repo, root, remote, head }
+        ExecFrom { repo, root, remote }
     }
 }
 

@@ -380,9 +380,9 @@ struct Pending {
     place: Option<String>,
     /// Places it went to that could not be reached, and why.
     tried: Vec<String>,
-    /// Resolved commit from `ExecFrom::of` (`Some(None)` means not a git repo).
+    /// An exec from outside any repository: there is no commit to look for.
     #[serde(skip)]
-    exec_head: Option<Option<GitRef>>,
+    no_repo: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2743,10 +2743,9 @@ impl Daemon {
         // For any task without a target, read `.git/HEAD` in-process before
         // falling back to spawning a `git` thread.
         if !exact {
-            let resolved = p.exec_head.or_else(|| sys::git_head_fast(&def.dir).map(Some));
-            if let Some(git) = resolved {
-                let git = git.map(|g| GitRef { dirty: known, ..g });
-                self.begin_inner(run, git);
+            let head = sys::git_head_fast(&def.dir);
+            if head.is_some() || p.no_repo {
+                self.begin_inner(run, head.map(|g| GitRef { dirty: known, ..g }));
                 return;
             }
         }
@@ -3071,7 +3070,7 @@ impl Daemon {
                 ));
             }
         }
-        let exec_head = if from.root.is_none() { Some(None) } else { from.head.map(Some) };
+        let no_repo = from.root.is_none();
         let repo = from.repo;
         let taken = |id: &str| self.def(id).is_some() || self.rt.get(id).is_some_and(|r| r.phase.active());
         let copy = (1..).find(|n| !taken(&manifest::exec_id(&argv, &repo, *n))).unwrap_or(1);
@@ -3081,7 +3080,7 @@ impl Daemon {
         let id = def.id.clone();
         self.push_task(def);
         self.rt.insert(id.clone(), TaskRt { since: now(), ..Default::default() });
-        let r = self.request_run(&id, Pending { run: Some(run), followed, exec_head, ..Default::default() });
+        let r = self.request_run(&id, Pending { run: Some(run), followed, no_repo, ..Default::default() });
         // A start that failed at once (no such directory, no unit) leaves nothing running.
         self.drop_exec(&id);
         Reply { task: Some(id), run: Some(run), ..r }
