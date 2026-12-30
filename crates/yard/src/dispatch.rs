@@ -553,8 +553,12 @@ fn follow(
         };
         let Some(p) = a.served else {
             let e = a.error.unwrap_or_default();
-            let _ = writeln!(log, "switchyard: the run is gone from {} ({e})", r.place);
-            return Err(Stop::Code(1));
+            if asked_stop {
+                return Err(Stop::Stopped);
+            }
+            // Its Switchyard lost it (a restart that wiped its folders): not
+            // the command's own failure, and not to be run again unasked.
+            return Err(Stop::Lost(format!("the run is gone from there ({e})")));
         };
         let bytes = unb64(&p.log).unwrap_or_default();
         state.offset = p.offset;
@@ -628,6 +632,11 @@ fn follow(
             if end.code < 0 {
                 // It never ran there: the next lane may have it.
                 return Err(Stop::Held(end.message.unwrap_or_else(|| "could not start it".into())));
+            }
+            // Asked back, and the link went before it could say so: it never
+            // ran there, or it would have a log.
+            if end.stopped && asked_back && !asked_stop && state.offset == 0 {
+                return Err(Stop::Held(format!("{HELD}, full by its own count")));
             }
             // Stopped there, by nobody here: this run ends the same way, not
             // as a pass or a failure of its command. Without a daemon to tell,
