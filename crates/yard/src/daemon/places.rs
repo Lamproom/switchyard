@@ -705,18 +705,22 @@ impl Daemon {
 
     /// A run's cores and memory on its place, as last read: here for the
     /// served lane, from the peer's own view for a place.
-    pub(super) fn place_usage(&self, place: &str, run: u64) -> (Option<f32>, Option<u64>) {
+    pub(super) fn place_usage(&self, place: &str, run: u64) -> PlaceUsage {
         if place == SERVED {
             return match self.pstate.get(place).and_then(|s| s.usage.get(&run)) {
-                Some((cpu, mem)) => (Some(*cpu), Some(*mem)),
-                None => (None, None),
+                // A container still starting shows "0B".
+                Some((cpu, mem)) => PlaceUsage { cpu: Some(*cpu), mem: Some(*mem), peak: (*mem > 0).then_some(*mem) },
+                None => PlaceUsage::default(),
             };
         }
-        let Some(v) = self.places.iter().find(|p| p.name == place).and_then(|p| self.peer_serve(p)) else { return (None, None) };
-        let Some(task) = v.from.iter().find(|(_, f)| f.owner == self.owner && f.run == run).map(|(t, _)| t) else {
-            return (None, None);
+        let Some(v) = self.places.iter().find(|p| p.name == place).and_then(|p| self.peer_serve(p)) else {
+            return PlaceUsage::default();
         };
-        (v.job_cores.get(task).copied(), v.job_mem.get(task).map(|m| m.used))
+        let Some(task) = v.from.iter().find(|(_, f)| f.owner == self.owner && f.run == run).map(|(t, _)| t) else {
+            return PlaceUsage::default();
+        };
+        let (mem, peak) = v.job_mem.get(task).map(measured).unwrap_or_default();
+        PlaceUsage { cpu: v.job_cores.get(task).copied(), mem, peak }
     }
 
     pub(super) fn place_views(&self) -> Vec<PlaceView> {
@@ -929,9 +933,37 @@ fn lacks(v: &PlaceView, remote: &Remote) -> Option<String> {
     (remote.gpu && v.gpu.is_none()).then(|| "no gpu".to_string())
 }
 
+/// What a run on a place uses, as far as the place has measured it.
+#[derive(Debug, Default)]
+pub(super) struct PlaceUsage {
+    pub cpu: Option<f32>,
+    pub mem: Option<u64>,
+    /// The most it has used: the place sees every sample, this machine only
+    /// the ones a summary carried.
+    pub peak: Option<u64>,
+}
+
+/// A job's use and peak as its place tells them. It writes 0 for a job it has
+/// not measured yet, which is no reading: taken for one, a `cargo test` that
+/// ended between two samples was on record as needing no memory at all.
+fn measured(m: &JobMem) -> (Option<u64>, Option<u64>) {
+    let peak = m.used.max(m.peak);
+    if peak == 0 {
+        return (None, None);
+    }
+    (Some(m.used), Some(peak))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_its_place_has_not_measured_has_no_reading() {
+        assert_eq!(measured(&JobMem { asked: 9, used: 0, peak: 0 }), (None, None));
+        assert_eq!(measured(&JobMem { asked: 9, used: 2, peak: 5 }), (Some(2), Some(5)));
+        assert_eq!(measured(&JobMem { asked: 9, used: 3, peak: 0 }), (Some(3), Some(3)));
+    }
 
     #[test]
     fn a_place_down_again_within_a_minute_is_one_stretch() {

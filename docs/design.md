@@ -263,7 +263,10 @@ a place, not as its whole cap: of 700 such jobs in four days of 2026-12, nine
 in ten stayed under 2.6 GB, and they waited 45 hours between them for 16 GB
 each. Its cap stays the default. A clean build that ends within 5 seconds may
 be over before it was measured; it goes on record as one core and 256 MB, so
-it has a record next time.
+it has a record next time. On a place, whose Docker is asked every 5 seconds,
+a command between 5 and 15 seconds that was not measured goes on record as
+one core and 1 GB. A place says 0 for a job it has not measured, which is
+never taken for a reading.
 
 Heavy builds are FIFO with one exception, the quick lane: a job whose
 usual run (the median of its last clean ones, or for an unseen `yard exec`

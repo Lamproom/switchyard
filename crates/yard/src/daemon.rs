@@ -61,6 +61,12 @@ const SETTLE_SECS: f64 = 120.0;
 const BRIEF_SECS: f64 = 5.0;
 const BRIEF_CORES: f32 = 1.0;
 const BRIEF_MEM: u64 = 256 << 20;
+/// The same for a command on a place, whose Docker is asked every 5 seconds
+/// and whose answer comes with the next summary: 439 of 477 clean commands
+/// under 10 seconds ended unmeasured there (2026-12). Longer than a brief one
+/// here, so it goes on record at more.
+const BRIEF_PLACE_SECS: f64 = 15.0;
+const BRIEF_PLACE_MEM: u64 = 1 << 30;
 /// What the line counts an exec at that was never seen before, whose cap is
 /// the default. Of 700 such jobs in four days of 2026-12 half stayed under
 /// 0.7 GB and nine in ten under 2.6 GB, and they waited 45 hours for 16 GB
@@ -901,6 +907,22 @@ fn expected_mem(cap: u64, seen: u64, known: Option<u64>, settled: bool) -> u64 {
         None if settled && seen > 0 => headroom(seen),
         None => cap,
     }
+}
+
+/// The memory a clean build of `secs` that nobody measured goes on record at:
+/// none when it ran long enough that somebody should have.
+fn brief_mem(secs: f64, placed: bool) -> Option<u64> {
+    match secs {
+        s if s < BRIEF_SECS => Some(BRIEF_MEM),
+        s if placed && s < BRIEF_PLACE_SECS => Some(BRIEF_PLACE_MEM),
+        _ => None,
+    }
+}
+
+/// How long the command of a run on a place took, without getting its tree
+/// and image there and its output back.
+fn command_secs(steps: &[StepTime]) -> f64 {
+    steps.iter().filter(|s| !matches!(s.name.as_str(), "sync" | "image" | "output")).map(|s| s.secs).sum()
 }
 
 /// A finished run as the main line saw it: a task that launches something
@@ -3064,10 +3086,14 @@ impl Daemon {
             let r = self.rt(&def.id);
             let sampled = (!r.cpu_hist.is_empty()).then(|| r.cpu_hist.iter().sum::<f32>() / r.cpu_hist.len() as f32);
             let (busiest, peak) = r.meta.as_ref().map(|m| (m.busiest, m.peak)).unwrap_or_default();
-            if let Some(b) = busiest.or(sampled).or((secs < BRIEF_SECS).then_some(BRIEF_CORES)) {
+            let brief = match (&rec.place, &r.meta) {
+                (Some(_), Some(m)) => brief_mem(command_secs(&m.steps), true),
+                _ => brief_mem(secs, false),
+            };
+            if let Some(b) = busiest.or(sampled).or(brief.map(|_| BRIEF_CORES)) {
                 self.history.record_cpu(def.stats_id(), b);
             }
-            if let Some(p) = peak.or((secs < BRIEF_SECS).then_some(BRIEF_MEM)) {
+            if let Some(p) = peak.or(brief) {
                 self.history.record_mem(def.stats_id(), p);
             }
             if rec.run_cmd.is_some() {
@@ -4293,11 +4319,13 @@ impl Daemon {
         let log_len =
             if building && rec.heavy { self.def(&task).and_then(|d| std::fs::metadata(&d.log).ok()).map(|m| m.len()) } else { None };
         let mut usage = self.sup.poll(&handle);
+        let mut peak = usage.mem;
         if let Some(p) = &place {
             // What the runner uses here is nothing; the container's is the load.
-            let (cpu, mem) = self.place_usage(p, id);
-            usage.cpu = cpu.map(|c| c * 100.0);
-            usage.mem = mem;
+            let u = self.place_usage(p, id);
+            usage.cpu = u.cpu.map(|c| c * 100.0);
+            usage.mem = u.mem;
+            peak = u.peak;
         }
         if usage.alive {
             if let Some(rec) = self.runs.get_mut(&id) {
@@ -4306,8 +4334,8 @@ impl Daemon {
             let mut mark_runs_dirty = false;
             let r = self.rt(&task);
             r.mem = usage.mem;
-            if let (Some(m), Some(mem)) = (r.meta.as_mut(), usage.mem) {
-                let next_peak = m.peak.unwrap_or(0).max(mem);
+            if let (Some(m), Some(peak)) = (r.meta.as_mut(), peak) {
+                let next_peak = m.peak.unwrap_or(0).max(peak);
                 if m.peak != Some(next_peak) {
                     m.peak = Some(next_peak);
                     mark_runs_dirty = true;
@@ -5636,6 +5664,17 @@ mod tests {
         assert_eq!(expected_mem(16 * G, 0, Some(3 * G), false), 3 * G + 3 * G / 2);
         assert_eq!(expected_mem(16 * G, 5 * G, Some(3 * G), false), 5 * G + 5 * G / 2);
         assert_eq!(expected_mem(16 * G, 12 * G, Some(3 * G), true), 16 * G, "never past the cap");
+    }
+
+    #[test]
+    fn a_short_run_nobody_measured_goes_on_record_with_a_guess() {
+        let step = |name: &str, secs| StepTime { name: name.into(), secs, attempts: 1 };
+        let steps = [step("sync", 40.0), step("image", 90.0), step("cargo test", 8.0), step("output", 3.0)];
+        assert_eq!(command_secs(&steps), 8.0);
+        assert_eq!(brief_mem(8.0, true), Some(BRIEF_PLACE_MEM));
+        assert_eq!(brief_mem(8.0, false), None, "sampled every second here");
+        assert_eq!(brief_mem(2.0, false), Some(BRIEF_MEM));
+        assert_eq!(brief_mem(60.0, true), None);
     }
 
     #[test]

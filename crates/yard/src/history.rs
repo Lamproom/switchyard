@@ -306,8 +306,13 @@ impl History {
     /// could not: that one is kept, since the next save takes its place.
     pub fn load(path: &Path) -> (History, Option<BadState>) {
         let why = match std::fs::read_to_string(path) {
-            Ok(t) => match serde_json::from_str(&t) {
-                Ok(h) => return (h, earlier(path)),
+            Ok(t) => match serde_json::from_str::<History>(&t) {
+                Ok(mut h) => {
+                    // Up to 0.17.1 a run its place had not measured was kept
+                    // as one that used no memory.
+                    h.tasks.values_mut().for_each(|t| t.mems.retain(|m| *m > 0));
+                    return (h, earlier(path));
+                }
                 Err(e) => e.to_string(),
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (History::default(), earlier(path)),
