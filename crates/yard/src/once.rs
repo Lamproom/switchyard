@@ -97,6 +97,18 @@ fn unique_tmp_index() -> PathBuf {
     std::env::temp_dir().join(format!("yard-once-{}-{}.index", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)))
 }
 
+/// Copies git's index with its time. Git reads a file again when it is no
+/// older than the index, which is how it sees an edit of the same size made in
+/// the second of the last `git add` or commit; a copy with a time of its own
+/// is newer than that edit and hides it.
+fn copy_index(from: &Path, to: &Path) -> std::io::Result<()> {
+    // Read before the copy: if git replaces the index in between, a time that
+    // is too old only makes it read more files.
+    let at = std::fs::metadata(from)?.modified()?;
+    std::fs::copy(from, to)?;
+    std::fs::OpenOptions::new().write(true).open(to)?.set_modified(at)
+}
+
 /// Whether a line of `git status --porcelain=v2` is a submodule with changes
 /// of its own: the tree holds only its commit, so it cannot tell them apart.
 fn dirty_submodule(line: &str) -> bool {
@@ -119,7 +131,7 @@ pub fn tree(dir: &Path) -> Option<String> {
     let tmp_lock = PathBuf::from(format!("{}.lock", tmp.display()));
     // Starting from a copy of the real index keeps git's stat cache without
     // touching or locking the real index. A repository with no commits yet has none.
-    if std::fs::copy(&index, &tmp).is_err() {
+    if copy_index(&index, &tmp).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     // Run `git status` (no optional locks) alongside `git add -A` on the temp
@@ -234,17 +246,45 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "two\n").unwrap();
         let unstaged = tree(&dir).unwrap();
         assert_ne!(unstaged, clean, "unstaged edit must not return HEAD tree");
-        let tmp_idx = std::env::temp_dir().join(format!("yard-once-verify-{}.idx", std::process::id()));
-        std::fs::copy(dir.join(".git").join("index"), &tmp_idx).unwrap();
-        git(&dir, Some(&tmp_idx), &["add", "-A"]).unwrap();
-        let expected_unstaged = git(&dir, Some(&tmp_idx), &["write-tree"]).unwrap();
-        let _ = std::fs::remove_file(&tmp_idx);
-        assert_eq!(unstaged, expected_unstaged);
 
         run(&["add", "a.txt"]);
         let staged = tree(&dir).unwrap();
-        assert_eq!(staged, expected_unstaged);
+        assert_eq!(staged, unstaged);
         assert_eq!(staged, git(&dir, None, &["write-tree"]).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edit_in_the_second_of_the_commit_is_seen() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("yard-once-racy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let s = Command::new("git").arg("-C").arg(&dir).args(args).status().unwrap();
+            assert!(s.success(), "git {args:?} failed");
+        };
+        // The file, the index and the edit all carry one second, long past.
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let at_then = |p: &Path| std::fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(then).unwrap();
+        let file = dir.join("a.txt");
+        run(&["init", "-q"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "core.trustctime", "false"]);
+        std::fs::write(&file, "0.17.1\n").unwrap();
+        at_then(&file);
+        run(&["add", "a.txt"]);
+        run(&["commit", "-q", "-m", "init"]);
+        at_then(&dir.join(".git").join("index"));
+        let clean = tree(&dir).unwrap();
+
+        std::fs::write(&file, "0.17.2\n").unwrap();
+        at_then(&file);
+        assert_ne!(tree(&dir).unwrap(), clean);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
