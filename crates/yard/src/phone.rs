@@ -1192,7 +1192,10 @@ fn log_route(server: &Server, raw_id: &str, query: &str, want_gz: bool) -> (u16,
         };
         return (200, maybe_gz_owned(serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into()), want_gz), None);
     }
-    let (phase, err_text) = server.task_meta(&id);
+    let (phase, err_text) = match run.and_then(|r| history_record(&id, Some(r))) {
+        Some(rec) => record_meta(rec),
+        None => server.task_meta(&id),
+    };
     match protocol::request(&Request::Log { id: id.clone(), run, from }) {
         Ok(r) if r.ok => {
             let chunk = r.log.unwrap_or_default();
@@ -1203,13 +1206,13 @@ fn log_route(server: &Server, raw_id: &str, query: &str, want_gz: bool) -> (u16,
             let msg = r.error.unwrap_or_else(|| "Log unavailable.".into());
             // Ephemeral or removed tasks (including peer execs) fall back to their latest History copy.
             if run.is_none() && msg.contains("no task named") {
-                if let Some(rec) = latest_history_record(&id) {
+                if let Some(rec) = history_record(&id, None) {
                     if let Ok(hr) = protocol::request(&Request::Log { id: id.clone(), run: Some(rec.run), from }) {
                         if hr.ok {
                             let chunk = hr.log.unwrap_or_default();
-                            let hphase = phase_of_outcome(rec.outcome);
-                            let herr = rec.error.map(|e| e.text).or(rec.message);
-                            let reply = wire::build_log_reply(&id, Some(rec.run), chunk, hphase, herr.as_deref());
+                            let run = rec.run;
+                            let (hphase, herr) = record_meta(rec);
+                            let reply = wire::build_log_reply(&id, Some(run), chunk, hphase, herr.as_deref());
                             return (200, maybe_gz_owned(serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into()), want_gz), None);
                         }
                     }
@@ -1230,8 +1233,17 @@ fn phase_of_outcome(outcome: yard_core::model::Outcome) -> Phase {
     }
 }
 
-fn latest_history_record(id: &str) -> Option<yard_core::history::RunRecord> {
-    let r = protocol::request(&Request::History { id: Some(id.to_string()), limit: Some(1) }).ok()?;
+/// A finished run's own phase and error, whatever its task does now.
+fn record_meta(rec: yard_core::history::RunRecord) -> (Phase, Option<String>) {
+    let phase = phase_of_outcome(rec.outcome);
+    let why = if phase == Phase::Failed { rec.error.map(|e| e.text).or(rec.message) } else { None };
+    (phase, why)
+}
+
+/// The History record of a task's run, or of its latest one.
+fn history_record(id: &str, run: Option<u64>) -> Option<yard_core::history::RunRecord> {
+    let limit = if run.is_some() { MAX_HISTORY_LIMIT } else { 1 };
+    let r = protocol::request(&Request::History { id: Some(id.to_string()), limit: Some(limit) }).ok()?;
     if !r.ok {
         return None;
     }
