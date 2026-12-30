@@ -689,9 +689,11 @@ fn link(cfg: &PeerConfig, gen: u64, tx: &Sender<Msg>, slot: &Arc<Mutex<Option<Ch
             }
             continue;
         }
-        let Ok(reply) = serde_json::from_str::<Reply>(line) else { continue };
-        // Someone here asked for this one (a log): it is theirs.
+        // Someone here asked for this one (a log): it is theirs, readable or
+        // not, or every answer after it would go to the wrong one.
         let waiter = wire.lock().ok().and_then(|mut w| w.waiting.pop_front()).flatten();
+        let reply = serde_json::from_str::<Reply>(line)
+            .unwrap_or_else(|e| Reply::err(format!("{} answered something this yard cannot read ({e})", cfg.name)));
         if let Some(w) = waiter {
             let _ = w.send(reply);
             continue;
