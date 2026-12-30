@@ -200,7 +200,8 @@ pub mod systemd {
             // clears that one.
             c.args(sys::scope_args()).arg("--quiet");
             c.arg(format!("--unit={}", s.name));
-            c.arg(format!("--description={}", s.description));
+            // systemd refuses a description with a newline or an escape in it.
+            c.arg(format!("--description={}", s.description.replace(char::is_control, " ")));
             c.arg(format!("--working-directory={}", s.dir.display()));
             c.args(["-p", "KillMode=control-group", "-p", &format!("TimeoutStopSec={STOP_SECS}")]);
             // An out-of-memory kill takes the compiler or the test, not the

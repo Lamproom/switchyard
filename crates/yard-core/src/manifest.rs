@@ -540,6 +540,9 @@ pub fn span_text(secs: f64) -> String {
     }
 }
 
+/// The most of one argument an exec's name shows.
+const NAME_WORD: usize = 60;
+
 /// Arguments that only say "run the next one": the next one names the command.
 const RUN_WORDS: [&str; 7] = ["run", "run-script", "exec", "dlx", "x", "compose", "tool"];
 
@@ -547,7 +550,13 @@ const RUN_WORDS: [&str; 7] = ["run", "run-script", "exec", "dlx", "x", "compose"
 /// that isn't a flag ("make test", "cargo build", "godot run_tests.gd"), or
 /// three when the second only leads to it ("npm run lint"). A shell's script (`sh -c`, `cmd /C`) is named by its own first words.
 pub fn exec_name(argv: &[String]) -> String {
-    let base = |s: &str| s.rsplit(['/', '\\']).next().unwrap_or(s).trim_end_matches([';', '&', '|']).to_string();
+    // A script passed whole (`python3 -c "..."`) is named by its first line:
+    // the name is one line of a board, and part of a unit's description.
+    let base = |s: &str| {
+        let line = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+        let line = line.rsplit(['/', '\\']).next().unwrap_or(line).trim_end_matches([';', '&', '|']);
+        line.chars().filter(|c| !c.is_control()).take(NAME_WORD).collect::<String>()
+    };
     let Some(prog) = argv.first() else { return "command".into() };
     let flag: &[&str] = match base(prog).to_lowercase().trim_end_matches(".exe") {
         "sh" | "bash" | "zsh" | "dash" => &["-c"],
@@ -1350,6 +1359,11 @@ mod tests {
         assert_eq!(exec_name(&v(&["cmd", "/C", "echo hi& exit /b 3"])), "echo hi");
         assert_eq!(exec_name(&v(&["C:\\Windows\\System32\\cmd.exe", "/c", "npm test"])), "npm test");
         assert_eq!(exec_name(&v(&["pwsh", "-NoProfile", "-Command", "make deploy"])), "make deploy");
+        // One whose argument was a script, newline and all, never started
+        // (2026-12: systemd refuses it in the unit's description).
+        assert_eq!(exec_name(&v(&["bash", "Cargo.toml\n"])), "bash Cargo.toml");
+        assert_eq!(exec_name(&v(&["python3", "\n\timport os\nprint(1)"])), "python3 import os");
+        assert_eq!(exec_name(&v(&["perl", &"é".repeat(500)])).chars().count(), 5 + 60);
         let exec = |dir: &str, copy: u32, run: u64| {
             let x =
                 Exec { dir: dir.into(), argv: v(&["make", "test"]), repo: "Kepler452b".into(), copy, run, mem: None, env: BTreeMap::new() };
