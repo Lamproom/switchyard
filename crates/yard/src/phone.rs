@@ -744,16 +744,10 @@ impl Server {
         .to_string()
     }
 
-    fn task_meta(&self, id: &str) -> (Phase, Option<String>) {
+    fn task_meta(&self, id: &str) -> Option<(Phase, Option<String>)> {
         let cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
         let task = cur.snap.tasks.iter().find(|t| t.id == id).or_else(|| cur.snap.peers.iter().flat_map(|p| &p.tasks).find(|t| t.id == id));
-        match task {
-            Some(t) => {
-                let err = t.error.as_ref().map(|e| e.text.clone()).or_else(|| yard_core::status::failure(t));
-                (t.phase, err)
-            }
-            None => (Phase::Idle, None),
-        }
+        task.map(|t| (t.phase, t.error.as_ref().map(|e| e.text.clone()).or_else(|| yard_core::status::failure(t))))
     }
 }
 
@@ -1191,10 +1185,9 @@ fn log_route(server: &Server, raw_id: &str, query: &str, want_gz: bool) -> (u16,
         };
         return (200, maybe_gz_owned(serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into()), want_gz), None);
     }
-    let (phase, err_text) = match run.and_then(|r| history_record(&id, Some(r))) {
-        Some(rec) => record_meta(rec),
-        None => server.task_meta(&id),
-    };
+    // One that is no task any more, as an exec that ended: as its last run did.
+    let task = run.is_none().then(|| server.task_meta(&id)).flatten();
+    let (phase, err_text) = task.or_else(|| history_record(&id, run).map(record_meta)).unwrap_or((Phase::Idle, None));
     match protocol::request(&Request::Log { id: id.clone(), run, from }) {
         Ok(r) if r.ok => {
             let chunk = r.log.unwrap_or_default();
@@ -1203,20 +1196,6 @@ fn log_route(server: &Server, raw_id: &str, query: &str, want_gz: bool) -> (u16,
         }
         Ok(r) => {
             let msg = r.error.unwrap_or_else(|| "Log unavailable.".into());
-            // Ephemeral or removed tasks (including peer execs) fall back to their latest History copy.
-            if run.is_none() && msg.contains("no task named") {
-                if let Some(rec) = history_record(&id, None) {
-                    if let Ok(hr) = protocol::request(&Request::Log { id: id.clone(), run: Some(rec.run), from }) {
-                        if hr.ok {
-                            let chunk = hr.log.unwrap_or_default();
-                            let run = rec.run;
-                            let (hphase, herr) = record_meta(rec);
-                            let reply = wire::build_log_reply(&id, Some(run), chunk, hphase, herr.as_deref());
-                            return (200, maybe_gz_owned(serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into()), want_gz), None);
-                        }
-                    }
-                }
-            }
             let code = if msg.contains("no task named") { 404 } else { 503 };
             err_json(code, &msg)
         }

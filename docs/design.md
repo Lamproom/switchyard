@@ -2189,8 +2189,10 @@ means the log started over (a new run) or was cut, and its text is all
 there is now. `head` names the run the log is of (a hash of its first line,
 0 while unknown): when it changes, the log is another run's that is already
 past `end`, to be read anew. A task with no log yet answers an empty `log`
-and a `message`. It is how a board reads a log that is on another machine, and
-the one log request a read-only link passes on.
+and a `message`. An exec is no task any more once it has ended: its last run's
+copy answers, so who follows it still reads its end. It is how a board reads a
+log that is on another machine, and the one log request a read-only link passes
+on.
 
 `exec` takes `"on":"<place>"` (or `"here"`) for `--on` and `--here`. A run on
 a place says where it went in its `queued` and `building` messages ("frost

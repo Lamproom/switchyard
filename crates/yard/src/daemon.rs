@@ -1754,22 +1754,31 @@ impl Daemon {
                 return;
             }
             Request::Log { id, run, from } => {
-                let live = self.log_path(&id);
-                if live.is_none() && run.is_none() {
-                    write_reply(&mut stream, Reply::err(format!("no task named \"{id}\"")));
-                    return;
-                }
+                let (live, logs) = (self.log_path(&id), self.cfg.log_dir());
                 self.workers.spawn(move || {
                     // A past run's own copy, when its record is this task's.
-                    let path = match run {
-                        Some(run) => match crate::runlog::find(run).filter(|r| r.task == id) {
-                            Some(r) => r.log.map(PathBuf::from),
-                            None => {
-                                write_reply(&mut stream, Reply::err(format!("{id} has no run {run} in History")));
-                                return;
-                            }
-                        },
-                        None => live,
+                    // An exec is no task any more once it has ended, and who
+                    // follows it has yet to read its end: its last run's.
+                    let past = |r: Option<RunRecord>, none: String| r.map(|r| r.log.map(PathBuf::from)).ok_or(none);
+                    let path = match (run, live) {
+                        (None, Some(live)) => Ok(Some(live)),
+                        (None, None) => {
+                            let last = crate::runlog::read(Some(&id), 1).pop();
+                            // The log itself while it is there: a long one's
+                            // copy has lost its start, and reads as another.
+                            let own = last.as_ref().map(|r| manifest::exec_log(&logs, &id, r.run)).filter(|p| p.is_file());
+                            own.map(|p| Ok(Some(p))).unwrap_or_else(|| past(last, format!("no task named \"{id}\"")))
+                        }
+                        (Some(run), _) => {
+                            past(crate::runlog::find(run).filter(|r| r.task == id), format!("{id} has no run {run} in History"))
+                        }
+                    };
+                    let path = match path {
+                        Ok(p) => p,
+                        Err(why) => {
+                            write_reply(&mut stream, Reply::err(why));
+                            return;
+                        }
                     };
                     let reply = match path.and_then(|p| yard_core::logtail::chunk(&p, from)) {
                         Some(c) => Reply { ok: true, log: Some(c), ..Default::default() },
