@@ -31,7 +31,8 @@ pub enum Msg {
     History(yard_core::protocol::HistoryData),
     Inspection(yard_core::inspect::InspectionData),
     /// A piece of a log on another machine, for the task it was asked for.
-    Log(String, Result<yard_core::logtail::LogChunk, String>),
+    /// For the log opened as this many-th (`LogState::open`).
+    Log(u64, Result<yard_core::logtail::LogChunk, String>),
 }
 
 #[derive(Clone, PartialEq)]
@@ -110,6 +111,9 @@ impl MenuState {
 }
 
 struct LogState {
+    /// Which opening of a log this is: a read asked for by an earlier one
+    /// says nothing about it.
+    open: u64,
     tail: LogTail,
     follow: bool,
     scroll_to: Option<usize>,
@@ -145,6 +149,8 @@ pub struct App {
     picked: Option<Vec<String>>,
     filter: String,
     focus_filter: bool,
+    /// How many logs were opened.
+    logs_opened: u64,
     /// The selected tile's task.
     selected: Option<String>,
     /// Scroll the selected tile or row into view.
@@ -383,6 +389,7 @@ impl App {
             picked: None,
             filter: String::new(),
             focus_filter: false,
+            logs_opened: 0,
             selected: None,
             reveal: false,
             cols: 4,
@@ -681,11 +688,11 @@ impl App {
             }
             Msg::History(d) => self.hist.set(d),
             Msg::Inspection(d) => self.insp.set(d),
-            Msg::Log(id, got) => {
-                let open = self.mode == Mode::Log(id);
-                let Some(l) = self.log.as_mut() else { return };
+            Msg::Log(open, got) => {
+                let shown = matches!(self.mode, Mode::Log(_));
+                let Some(l) = self.log.as_mut().filter(|l| l.open == open) else { return };
                 l.fetching = false;
-                if !open {
+                if !shown {
                     return;
                 }
                 let change = match got {
@@ -977,7 +984,9 @@ impl App {
         };
         tail.set_error(v.error.as_ref().map(|e| e.text.as_str()));
         let scroll_to = Some(tail.error().unwrap_or(tail.lines().len().saturating_sub(1)));
+        self.logs_opened += 1;
         self.log = Some(LogState {
+            open: self.logs_opened,
             tail,
             follow: matches!(v.phase, Phase::Building | Phase::Running),
             scroll_to,
@@ -1014,14 +1023,14 @@ impl App {
             }
             l.polled = Instant::now();
             l.fetching = true;
-            let (tx, ctx, from) = (self.tx.clone(), self.ctx.clone(), l.tail.next_from());
+            let (tx, ctx, from, open) = (self.tx.clone(), self.ctx.clone(), l.tail.next_from(), l.open);
             std::thread::spawn(move || {
-                let got = match yard_core::protocol::request(&Request::Log { id: id.clone(), run: None, from }) {
+                let got = match yard_core::protocol::request(&Request::Log { id, run: None, from }) {
                     Ok(Reply { ok: true, log: Some(c), .. }) => Ok(c),
                     Ok(r) => Err(r.error.unwrap_or_else(|| "no log came back".into())),
                     Err(e) => Err(format!("{e:#}")),
                 };
-                let _ = tx.send(Msg::Log(id, got));
+                let _ = tx.send(Msg::Log(open, got));
                 ctx.request_repaint();
             });
             return;

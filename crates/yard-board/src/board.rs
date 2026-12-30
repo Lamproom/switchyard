@@ -38,7 +38,8 @@ pub enum Msg {
     History(yard_core::protocol::HistoryData),
     Inspection(yard_core::inspect::InspectionData),
     /// A piece of a log on another machine, for the task it was asked for.
-    Log(String, Result<yard_core::logtail::LogChunk, String>),
+    /// For the log opened as this many-th (`log_open`).
+    Log(u64, Result<yard_core::logtail::LogChunk, String>),
 }
 
 thread_local! {
@@ -158,6 +159,9 @@ pub struct Board {
     /// A read of a log on another machine is under way, and when the last
     /// one began.
     log_fetch: Cell<(bool, Option<Instant>)>,
+    /// Counts the logs opened: a read asked for by one closed since says
+    /// nothing about the one that is open.
+    log_open: Cell<u64>,
     shelf_list: gtk::ListBox,
     shelf_scroller: gtk::ScrolledWindow,
     history: Rc<crate::historyview::HistoryView>,
@@ -385,6 +389,7 @@ impl Board {
             empty,
             log,
             log_fetch: Cell::new((false, None)),
+            log_open: Cell::new(0),
             shelf_list,
             shelf_scroller,
             history,
@@ -667,10 +672,12 @@ impl Board {
                 self.history.set_data(d);
             }
             Msg::Inspection(d) => self.inspect.set_data(d),
-            Msg::Log(id, got) => {
-                self.log_fetch.set((false, self.log_fetch.get().1));
-                if *self.mode.borrow() == Mode::Log(id) {
-                    self.log.feed(got);
+            Msg::Log(open, got) => {
+                if open == self.log_open.get() {
+                    self.log_fetch.set((false, self.log_fetch.get().1));
+                    if matches!(*self.mode.borrow(), Mode::Log(_)) {
+                        self.log.feed(got);
+                    }
                 }
             }
             Msg::Shelf(d) => {
@@ -1133,14 +1140,14 @@ impl Board {
             return;
         }
         self.log_fetch.set((true, Some(Instant::now())));
-        let (tx, id) = (self.tx.clone(), id.to_string());
+        let (tx, id, open) = (self.tx.clone(), id.to_string(), self.log_open.get());
         std::thread::spawn(move || {
-            let got = match yard_core::protocol::request(&Request::Log { id: id.clone(), run: None, from }) {
+            let got = match yard_core::protocol::request(&Request::Log { id, run: None, from }) {
                 Ok(Reply { ok: true, log: Some(c), .. }) => Ok(c),
                 Ok(r) => Err(r.error.unwrap_or_else(|| "no log came back".into())),
                 Err(e) => Err(format!("{e:#}")),
             };
-            let _ = tx.send_blocking(Msg::Log(id, got));
+            let _ = tx.send_blocking(Msg::Log(open, got));
         });
     }
 
@@ -1955,6 +1962,7 @@ impl Board {
         self.log_guard.set(Guard::default());
         self.log.load(&v);
         self.log_fetch.set((false, None));
+        self.log_open.set(self.log_open.get() + 1);
         match &*self.mode.borrow() {
             Mode::Overview => self.log_from_overview.set(true),
             Mode::Log(_) => {}
