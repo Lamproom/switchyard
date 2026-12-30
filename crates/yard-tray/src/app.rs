@@ -1015,6 +1015,10 @@ impl App {
         let Mode::Log(id) = self.mode.clone() else { return };
         let connected = self.connected;
         let Some(l) = self.log.as_mut() else { return };
+        // A run can fail while its log is open.
+        if let Some(v) = self.snap.as_ref().and_then(|s| s.tasks.iter().find(|t| t.id == id)) {
+            l.tail.set_error(v.error.as_ref().map(|e| e.text.as_str()));
+        }
         if l.tail.is_remote() {
             // A log on another machine, read through the daemon here, once a
             // second at most and one read at a time.
