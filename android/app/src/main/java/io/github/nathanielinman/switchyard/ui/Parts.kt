@@ -68,7 +68,7 @@ fun Dot(color: Color, size: Dp = 8.dp, modifier: Modifier = Modifier) {
 fun SignalLamp(state: String) {
     val c = LocalColors.current
     val redOn = state == "failed" || state == "red"
-    val amberOn = state == "building" || state == "queued" || state == "waiting" || state == "amber"
+    val amberOn = state == "building" || state == "queued" || state == "waiting" || state == "overdue" || state == "amber"
     val greenOn = state == "ok" || state == "running" || state == "green" || state == "idle"
     Row(
         Modifier.clip(Shapes.r8).background(c.well)

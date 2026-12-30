@@ -104,7 +104,7 @@ private fun MachineCard(m: MachineLine) {
         m.healthLevel?.let { lvl ->
             val col = when (lvl) {
                 "act" -> c.bad
-                "warn", "watch" -> c.warn
+                "heads-up", "warn", "watch" -> c.warn
                 else -> c.ok
             }
             val reason = m.healthReasons.take(2).joinToString(" · ")
