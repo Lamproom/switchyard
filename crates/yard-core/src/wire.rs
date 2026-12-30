@@ -1202,7 +1202,7 @@ pub fn build_glance(snap: &Snapshot, version: u64) -> Glance {
 pub fn build_log_reply(id: &str, run: Option<u64>, chunk: LogChunk, phase: Phase, error_text: Option<&str>) -> LogReply {
     let needle = error_text.map(str::trim_end).filter(|t| !t.is_empty()).map(logtail::clean);
     let needle_trimmed = needle.as_deref().map(str::trim_end);
-    let needs_clean = chunk.text.as_bytes().iter().any(|&b| b == 0x1b || b == b'\r') || chunk.text.contains('\u{2029}');
+    let needs_clean = chunk.text.as_bytes().iter().any(|&b| b == 0x1b || b == b'\r' || b == 0) || chunk.text.contains('\u{2029}');
     let (text, error_line) = if !needs_clean {
         let error_line = needle_trimmed
             .and_then(|n| chunk.text.lines().enumerate().fold(None, |acc, (i, l)| if l.trim_end().contains(n) { Some(i) } else { acc }));

@@ -275,13 +275,13 @@ pub fn last_lines(text: &str, n: usize) -> Vec<String> {
     out
 }
 
-/// One line as shown: no color codes, and nothing a text view would take for
-/// another line break.
+/// One line as shown: no color codes, nothing a text view would take for
+/// another line break, and no NUL, for which GTK refuses the whole text.
 pub fn clean(line: &str) -> String {
     let trimmed = line.trim_end_matches('\r');
     let l = strip_ansi_cow(trimmed);
-    if l.contains(['\r', '\u{2029}']) {
-        l.replace(['\r', '\u{2029}'], " ")
+    if l.contains(['\r', '\0', '\u{2029}']) {
+        l.replace(['\r', '\0', '\u{2029}'], " ")
     } else {
         l.into_owned()
     }
@@ -291,7 +291,7 @@ fn split_into(bytes: &[u8], out: &mut Vec<String>, total_bytes: &mut usize, mut 
     if bytes.is_empty() {
         return;
     }
-    if memchr::memchr2(0x1b, b'\r', bytes).is_none() && memchr::memmem::find(bytes, b"\xe2\x80\xa9").is_none() {
+    if memchr::memchr3(0x1b, b'\r', 0, bytes).is_none() && memchr::memmem::find(bytes, b"\xe2\x80\xa9").is_none() {
         if let Ok(text) = std::str::from_utf8(bytes) {
             out.reserve(bytes.len() / 64);
             let mut s = 0;
@@ -461,6 +461,8 @@ mod tests {
         let f = File::new("cr", "10%\r20%\r\n\u{1b}[31merror\u{1b}[0m\u{2029}x\nlast\n");
         let t = LogTail::open(&f.0).unwrap();
         assert_eq!(t.lines(), ["10% 20%", "error x", "last"]);
+        let f = File::new("nul", "a\nb\0c\n");
+        assert_eq!(LogTail::open(&f.0).unwrap().lines(), ["a", "b c"]);
     }
 
     #[test]
