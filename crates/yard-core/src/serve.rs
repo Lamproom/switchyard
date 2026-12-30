@@ -144,8 +144,13 @@ pub struct ServedPoll {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct ServedEnd {
+    /// Never 0 for a run that was stopped, so that a requester from before
+    /// `stopped` does not take it for a pass.
     pub code: i32,
     pub oom: bool,
+    /// Stopped on the place, not finished.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }

@@ -260,6 +260,11 @@ pub enum Request {
     ServeExec {
         job: Box<crate::serve::ServeJob>,
     },
+    /// Which run took a stage, if one did: asked when the link went before
+    /// `serve_exec` was answered.
+    ServeFind {
+        stage: String,
+    },
     /// How a served run stands: its log from `offset` on, and its end once
     /// the log is all read.
     ServePoll {

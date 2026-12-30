@@ -11,6 +11,10 @@ use yard_core::serve::{rel_ok, stage_ok, ServeJob, ServedEnd, ServedPoll, CHUNK}
 
 /// The most log one poll carries.
 const LOG_CHUNK: u64 = CHUNK as u64;
+/// The code a sender gets for a run stopped here: a command ended by Ctrl-C.
+const STOPPED_CODE: i32 = 130;
+/// How many stages' runs are remembered for `serve_find`.
+const SERVED_RUNS: usize = 200;
 
 impl Daemon {
     /// Takes an exec another machine sent: a run of its own in the served
@@ -56,6 +60,11 @@ impl Daemon {
         if let Err(e) = std::fs::create_dir_all(&dir) {
             return Reply::err(format!("{}: {e}", dir.display()));
         }
+        // The same hand-over again (its answer was lost on the way): one stage
+        // is one run.
+        if let Some((task, run)) = self.served_run(&job.stage) {
+            return Reply { task: Some(task), run: Some(run), ..Reply::ok() };
+        }
         let env = std::mem::take(&mut job.env);
         let remote = Remote {
             image: job.image.clone(),
@@ -70,6 +79,7 @@ impl Daemon {
         let repo = job.repo.clone();
         let taken = |id: &str| self.def(id).is_some() || self.rt.get(id).is_some_and(|r| r.phase.active());
         let copy = (1..).find(|n| !taken(&manifest::exec_id(&job.argv, &repo, *n))).unwrap_or(1);
+        let stage_name = job.stage.clone();
         let run = self.take_run_id();
         let x = manifest::Exec { dir, argv: job.argv.clone(), repo, copy, run, mem: Some(job.mem), env };
         let mut def = manifest::exec_def(x, &self.cfg.log_dir());
@@ -77,6 +87,10 @@ impl Daemon {
         def.description = format!("{} · from {}", def.description, job.from);
         def.place = Some(Placement { lanes: vec![SERVED.into()], remote, root, skipped: vec![], served: Some(Box::new(job)) });
         let id = def.id.clone();
+        self.served_runs.push_back((stage_name, id.clone(), run));
+        while self.served_runs.len() > SERVED_RUNS {
+            self.served_runs.pop_front();
+        }
         self.push_task(def);
         self.rt.insert(id.clone(), TaskRt { since: now(), ..Default::default() });
         // Nobody here follows it: the sender asks after it, and it goes on
@@ -84,6 +98,35 @@ impl Daemon {
         let r = self.request_run(&id, Pending { run: Some(run), ..Default::default() });
         self.drop_exec(&id);
         Reply { task: Some(id), run: Some(run), ..r }
+    }
+
+    /// The run that took a stage, if one did: what a sender asks when the
+    /// link went before the answer to its `serve_exec` came, so that a job
+    /// that did start is followed and not run a second time elsewhere.
+    pub(super) fn served_run(&self, stage: &str) -> Option<(String, u64)> {
+        if let Some((_, task, run)) = self.served_runs.iter().rev().find(|(s, _, _)| s == stage) {
+            return Some((task.clone(), *run));
+        }
+        // Taken before this daemon started: it is still on its way, or it
+        // left its run's id beside its tree.
+        let here = self.tasks.iter().find(|d| d.place.as_ref().and_then(|p| p.served.as_ref()).is_some_and(|j| j.stage == stage));
+        if let Some(d) = here {
+            let r = self.rt.get(&d.id)?;
+            return Some((d.id.clone(), r.run.or_else(|| r.pending.as_ref()?.run)?));
+        }
+        let file = PathBuf::from(&self.serve.as_ref()?.work).join("runs").join(stage).join("run");
+        let run = std::fs::read_to_string(file).ok()?.trim().parse().ok()?;
+        Some((String::new(), run))
+    }
+
+    pub(super) fn serve_find(&self, stage: &str) -> Reply {
+        if !stage_ok(stage) {
+            return Reply::err(format!("bad stage {stage}"));
+        }
+        match self.served_run(stage) {
+            Some((task, run)) => Reply { task: Some(task), run: Some(run), ..Reply::ok() },
+            None => Reply::ok(),
+        }
     }
 
     /// How a served run stands: its log from `offset`, and its end once that
@@ -116,7 +159,8 @@ impl Daemon {
             };
             let next = offset + bytes.len() as u64;
             let end = view.ended.as_ref().filter(|_| next >= len).map(|e| ServedEnd {
-                code: e.code,
+                code: if e.outcome == Outcome::Stopped { STOPPED_CODE } else { e.code },
+                stopped: e.outcome == Outcome::Stopped,
                 oom: oom_hint || e.message.as_deref().is_some_and(|m| m.contains("memory cap")),
                 message: e.message.clone(),
             });

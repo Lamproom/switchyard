@@ -2921,7 +2921,9 @@ img() { echo "$1" | tr '/:' '__'; }
 state() { if [ -f "$S/c/$1/code" ]; then echo exited; else echo running; fi; }
 mine() { for d in "$S"/c/*/; do [ -d "$d" ] || continue; n=$(basename "$d"); grep -q "^$1\$" "$d/labels" && echo "$n"; done; }
 case "$cmd" in
-info) echo "8 17179869184" ;;
+info)
+  case "$*" in *ServerVersion*) if [ -e "$S/dead" ]; then echo "Cannot connect to the Docker daemon" >&2; exit 1; fi ;; esac
+  echo "8 17179869184" ;;
 image) [ -e "$S/images/$(img "$2")" ] ;;
 images|rmi|volume) exit 0 ;;
 build)
@@ -3277,6 +3279,70 @@ fn an_exec_from_a_repo_with_remote_runs_on_a_peer() {
     let collected =
         std::fs::read_dir(b.root.join("served/runs")).unwrap().flatten().filter(|e| e.path().join("collected").exists()).count();
     assert!(collected >= 6, "{collected}");
+
+    // Stopped on the place itself, by someone there: stopped here too, not a
+    // pass.
+    let child = a
+        .cmd()
+        .current_dir(&repo)
+        .args(["exec", "--", "sh", "-c", "echo sleeper; sleep 30"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    until("the container to start", 20, || std::fs::read_dir(docker_state.join("c")).is_ok_and(|d| d.count() > 0));
+    std::thread::sleep(Duration::from_millis(500));
+    let theirs: Value = serde_json::from_slice(&b.cmd().args(["ls", "--json"]).output().unwrap().stdout).unwrap();
+    let theirs = theirs.as_array().unwrap().iter().find(|t| t["phase"] == "building").unwrap()["id"].as_str().unwrap().to_string();
+    let _ = b.cmd().args(["stop", &theirs]).output();
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(130), "{o:?}");
+    let h: Value = serde_json::from_slice(&a.cmd().args(["history", "--json"]).output().unwrap().stdout).unwrap();
+    let last = h["records"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["outcome"], "stopped", "{last}");
+
+    // A stage is one run, however often it is handed over, and a sender whose
+    // link went at that moment can ask for it.
+    {
+        use std::io::{BufRead, Write};
+        let mut c = b.cmd().args(["link", "--attended"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut stdin = c.stdin.take().unwrap();
+        let mut out = std::io::BufReader::new(c.stdout.take().unwrap()).lines();
+        let mut ask = |line: String| -> Value {
+            writeln!(stdin, "{line}").unwrap();
+            serde_json::from_str(&out.next().unwrap().unwrap()).unwrap()
+        };
+        let stage = ask(r#"{"cmd":"serve_stage","key":"twice","files":[]}"#.into())["stage"].as_str().unwrap().to_string();
+        assert_eq!(ask(format!(r#"{{"cmd":"serve_staged","stage":"{stage}"}}"#))["ok"], true);
+        let find = format!(r#"{{"cmd":"serve_find","stage":"{stage}"}}"#);
+        let r = ask(find.clone());
+        assert!(r["ok"] == true && r.get("run").is_none(), "{r}");
+        let tag = std::fs::read_to_string(docker_state.join("builds")).unwrap().lines().last().unwrap().to_string();
+        let job = serde_json::json!({"cmd": "serve_exec", "job": {"stage": stage, "argv": ["true"], "image": "Dockerfile", "tag": tag, "mem": 1000000}});
+        let first = ask(job.to_string());
+        assert!(first["run"].is_number(), "{first}");
+        assert_eq!(ask(job.to_string())["run"], first["run"]);
+        assert_eq!(ask(find)["run"], first["run"]);
+        drop(stdin);
+        let _ = c.wait();
+    }
+
+    // Docker there died since it was last asked: the job goes to the next
+    // lane, and nothing is said to have failed.
+    std::fs::write(repo.join("Dockerfile"), "FROM alpine\n# another image\n").unwrap();
+    let manifest = std::fs::read_to_string(repo.join(".yard.toml")).unwrap();
+    std::fs::write(
+        repo.join(".yard.toml"),
+        manifest.replace("volumes = [\"roms\"]\n", "").replace("[\"bad\", \"frost\"]", "[\"frost\", \"here\"]"),
+    )
+    .unwrap();
+    std::fs::write(docker_state.join("dead"), "").unwrap();
+    let o = a.cmd().current_dir(&repo).args(["exec", "--", "sh", "-c", "echo \"on ${YARD_PLACE:-here}\""]).output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("on here"), "{o:?}");
+    std::fs::remove_file(docker_state.join("dead")).unwrap();
+    std::fs::write(repo.join(".yard.toml"), manifest).unwrap();
+    until("frost back up", 90, || places(&a)[1]["state"] == "up");
 
     // Stopping a run while the place is still building its image cancels the build.
     let builds_before = std::fs::read_to_string(docker_state.join("builds")).unwrap_or_default().lines().count();

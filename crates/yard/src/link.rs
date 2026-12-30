@@ -44,6 +44,7 @@ pub fn allowed(req: &Request, attended: bool) -> Result<(), String> {
             | Request::Ack { .. }
             | Request::ServeExec { .. }
             | Request::ServePoll { .. }
+            | Request::ServeFind { .. }
     );
     if read || (attended && control) {
         Ok(())
@@ -447,6 +448,8 @@ mod tests {
         let served = Request::ServeExec { job: Box::default() };
         assert!(allowed(&served, true).is_ok() && allowed(&served, false).is_err());
         assert!(allowed(&Request::ServePoll { run: 1, offset: 0 }, true).is_ok());
+        assert!(allowed(&Request::ServeFind { stage: "s".into() }, true).is_ok());
+        assert!(allowed(&Request::ServeFind { stage: "s".into() }, false).is_err());
         assert!(allowed(&Request::RhWatch { on: true }, false).is_ok());
         assert!(allowed(&Request::RhCall { req: serde_json::json!({"cmd": "ping"}) }, false).is_ok());
         assert!(allowed(&Request::PeerRhWatch { peer: "rime".into() }, true).is_err());

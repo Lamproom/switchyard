@@ -62,6 +62,8 @@ enum Stop {
     Code(i32),
     /// Stopped from the board or the CLI.
     Stopped,
+    /// The place may have it, and could not be asked again in a day.
+    Lost(String),
     /// The place kept it queued and gave it back: nothing ran, the run goes
     /// to its next lane.
     Held(String),
@@ -291,6 +293,7 @@ pub fn run(spec: &RunSpec, r: &RemoteSpec, path: &str) -> Result<i32> {
                     run
                 }
                 Err(Stop::Down(why) | Stop::Held(why)) => return down(&mut log, &why, true),
+                Err(Stop::Lost(why)) => return down(&mut log, &why, false),
                 Err(Stop::Code(c)) => return end(&mut log, c, false, 1),
                 Err(Stop::Stopped) => return end(&mut log, 143, false, 1),
             }
@@ -298,9 +301,9 @@ pub fn run(spec: &RunSpec, r: &RemoteSpec, path: &str) -> Result<i32> {
     };
     let stage = state.stage.clone().unwrap_or_default();
 
-    let (mut code, oom) = match follow(r, run, &mut reach, &mut log, &stop, &mut state, &save, &progress) {
+    let (mut code, oom) = match follow(spec.run, r, run, &mut reach, &mut log, &stop, &mut state, &save, &progress) {
         Ok(x) => x,
-        Err(Stop::Down(why)) => return down(&mut log, &why, false),
+        Err(Stop::Down(why) | Stop::Lost(why)) => return down(&mut log, &why, false),
         Err(Stop::Held(why)) => return down(&mut log, &why, true),
         Err(Stop::Code(c)) => (c, false),
         Err(Stop::Stopped) => return end(&mut log, 143, false, 3),
@@ -457,7 +460,12 @@ fn send(
         volumes: r.volumes.iter().map(|(v, _)| v.clone()).collect(),
         gpu: r.gpu,
     };
-    let a = link.ask(&Request::ServeExec { job: Box::new(job) }, ANSWER).map_err(Stop::Down)?;
+    let a = match link.ask(&Request::ServeExec { job: Box::new(job) }, ANSWER) {
+        Ok(a) => a,
+        // It may have taken the job before the link went: to go on elsewhere
+        // now would run the command twice.
+        Err(why) => return taken(reach, &stage, why, log, stop),
+    };
     match (a.ok, a.run) {
         (true, Some(run)) => {
             let _ = writeln!(log, "{} took it as {} (run {run})", r.place, a.task.unwrap_or_default());
@@ -467,11 +475,46 @@ fn send(
     }
 }
 
+/// The link went before the place answered `serve_exec`: asks it, for as long
+/// as a run there may be out of reach, whether it took the stage. Its run when
+/// it did; Down (nothing ran) when it says it did not.
+fn taken(reach: &mut Reach, stage: &str, lost: String, log: &mut File, stop: &Path) -> Result<(String, u64), Stop> {
+    let mut why = lost.clone();
+    loop {
+        if let Err(s) = reach.lost(why, log, stop) {
+            return Err(match s {
+                Stop::Down(w) => Stop::Lost(w),
+                s => s,
+            });
+        }
+        match reach.ask(&Request::ServeFind { stage: stage.to_string() }, Duration::from_secs(30)) {
+            Ok(a) => {
+                return match a.run {
+                    Some(run) => {
+                        let _ = writeln!(log, "switchyard: {} had taken it (run {run})", reach.place);
+                        Ok((stage.to_string(), run))
+                    }
+                    // Its stage goes, so a late copy of the request finds none.
+                    None => {
+                        // A place too old to be asked may be running in it.
+                        if a.ok {
+                            let _ = reach.ask(&LinkVerb::ServeRelease { stage: stage.to_string() }, Duration::from_secs(30));
+                        }
+                        Err(Stop::Down(lost))
+                    }
+                };
+            }
+            Err(w) => why = w,
+        }
+    }
+}
+
 /// Copies the log of the run there into the log here as it comes, leaving
 /// out its own header and end line (this runner writes its own), until it
 /// ended: its exit code, and whether it was killed for memory.
 #[allow(clippy::too_many_arguments)]
 fn follow(
+    spec_run: u64,
     r: &RemoteSpec,
     run: u64,
     reach: &mut Reach,
@@ -583,9 +626,15 @@ fn follow(
                 let _ = writeln!(log);
             }
             if end.code < 0 {
-                // It never ran there.
-                let _ = writeln!(log, "switchyard: on {}: {}", r.place, end.message.unwrap_or_default());
-                return Ok((125, false));
+                // It never ran there: the next lane may have it.
+                return Err(Stop::Held(end.message.unwrap_or_else(|| "could not start it".into())));
+            }
+            // Stopped there, by nobody here: this run ends the same way, not
+            // as a pass or a failure of its command. Without a daemon to tell,
+            // its code still says it did not finish.
+            if end.stopped && !asked_stop {
+                let _ = writeln!(log, "switchyard: stopped on {}", r.place);
+                let _ = request(&Request::StopRun { run: spec_run });
             }
             return Ok((end.code, end.oom));
         }
@@ -1011,9 +1060,11 @@ fn copied(dockerfile: &str) -> Vec<String> {
             rest.iter().filter(|w| !w.starts_with("--")).map(|w| w.to_string()).collect()
         };
         for src in args.iter().take(args.len().saturating_sub(1)) {
-            let src = src.trim_start_matches("./");
+            // "/" is the context's own root, as "." is.
+            let src = src.trim_start_matches('/').trim_start_matches("./");
+            let src = if src == "." { "" } else { src };
             let cut = src.find(['*', '?', '[']).map(|i| src[..i].rsplit_once('/').map(|(d, _)| d).unwrap_or("")).unwrap_or(src);
-            out.push(cut.trim_end_matches('/').trim_start_matches('.').to_string());
+            out.push(cut.trim_end_matches('/').to_string());
         }
     }
     out
@@ -1039,6 +1090,9 @@ mod tests {
         let f = "FROM alpine\nCOPY requirements.txt /app/\nCOPY --from=build /out /out\nADD [\"tools/a b\", \"/t\"]\nCOPY --chown=1 src/*.py \\\n  lib/ /app/\nRUN make\n";
         assert_eq!(copied(f), ["requirements.txt", "tools/a b", "src", "lib"]);
         assert_eq!(copied("FROM x\nCOPY . /src\n"), [""]);
+        // Dotfiles keep their dot: without it a change to one builds no new image.
+        assert_eq!(copied("FROM x\nCOPY .cargo/config.toml ./.npmrc /src/\n"), [".cargo/config.toml", ".npmrc"]);
+        assert_eq!(copied("FROM x\nCOPY / /src\n"), [""]);
     }
 
     #[test]

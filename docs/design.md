@@ -1084,7 +1084,12 @@ to stderr, leaving stdout the command's own.
    and queues it in its own `served` lane, a run of its own ("`sh job.sh`
    (from desktop)") in its History and on its board. A place that cannot be
    dialed, or refuses (no grant, no `[serve]`, too old a Switchyard: "update
-   it"), sends the run back to the queue here for the next lane.
+   it"), sends the run back to the queue here for the next lane. So does one
+   that took the job and could not start it (`code` under 0 in `serve_poll`'s
+   end: its Docker died since it was last asked). When the link goes before
+   `serve_exec` is answered the sender asks `serve_find` which run took the
+   stage, and follows that one: a stage is one run, however often it is handed
+   over, so nothing runs twice.
 3. **Image.** On the place, as part of its run: tagged `yard/<repo>:<hash>`
    from the Dockerfile and the files its `COPY` and `ADD` lines take; built
    from the staged tree only when that tag is missing, its log in the run's
@@ -1112,7 +1117,8 @@ to stderr, leaving stdout the command's own.
    one that exited on its own ends with its own reason first, "exit 1 in
    step 3 of 3, after a process in it hit the 1.0 GB memory cap on rime" (a
    helper, such as an import in the image's entrypoint, was killed and it
-   went on).
+   went on). A run stopped on the place itself (its board, `yard stop`) comes
+   back as `stopped`, with code 130, and ends stopped here too.
 6. **Output.** When the container ends, the place removes it and holds the
    stage, `held` marked in it. The sender collects `outputs` with
    `serve_collect` into the exec's directory, failed and stopped runs
@@ -1303,7 +1309,7 @@ before this machine's daemon hears of it:
 | | Requests |
 |---|---|
 | Read-only (`yard link`) | `ping`, `snapshot`, `summary` with `"here":true`, `subscribe` with `"kind":"snapshot"`, `history`, `runs`, `log`, `rh_watch`, `rh_call` |
-| Attended (`yard link --attended`) | the above, and `run`, `run_at`, `stop`, `stop_run`, `ack`; for a place, `serve_exec`, `serve_poll` and the stage verbs `serve_stage`, `serve_put`, `serve_staged`, `serve_collect`, `serve_release` (see A run on a place) |
+| Attended (`yard link --attended`) | the above, and `run`, `run_at`, `stop`, `stop_run`, `ack`; for a place, `serve_exec`, `serve_find`, `serve_poll` and the stage verbs `serve_stage`, `serve_put`, `serve_staged`, `serve_collect`, `serve_release` (see A run on a place) |
 | Never | everything else: `exec`, `reload`, `shutdown`, the board's own requests |
 
 A refused request is answered `{"ok":false,"error":"..."}` and the link goes

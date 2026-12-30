@@ -645,6 +645,15 @@ pub struct Daemon {
     serve: Option<yard_core::config::ServeConfig>,
     /// Served runs that ended killed for memory, for their senders to ask.
     served_oom: std::collections::HashSet<u64>,
+    /// The runs that took a stage, newest last: (stage, task, run).
+    served_runs: VecDeque<(String, String, u64)>,
+    /// Tasks that left their manifest while they ran: gone once that run ends.
+    leaving: HashSet<String>,
+    /// Dials to peers so far. Never starts over, so that word from a link
+    /// replaced by another is never taken for the new one's.
+    peer_gen: u64,
+    /// When a `peers` subscription last got a line.
+    peers_said: Instant,
     /// Local Roundhouse compact lamp view, when `rh.sock` answers.
     health: Option<serde_json::Value>,
     /// Local host battery, read from Linux `/sys/class/power_supply`.
@@ -1109,6 +1118,10 @@ impl Daemon {
             owner: crate::remote::owner(),
             serve: None,
             served_oom: Default::default(),
+            served_runs: Default::default(),
+            leaving: Default::default(),
+            peer_gen: 0,
+            peers_said: Instant::now(),
             health: None,
             battery: None,
             battery_at: None,
@@ -1773,6 +1786,7 @@ impl Daemon {
                 Reply::ok()
             }
             Request::ServeExec { job } => self.serve_exec(*job),
+            Request::ServeFind { stage } => self.serve_find(&stage),
             Request::ServePoll { run, offset } => {
                 self.serve_poll(run, offset, stream);
                 return;

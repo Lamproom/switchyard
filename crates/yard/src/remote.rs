@@ -424,6 +424,14 @@ enum Stop {
     Code(i32),
     /// Stopped from the board or the CLI.
     Stopped,
+    /// Docker does not answer: nothing ran.
+    Down(String),
+}
+
+/// Whether Docker itself answers, with what it says when it does not. Asked
+/// when something failed that may only have failed for that.
+fn docker_up(d: &str) -> Result<(), Stop> {
+    ask(sh(&format!("{d} info --format '{{{{.ServerVersion}}}}'"))).map(|_| ()).map_err(|e| Stop::Down(plain(&e)))
 }
 
 /// The paths of one run.
@@ -512,6 +520,13 @@ pub fn run(spec: &RunSpec, r: &RemoteSpec, path: &str) -> Result<i32> {
         log.flush()?;
         Ok(crate::runner::finish(spec, path, "build", code, oom, None))
     };
+    // Nothing ran: this machine is a place that is down, and the sender takes
+    // the job to its next one.
+    let down = |log: &mut File, why: &str| -> Result<i32> {
+        writeln!(log, "switchyard: Docker here is down: {why}")?;
+        log.flush()?;
+        Ok(crate::runner::finish(spec, path, "build", 0, false, Some((why, true))))
+    };
 
     if !state.container {
         let Some((repo, _)) = split_tag(&sv.tag) else {
@@ -530,6 +545,7 @@ pub fn run(spec: &RunSpec, r: &RemoteSpec, path: &str) -> Result<i32> {
             Ok(t) => t,
             Err(Stop::Code(c)) => return end(&mut log, c, false, 2),
             Err(Stop::Stopped) => return end(&mut log, 143, false, 2),
+            Err(Stop::Down(why)) => return down(&mut log, &why),
         };
         if !r.caches.is_empty() {
             writeln!(log, "{} kept in {}", r.caches.join(", "), p.cache)?;
@@ -548,6 +564,7 @@ pub fn run(spec: &RunSpec, r: &RemoteSpec, path: &str) -> Result<i32> {
             }
             Err(Stop::Code(c)) => return end(&mut log, c, false, 3),
             Err(Stop::Stopped) => return end(&mut log, 143, false, 3),
+            Err(Stop::Down(why)) => return down(&mut log, &why),
         }
     } else {
         progress(3, &name);
@@ -728,6 +745,7 @@ fn image(r: &RemoteSpec, s: &Served, p: &Paths, log: &File, stop: &Path) -> Resu
         let _ = writeln!(&mut &*log, "{tag} is there");
         return Ok(tag.clone());
     }
+    docker_up(&d)?;
     let _ = writeln!(&mut &*log, "building {tag}");
     let _ = (&mut &*log).flush();
     let build_script = format!(
@@ -740,6 +758,7 @@ fn image(r: &RemoteSpec, s: &Served, p: &Paths, log: &File, stop: &Path) -> Resu
         return Err(Stop::Stopped);
     }
     if ran.code != 0 {
+        docker_up(&d)?;
         return Err(Stop::Code(ran.code));
     }
     if stop.exists() {
@@ -1223,7 +1242,7 @@ mod tests {
         std::fs::write(
             &fake,
             format!(
-                "#!/bin/sh\ncase \"$1\" in\n  image)\n    grep -qx \"$3\" '{p}' 2>/dev/null ;;\n  build)\n    echo \"$3\" >> '{p}'\n    echo built ;;\n  images)\n    printf 'new1\\nnew2\\nnew3\\ncached-cur\\nsibling\\nold\\n' ;;\n  rmi)\n    echo \"$2\" >> '{r}' ;;\n  *)\n    exit 1 ;;\nesac\n",
+                "#!/bin/sh\ncase \"$1\" in\n  image)\n    grep -qx \"$3\" '{p}' 2>/dev/null ;;\n  info)\n    [ ! -e '{p}.down' ] || {{ echo 'Cannot connect to the Docker daemon' >&2; exit 1; }} ;;\n  build)\n    echo \"$3\" >> '{p}'\n    echo built ;;\n  images)\n    printf 'new1\\nnew2\\nnew3\\ncached-cur\\nsibling\\nold\\n' ;;\n  rmi)\n    echo \"$2\" >> '{r}' ;;\n  *)\n    exit 1 ;;\nesac\n",
                 p = present.display(),
                 r = removed.display()
             ),
@@ -1245,6 +1264,13 @@ mod tests {
 
         let cur_pin = ImagePin::acquire(&dir, &run_dir, "yard/pd", "yard/pd:cached-cur");
         let sib_pin = ImagePin::acquire(&dir, &sibling_dir, "yard/pd", "yard/pd:sibling");
+
+        // Docker that does not answer is a place that is down, not a job whose
+        // image failed.
+        let dead = dir.join("present.down");
+        std::fs::write(&dead, "").unwrap();
+        assert!(matches!(image(&r, &s, &p, &log, &stop), Err(Stop::Down(why)) if why.contains("Cannot connect")));
+        std::fs::remove_file(&dead).unwrap();
 
         let tag = image(&r, &s, &p, &log, &stop).ok().unwrap();
         assert_eq!(tag, "yard/pd:cached-cur");
