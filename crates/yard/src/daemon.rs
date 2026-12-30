@@ -838,6 +838,12 @@ pub fn local_time(secs: f64) -> String {
     }
 }
 
+/// A run's start as the first line of its log has it: that line is what tells
+/// one run's log from another's, and two can start in the same second.
+fn log_time(secs: f64) -> String {
+    format!("{}.{:03}", local_time(secs), (secs.fract() * 1000.0) as u32)
+}
+
 /// How a hook is run.
 struct Hook {
     /// Its key in `[hooks]`, as problems name it.
@@ -2642,7 +2648,7 @@ impl Daemon {
                 let _ = f.write_all(line.as_bytes());
             }
         } else {
-            let mut header = format!("===== switchyard · {} · {} =====\n", def.label, local_time(at));
+            let mut header = format!("===== switchyard · {} · {} =====\n", def.label, log_time(at));
             if let Some(v) = &variant {
                 header.push_str(&format!("variant: {}\n", v.label));
             }
