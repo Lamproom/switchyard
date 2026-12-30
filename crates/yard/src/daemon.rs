@@ -1139,7 +1139,9 @@ impl Daemon {
             dirty: true,
             dirty_sample: false,
             snap_cache: None,
-            history_rev: 0,
+            // Not from 0: a viewer that keeps History by this number would take
+            // another daemon's, or this one's after a restart, for the same.
+            history_rev: now().max(0.0) as u64,
             regex_cache: HashMap::new(),
             base_env: BTreeMap::new(),
             insp: Insp::default(),
