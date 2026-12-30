@@ -167,8 +167,13 @@ fn call(mut c: Command, input: Option<Vec<u8>>, log: Option<&File>, keep: bool, 
         let mut log = log.and_then(|l| l.try_clone().ok());
         std::thread::spawn(move || {
             let mut first = None;
-            for line in BufReader::new(e).lines() {
-                let Ok(line) = line else { break };
+            // As bytes: a compiler's Latin-1 message must not end the reading,
+            // and with it the build that then finds its pipe closed.
+            let mut e = BufReader::new(e);
+            let mut buf = vec![];
+            while e.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
+                let line = String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']).to_string();
+                buf.clear();
                 if let Some(l) = log.as_mut() {
                     let _ = writeln!(l, "{line}");
                 }
@@ -886,6 +891,52 @@ fn start(spec: &RunSpec, r: &RemoteSpec, s: &Served, p: &Paths, tag: &str, argv:
     }
 }
 
+/// How much of a line Docker keeps as one entry of its log.
+const DOCKER_ENTRY: usize = 16 * 1024;
+
+/// Takes the timestamps out of the middle of a long line: Docker keeps one in
+/// pieces of `DOCKER_ENTRY` and stamps each, with no newline between them.
+fn unsplit(line: &mut Vec<u8>) {
+    if line.len() <= DOCKER_ENTRY {
+        return;
+    }
+    let Some(mut at) = stamp_len(line) else { return };
+    while let Some((next, n)) = next_stamp(line, at) {
+        line.drain(next..next + n);
+        at = next;
+    }
+}
+
+/// How long the timestamp `b` starts with is, and the space after it.
+fn stamp_len(b: &[u8]) -> Option<usize> {
+    let end = b.iter().take(40).position(|c| *c == b' ')?;
+    stamped(std::str::from_utf8(&b[..end]).ok()?).map(|_| end + 1)
+}
+
+/// Where the piece of a long line that starts at `at` ends, by the timestamp
+/// of the next one, and how long that is. A piece is `DOCKER_ENTRY` bytes as
+/// the command wrote them, but Docker keeps each that is not UTF-8 (such as
+/// half a character, where it cut one in two) as a U+FFFD of three bytes. One
+/// the command wrote itself looks the same, so each may count or not.
+fn next_stamp(line: &[u8], at: usize) -> Option<(usize, usize)> {
+    const MARK: &[u8] = "\u{fffd}".as_bytes();
+    let mut to = at + DOCKER_ENTRY;
+    let mut marks = line.get(at..to)?.windows(MARK.len()).filter(|w| *w == MARK).count();
+    let mut longer = 0;
+    loop {
+        if let Some(n) = line.get(to..).and_then(stamp_len) {
+            return Some((to, n));
+        }
+        longer += 1;
+        to += 2;
+        let piece = line.get(at..to)?;
+        marks += usize::from(piece.ends_with(MARK)) + usize::from(piece[..piece.len() - 1].ends_with(MARK));
+        if longer > marks {
+            return None;
+        }
+    }
+}
+
 /// A docker log line's timestamp and the rest.
 fn stamped(line: &str) -> Option<(chrono::DateTime<chrono::FixedOffset>, &str, &str)> {
     let (ts, rest) = line.split_once(' ').unwrap_or((line, ""));
@@ -926,6 +977,7 @@ fn follow(s: &Served, p: &Paths, log: &mut File, stop: &Path, state: &mut State,
                             match reader.read_until(b'\n', &mut buf) {
                                 Ok(0) | Err(_) => break,
                                 Ok(_) => {
+                                    unsplit(&mut buf);
                                     let line = String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']).to_string();
                                     if tx.send(line).is_err() {
                                         break;
@@ -1202,6 +1254,40 @@ mod tests {
         assert!(ran.stopped, "{ran:?}");
         assert!(elapsed < Duration::from_secs(10), "stop took {elapsed:?}");
         assert!(!alive, "child process {pid} survived stop");
+    }
+
+    #[test]
+    fn a_line_docker_kept_in_pieces_is_whole_again() {
+        let ts = "2026-12-30T13:21:22.327164407Z ";
+        let digits: String = (0..40_009).map(|i| char::from(b'0' + (i % 10) as u8)).collect();
+        // Cut in the middle of a character, one that Docker marks from the
+        // start, and one with marks of its own.
+        let accents = format!("a{}", "\u{e9}".repeat(20_000));
+        let latin = [&b"caf\xe9 "[..], digits.as_bytes()].concat();
+        let marks = format!("{}{accents}", "\u{fffd}".repeat(7));
+        for text in [digits.as_bytes(), accents.as_bytes(), &latin, marks.as_bytes()] {
+            // Each byte that is not UTF-8 is a mark in its log.
+            let kept: Vec<String> = text
+                .chunks(DOCKER_ENTRY)
+                .map(|p| p.utf8_chunks().map(|c| format!("{}{}", c.valid(), "\u{fffd}".repeat(c.invalid().len()))).collect())
+                .collect();
+            let mut line: Vec<u8> = kept.iter().flat_map(|p| format!("{ts}{p}").into_bytes()).collect();
+            unsplit(&mut line);
+            assert!(line == format!("{ts}{}", kept.concat()).into_bytes());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_byte_that_is_not_utf8_does_not_end_the_build() {
+        let log = std::env::temp_dir().join(format!("yard-latin1-{}", std::process::id()));
+        let f = File::create(&log).unwrap();
+        let script = r#"printf 'caf\351\n' >&2; i=0; while [ $i -lt 20000 ]; do echo "step $i" >&2; i=$((i+1)); done"#;
+        let ran = call(sh(script), None, Some(&f), false, None, None);
+        let text = std::fs::read(&log).unwrap();
+        let _ = std::fs::remove_file(&log);
+        assert_eq!(ran.code, 0);
+        assert!(text.ends_with(b"step 19999\n"));
     }
 
     #[test]
