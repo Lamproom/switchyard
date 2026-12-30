@@ -187,7 +187,8 @@ enum Msg {
     /// A place was reached, or why not.
     PlaceChecked(String, Result<crate::remote::Probe, String>),
     /// A probe was checked: the milliseconds it took, or why it failed.
-    ProbeChecked(String, Result<f64, String>),
+    /// By the check it was, which its probe may not have any more.
+    ProbeChecked(String, yard_core::probe::Check, Result<f64, String>),
     /// From a peer's link thread: its name, which dial, and what it said.
     Peer(String, u64, peers::PeerEvent),
     /// Local Roundhouse compact lamp view update (`None` when unreachable).
@@ -1332,7 +1333,7 @@ impl Daemon {
                 self.inspect_refresh(true);
             }
             Msg::PlaceChecked(name, r) => self.place_checked(&name, r),
-            Msg::ProbeChecked(id, r) => self.probe_checked(&id, r),
+            Msg::ProbeChecked(id, check, r) => self.probe_checked(&id, &check, r),
             Msg::Peer(name, gen, ev) => self.peer_event(&name, gen, ev),
             #[cfg(unix)]
             Msg::Health(h) => self.health_event(h),

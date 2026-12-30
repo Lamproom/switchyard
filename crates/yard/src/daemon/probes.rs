@@ -146,7 +146,7 @@ impl Daemon {
             let env = if needs_env { self.base_env.clone() } else { BTreeMap::new() };
             std::thread::spawn(move || {
                 let r = run_check(&def, &shell, &env);
-                let _ = tx.send(Msg::ProbeChecked(def.id.clone(), r));
+                let _ = tx.send(Msg::ProbeChecked(def.id, def.check, r));
                 let _ = tx.send(Msg::Wake);
             });
         }
@@ -154,8 +154,10 @@ impl Daemon {
 
     /// What one check found: `Ok` with how long it took in milliseconds, or
     /// why it failed.
-    pub(super) fn probe_checked(&mut self, id: &str, r: Result<f64, String>) {
-        let Some(def) = self.probes.iter().find(|p| p.id == id).cloned() else { return };
+    pub(super) fn probe_checked(&mut self, id: &str, check: &Check, r: Result<f64, String>) {
+        // The answer to a check that was edited meanwhile says nothing of the
+        // new one, which is on its way already.
+        let Some(def) = self.probes.iter().find(|p| p.id == id && p.check == *check).cloned() else { return };
         let t = now();
         let since = self.prstate.get(id).and_then(|s| s.failing_since).unwrap_or(t);
         let upstream = def.after.as_deref().map_or(Upstream::Clear, |a| self.upstream(a, since));
@@ -401,6 +403,9 @@ fn ping(host: &str, limit: Duration, env: &BTreeMap<String, String>) -> Result<(
     }
 }
 
+/// What the line with the status starts with, among all `curl -v` says.
+const STATUS: &str = "yard-status ";
+
 fn http(url: &str, keyword: Option<&str>, cert_days: Option<u32>, limit: Duration, env: &BTreeMap<String, String>) -> Result<(), String> {
     let mut c = Command::new("curl");
     let sink = if keyword.is_some() {
@@ -415,14 +420,17 @@ fn http(url: &str, keyword: Option<&str>, cert_days: Option<u32>, limit: Duratio
     if cert_days.is_some() {
         c.arg("-v");
     }
-    c.args(["--max-time", &max_time, "-o", sink, "-w", "\n%{http_code}", url]);
+    // The status goes beside the page, not after it: a long page is cut.
+    c.args(["--max-time", &max_time, "-o", sink, "-w", &format!("%{{stderr}}\n{STATUS}%{{http_code}}\n"), url]);
     c.envs(env);
     let (code, out, err) = limited(c, limit + Duration::from_secs(2))?;
     if code != Some(0) {
         let said = err.lines().rev().find(|l| l.starts_with("curl:")).map(|l| l.trim_start_matches("curl: ").to_string());
         return Err(said.unwrap_or_else(|| "curl failed".into()));
     }
-    let status: u32 = out.lines().last().and_then(|l| l.trim().parse().ok()).unwrap_or(0);
+    // A curl before 7.63 knows no `%{stderr}` and says it after the page.
+    let said = |text: &str| text.lines().rev().find_map(|l| l.strip_prefix(STATUS)?.trim().parse::<u32>().ok());
+    let status = said(&err).or_else(|| said(&out)).unwrap_or(0);
     if !(200..400).contains(&status) {
         return Err(format!("HTTP {status}"));
     }
@@ -515,9 +523,9 @@ impl Heard {
                 let mut buf = [0u8; 8192];
                 while let Ok(n @ 1..) = from.read(&mut buf) {
                     let Ok(mut s) = to.lock() else { break };
-                    // Past a megabyte it is read and dropped, so that the
-                    // command never blocks on a full pipe.
-                    let room = (1usize << 20).saturating_sub(s.len());
+                    // Past 8 MB it is read and dropped, so that the command
+                    // never blocks on a full pipe.
+                    let room = (8usize << 20).saturating_sub(s.len());
                     s.extend_from_slice(&buf[..n.min(room)]);
                 }
                 let _ = tx.send(());
