@@ -698,9 +698,10 @@ impl Board {
                         ToggleAction::Ignore => {}
                     },
                     Event::Bar(_) | Event::Peers { .. } | Event::RhSnapshot { .. } | Event::Undecoded { state: false } => {}
-                    Event::Undecoded { state: true } => self
-                        .notice
-                        .set_standing(Some(("The daemon sent something this board cannot read: restart the board.", Tone::Error))),
+                    // Until a snapshot it can read says otherwise.
+                    Event::Undecoded { state: true } => {
+                        self.stand(Some("The daemon sent something this board cannot read: restart the board.".into()))
+                    }
                 }
             }
         }
@@ -776,6 +777,14 @@ impl Board {
         self.ensure_anim_timer();
     }
 
+    /// Shows what stands until it is fixed, or takes it away.
+    fn stand(&self, notice: Option<String>) {
+        if *self.last_standing_notice.borrow() != notice {
+            self.notice.set_standing(notice.as_deref().map(|n| (n, Tone::Error)));
+            *self.last_standing_notice.borrow_mut() = notice;
+        }
+    }
+
     fn sync_snapshot_state(&self) {
         let (notice, inspection_gone) = {
             let snap = self.snap.borrow();
@@ -785,10 +794,7 @@ impl Board {
             self.tiles.borrow_mut().retain(|k, _| ids.contains(k.as_str()));
             (notice, s.inspection.is_none())
         };
-        if *self.last_standing_notice.borrow() != notice {
-            self.notice.set_standing(notice.as_deref().map(|n| (n, Tone::Error)));
-            *self.last_standing_notice.borrow_mut() = notice;
-        }
+        self.stand(notice);
         if inspection_gone && *self.mode.borrow() == Mode::Inspection {
             self.set_mode(Mode::Grid);
         }
