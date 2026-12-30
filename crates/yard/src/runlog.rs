@@ -339,7 +339,7 @@ pub fn append(rec: &RunRecord) {
         if post_len.is_some_and(|n| n > MAX_BYTES)
             || (post_len.is_none() && std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > MAX_BYTES)
         {
-            trim_locked(&path, 0.0, MAX_BYTES / 4 * 3);
+            keep_small_locked(&path);
         } else if let Ok(mut c) = cache().lock() {
             if post_len == Some(pre_len + line.len() as u64) {
                 let post = pre_len + line.len() as u64;
@@ -351,7 +351,7 @@ pub fn append(rec: &RunRecord) {
             }
         }
     } else if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > MAX_BYTES {
-        trim_locked(&path, 0.0, MAX_BYTES / 4 * 3);
+        keep_small_locked(&path);
     }
 }
 
@@ -494,13 +494,18 @@ fn trim_locked(path: &Path, since: f64, bytes: u64) -> bool {
     ok
 }
 
-/// Keeps a file of records, such as a peer's copy, as small as History.
-/// Returns true if the file was trimmed.
+/// Keeps a file of records, this machine's or a peer's copy, under
+/// `MAX_BYTES`. Returns true if the file was trimmed.
 pub fn keep_small(path: &Path) -> bool {
     if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) <= MAX_BYTES {
         return false;
     }
     let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
+    keep_small_locked(path)
+}
+
+/// Same, for a caller that holds the `write_lock`.
+fn keep_small_locked(path: &Path) -> bool {
     let thinned = thin_execs(path, MAX_BYTES / 4 * 3);
     // Not enough execs to drop: the oldest go, whatever they are.
     let over = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_BYTES;
@@ -537,6 +542,7 @@ fn thin_execs(path: &Path, bytes: u64) -> bool {
         return false;
     }
     REWRITE_GEN.fetch_add(1, Ordering::AcqRel);
+    invalidate_cache(path);
     true
 }
 
@@ -1025,6 +1031,16 @@ mod tests {
         assert_eq!(left.matches("\"backup\"").count(), 10);
         assert!(left.contains("\"run\":1099,") && !left.contains("\"run\":1001,"), "{left}");
         assert!(!thin_execs(&f, u64::MAX));
+        // As `append` does it, at the size where it does.
+        let pad = "x".repeat(4000);
+        let named = |i: u64, task: &str| named(i, task).replacen('{', &format!("{{\"pad\":\"{pad}\","), 1);
+        let text: String = (0..9000).map(|i| named(100_000 + i, if i % 10 == 0 { "backup" } else { "exec.r.make~1" })).collect();
+        assert!(text.len() as u64 > MAX_BYTES);
+        std::fs::write(&f, &text).unwrap();
+        assert!(keep_small_locked(&f));
+        let left = std::fs::read_to_string(&f).unwrap();
+        assert!(left.len() as u64 <= MAX_BYTES / 4 * 3);
+        assert_eq!(left.matches("\"backup\"").count(), 900);
         let _ = std::fs::remove_file(&f);
     }
 

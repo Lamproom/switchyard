@@ -884,9 +884,10 @@ and CPU use are kept by the whole command (repo, name and a hash of every
 argument), shared by its copies and by nothing else.
 
 What execs leave behind ends: entries in `state.json` after a month unused or
-past the newest 300 (commands run more than once ranked ahead of one-offs, so a
-repo's test suite keeps its learned memory and usual time), History's log folders likewise, live logs after two weeks
-or past the newest 200.
+past the best 1000 (commands killed for memory or used again half a day later
+first, then those run more than once, then one-offs, so a repo's test suite
+keeps its learned memory and usual time), History's log folders after a month
+or past the newest 300, live logs after two weeks or past the newest 200.
 
 Stdin does not reach the command (it runs in a unit), so a command fed by a
 pipe or a heredoc should run directly. A script that wraps heavy commands

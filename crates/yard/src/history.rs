@@ -12,7 +12,7 @@ use yard_core::model::{LastRun, ParamUse};
 const KEEP_RUNS: usize = 50;
 const KEEP_DURATIONS: usize = 10;
 /// Execs are any command anyone ran: what is kept of them ends.
-pub(crate) const KEEP_EXECS: usize = 300;
+pub(crate) const KEEP_EXECS: usize = 1000;
 pub(crate) const KEEP_EXEC_SECS: f64 = 30.0 * 86400.0;
 const HALF_LIFE_DAYS: f64 = 7.0;
 
@@ -431,19 +431,26 @@ impl History {
         Some(if n % 2 == 1 { c[n / 2] } else { (c[n / 2 - 1] + c[n / 2]) / 2.0 })
     }
 
-    /// Drops exec entries unused for a month, and all but the newest few
-    /// hundred. Commands run more than once go last: agents run hundreds of
-    /// one-off scripts a day, and ranking by age alone let those push a
-    /// repo's test suite out within a day, so it lost its learned memory cap
-    /// and asked for `[mainline] mem` again (in 2026-12 most of the time test
-    /// runs spent waiting for the line). True when any went.
+    /// Drops exec entries unused for a month, and all but the best
+    /// `KEEP_EXECS`: those killed for memory and those that came back after
+    /// half a day first, then those run more than once, each by last use.
+    /// Agents run hundreds of scripts a day, once or a few times in an hour,
+    /// and ranking by age or by count alone let those push a repo's test suite
+    /// out within a day, so it lost its learned memory cap and asked for
+    /// `[mainline] mem` again (in 2026-12 most of the time test runs spent
+    /// waiting for the line). True when any went.
     pub fn expire_execs(&mut self, now: f64) -> bool {
         let before = self.tasks.len();
-        let mut execs: Vec<(bool, f64, String)> = self
+        let rank = |t: &TaskHist| match (t.runs.first(), t.runs.last()) {
+            _ if t.mem_kill.is_some() => 2,
+            (Some(a), Some(b)) if b - a >= 43_200.0 => 2,
+            _ => u8::from(t.runs.len() > 1),
+        };
+        let mut execs: Vec<(u8, f64, String)> = self
             .tasks
             .iter()
             .filter(|(id, _)| id.starts_with("exec."))
-            .map(|(id, t)| (t.runs.len() > 1, t.runs.last().copied().or(t.last.as_ref().map(|l| l.at)).unwrap_or(0.0), id.clone()))
+            .map(|(id, t)| (rank(t), t.runs.last().copied().or(t.last.as_ref().map(|l| l.at)).unwrap_or(0.0), id.clone()))
             .collect();
         execs.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
         for (i, (_, used, id)) in execs.iter().enumerate() {
@@ -712,9 +719,11 @@ mod tests {
     fn a_command_run_again_outlasts_newer_one_offs() {
         let mut h = History::default();
         let now = 100.0 * 86400.0;
-        h.record_start("exec.r.make-test", now - 86400.0);
-        h.record_start("exec.r.make-test", now - 86000.0);
+        h.record_start("exec.r.make-test", now - 5.0 * 86400.0);
+        h.record_start("exec.r.make-test", now - 4.0 * 86400.0);
         for i in 0..(KEEP_EXECS + 5) {
+            // A script an agent runs twice while it writes it is one too.
+            h.record_start(&format!("exec.r.once{i}"), now - 2000.0 + i as f64);
             h.record_start(&format!("exec.r.once{i}"), now - 1000.0 + i as f64);
         }
         assert!(h.expire_execs(now));
