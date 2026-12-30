@@ -152,7 +152,8 @@ pub fn notify(title: &str, body: &str, urgency: &str) {
         "critical" => "dialog-error",
         _ => "dialog-information",
     };
-    c.args(["-i", icon, title, &escape_markup(body)]);
+    // A title may be a line of a log, such as Go's "--- FAIL: TestX".
+    c.args(["-i", icon, "--", title, &escape_markup(body)]);
     let _ = spawn_detached(c);
 }
 
