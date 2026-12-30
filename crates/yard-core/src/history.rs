@@ -97,15 +97,17 @@ pub struct RunRecord {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Trigger {
-    /// The board, the CLI or a restart.
-    #[default]
-    Manual,
     /// The task's `schedule` or a one-off `--at` run.
     Schedule,
     /// A watched systemd timer's own run.
     Timer,
     /// Recorded with `yard mark`: the work happened outside Switchyard.
     Mark,
+    /// The board, the CLI or a restart; or one this yard has no word for yet,
+    /// from a newer one's History.
+    #[default]
+    #[serde(other)]
+    Manual,
 }
 
 impl RunRecord {
