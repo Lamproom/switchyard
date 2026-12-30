@@ -3014,6 +3014,7 @@ impl Daemon {
             }
             self.rt(&task).why = Some(format!("lost {place}: {why}"));
         }
+        self.scan_captures(Some(&task));
         match rec.phase {
             RunPhase::Build => self.end_build(rec, code, oom),
             RunPhase::Launch => self.end_launch(rec, code, oom),
@@ -3713,7 +3714,7 @@ impl Daemon {
                 // What was measured since, in case the daemon is killed.
                 self.save_runs();
             }
-            self.scan_captures();
+            self.scan_captures(None);
         } else if !self.queue.is_empty() && run_tick_due {
             self.last_run_tick = Some(now_i);
         } else if self.runs.is_empty() && self.queue.is_empty() {
@@ -4459,14 +4460,17 @@ impl Daemon {
         }
     }
 
-    fn scan_captures(&mut self) {
-        if !self.ticks.is_multiple_of(2) {
+    /// Looks for captured parameters in what running tasks logged since the
+    /// last look, or in the rest of `ended`'s log, now that it is over.
+    fn scan_captures(&mut self, ended: Option<&str>) {
+        if ended.is_none() && !self.ticks.is_multiple_of(2) {
             return;
         }
+        let most = if ended.is_some() { 8 << 20 } else { 512 * 1024 };
         let mut found: Vec<(String, String, String, usize)> = vec![];
         let mut to_scan: Vec<(String, String, Vec<(String, String, usize)>)> = vec![];
         for def in &self.tasks {
-            if !def.params.iter().any(|p| p.capture.is_some()) {
+            if !def.params.iter().any(|p| p.capture.is_some()) || ended.is_some_and(|id| id != def.id) {
                 continue;
             }
             let Some(r) = self.rt.get_mut(&def.id) else { continue };
@@ -4483,9 +4487,12 @@ impl Daemon {
             }
             let _ = f.seek(SeekFrom::Start(r.capture_offset));
             let mut buf = vec![];
-            let _ = f.take(512 * 1024).read_to_end(&mut buf);
-            // Only consume whole lines.
-            let end = buf.iter().rposition(|b| *b == b'\n').map(|p| p + 1).unwrap_or(0);
+            let _ = f.take(most).read_to_end(&mut buf);
+            // Only consume whole lines, while there is more to come.
+            let end = match ended {
+                Some(_) => buf.len(),
+                None => buf.iter().rposition(|b| *b == b'\n').map(|p| p + 1).unwrap_or(0),
+            };
             r.capture_offset += end as u64;
             if end == 0 {
                 continue;
