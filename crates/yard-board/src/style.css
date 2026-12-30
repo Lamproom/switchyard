@@ -10,6 +10,7 @@
 /* ---- the main line ---- */
 /* A strip, tinted by its state; its text stays plain. */
 .strip.mainline { color: @ba_fg; border-radius: 9px; padding: 6px 10px; }
+.strip.mainline.idle { background: @ba_rail; }
 .mainline .seg { border: 1px solid alpha(@ba_caution, 0.3); border-radius: 6px; }
 .mainline .seg button {
   background: transparent;
@@ -19,7 +20,7 @@
   min-height: 0;
   padding: 1px 9px;
   color: @ba_dim;
-  font-size: 11.5px;
+  font-size: 0.88em;
 }
 .mainline .seg button:hover { color: @ba_fg; }
 .mainline .seg button.active { background: alpha(@ba_caution, 0.16); color: @ba_caution; }
@@ -35,20 +36,20 @@
 .car:hover { background: @ba_tile_hover; border-color: @ba_accent; }
 .car.engine { border-color: alpha(@ba_caution, 0.7); }
 .car-what { font-weight: bold; }
-.car-sub, .car-meta { font-size: 11.5px; }
+.car-sub, .car-meta { font-size: 0.88em; }
 .car.long .waited { color: @ba_stop; }
 /* A car's progress: a thin meter. */
 levelbar.meter.car-bar trough, levelbar.meter.car-bar block { min-height: 3px; }
 .coupler { background: @ba_border; min-height: 2px; min-width: 10px; }
-.line-stats, .line-legend { font-size: 11.5px; }
-.line-notice { color: @ba_stop; font-size: 11.5px; }
+.line-stats, .line-legend { font-size: 0.88em; }
+.line-notice { color: @ba_stop; font-size: 0.88em; }
 .bar-tip {
   background: @ba_menu;
   color: @ba_fg;
   border: 1px solid @ba_border;
   border-radius: 6px;
   padding: 5px 8px;
-  font-size: 11px;
+  font-size: 0.85em;
   box-shadow: 0 4px 12px alpha(@ba_ink, 0.55);
 }
 
@@ -62,25 +63,25 @@ levelbar.meter.car-bar trough, levelbar.meter.car-bar block { min-height: 3px; }
 }
 .depot.busy { border-color: alpha(@ba_caution, 0.55); }
 .depot.down { border-color: alpha(@ba_stop, 0.6); background: mix(@ba_tile, @ba_stop, 0.07); }
-.depot .lamp { font-size: 11px; }
-.depot-name { font-weight: bold; font-size: 12.5px; }
-.depot-word { font-size: 11px; }
+.depot .lamp { font-size: 0.85em; }
+.depot-name { font-weight: bold; font-size: 0.96em; }
+.depot-word { font-size: 0.85em; }
 .depot-word.caution { color: @ba_caution; }
 .depot-word.stop { color: @ba_stop; }
 levelbar.meter.depot-load trough, levelbar.meter.depot-load block { min-height: 4px; }
 .depot-job { margin-top: 6px; }
 .depot-job:hover .job-what { color: @ba_accent; }
-.job-what { font-weight: bold; font-size: 12.5px; }
+.job-what { font-weight: bold; font-size: 0.96em; }
 .depot-job.waiting .job-what { font-weight: normal; }
-.job-right { font-size: 11.5px; }
+.job-right { font-size: 0.88em; }
 .depot-job.long .job-right { color: @ba_stop; }
-.job-from { font-size: 11px; }
+.job-from { font-size: 0.85em; }
 levelbar.meter.job-bar { margin-top: 3px; }
 levelbar.meter.job-bar trough, levelbar.meter.job-bar block { min-height: 2px; }
-.depot-more { font-size: 11px; margin-top: 4px; }
-.depot-why { color: @ba_stop; margin-top: 8px; font-size: 12px; }
-.depot-why2 { margin-top: 3px; font-size: 11px; }
-.depot-ticks { margin-top: 7px; font-size: 10.5px; }
+.depot-more { font-size: 0.85em; margin-top: 4px; }
+.depot-why { color: @ba_stop; margin-top: 8px; font-size: 0.92em; }
+.depot-why2 { margin-top: 3px; font-size: 0.85em; }
+.depot-ticks { margin-top: 7px; font-size: 0.82em; }
 .tick { min-width: 4px; min-height: 10px; border-radius: 1px; background: @ba_go; }
 .tick.failed { background: @ba_stop; }
 .tick.stopped { background: @ba_idle; }
@@ -90,12 +91,12 @@ levelbar.meter.job-bar trough, levelbar.meter.job-bar block { min-height: 2px; }
   padding: 4px 9px;
   border: 1px dashed alpha(@ba_stop, 0.5);
   border-radius: 7px;
-  font-size: 12px;
 }
+.platform .waiting-for, .platform .dim { font-size: 0.92em; }
 .platform:hover { border-color: @ba_stop; }
 .platform .ring { min-width: 6px; min-height: 6px; border-radius: 999px; border: 2px solid @ba_stop; }
 .platform .waiting-for { color: @ba_stop; }
-.platform-why { font-size: 11.5px; }
+.platform-why { font-size: 0.88em; }
 
 /* ---- tiles ---- */
 /* Queued and waiting are quieter than building. */
@@ -120,7 +121,7 @@ levelbar.meter.job-bar trough, levelbar.meter.job-bar block { min-height: 2px; }
   min-height: 0;
   box-shadow: none;
   color: @ba_dim;
-  font-size: 12px;
+  font-size: 0.92em;
 }
 .chips button.chip:hover { border-color: @ba_accent; color: @ba_fg; }
 .chips button.chip.on { background: alpha(@ba_accent, 0.16); border-color: @ba_accent; color: @ba_bright; }
@@ -138,9 +139,9 @@ levelbar.meter.job-bar trough, levelbar.meter.job-bar block { min-height: 2px; }
 .monitors .section { padding-left: 2px; }
 .monitors .unreachable { opacity: 0.45; }
 .monitor { padding: 2px 4px; }
-.monitor .lamp { font-size: 10px; }
+.monitor .lamp { font-size: 0.82em; }
 .monitor-name { color: @ba_fg; }
-.monitor-why { font-size: 11.5px; }
+.monitor-why { font-size: 0.88em; }
 .monitor-why.stop { color: @ba_stop; }
 .monitor-why.caution { color: @ba_caution; }
 
@@ -158,18 +159,18 @@ levelbar.meter.job-bar trough, levelbar.meter.job-bar block { min-height: 2px; }
 .need-mark.stop { color: @ba_stop; }
 .need-mark.caution { color: @ba_caution; }
 .need-what { font-weight: bold; }
-.need-why, .need-act { font-size: 11.5px; }
-.overview-when { color: @ba_frost; font-size: 12px; }
+.need-why, .need-act { font-size: 0.88em; }
+.overview-when { color: @ba_frost; font-size: 0.92em; }
 .overview .section { padding-left: 2px; }
 .pin {
   background: @ba_tile;
   border: 1px solid @ba_border;
   border-radius: 7px;
   padding: 3px 8px;
-  font-size: 12px;
 }
+.pin label:not(.lamp):not(.hint) { font-size: 0.92em; }
 .pin:hover { border-color: @ba_accent; background: @ba_tile_hover; }
-.pin .lamp { font-size: 9px; }
+.pin .lamp { font-size: 0.82em; }
 
 /* ---- recent ---- */
 .recent button {
@@ -180,17 +181,17 @@ levelbar.meter.job-bar trough, levelbar.meter.job-bar block { min-height: 2px; }
   min-height: 0;
   color: @ba_fg;
   box-shadow: none;
-  font-size: 11.5px;
+  font-size: 0.88em;
 }
 .recent button:hover { border-color: @ba_accent; }
 
 /* ---- log ---- */
-.loghead .name { font-weight: bold; font-size: 14px; }
+.loghead .name { font-weight: bold; font-size: 1.08em; }
 textview.log, textview.log text {
   background: @ba_well;
   color: @ba_dim;
-  font-size: 11.5px;
 }
+textview.log { font-size: 0.88em; }
 textview.log { padding: 8px 10px; }
 
 /* ---- menus ---- */
@@ -203,6 +204,7 @@ window.drawer .menu entry {
 }
 
 /* ---- shelf ---- */
+.shelf { background: @ba_rail; border-radius: 9px; padding: 4px; }
 .shelf list { background: transparent; }
 .shelf row { padding: 3px 6px; border-radius: 6px; background: transparent; }
 .shelf row:selected, .shelf row:hover { background: @ba_tile_hover; color: @ba_fg; }
@@ -210,16 +212,16 @@ window.drawer .menu entry {
 .shelf row:selected label.dim, .shelf row:selected label.tags { color: @ba_dim; }
 .shelf .section { padding: 8px 6px 2px 6px; }
 .shelf .name { min-width: 120px; }
-.shelf .tags { color: @ba_dim; font-size: 10.5px; font-style: italic; }
+.shelf .tags { color: @ba_dim; font-size: 0.82em; font-style: italic; }
 
 /* ---- history ---- */
 .hist-stat { background: @ba_tile; border-radius: 10px; padding: 8px 11px; }
-.hist-stat .v { font-weight: bold; font-size: 15px; }
-.hist-stat .k { color: @ba_dim; font-size: 10.5px; }
-.hist-day { color: @ba_dim; font-size: 10.5px; letter-spacing: 2px; margin: 10px 4px 2px 4px; }
+.hist-stat .v { font-weight: bold; font-size: 1.15em; }
+.hist-stat .k { color: @ba_dim; font-size: 0.82em; }
+.hist-day { color: @ba_dim; font-size: 0.82em; letter-spacing: 2px; margin: 10px 4px 2px 4px; }
 .row .who { font-weight: bold; }
-.hist-name { font-weight: bold; font-size: 14px; }
-.hist-callout { color: @ba_caution; font-size: 11.5px; }
+.hist-name { font-weight: bold; font-size: 1.08em; }
+.hist-callout { color: @ba_caution; font-size: 0.88em; }
 .hist-card { background: @ba_tile; border-radius: 11px; padding: 11px 13px; }
 .hist-card .who { font-weight: bold; }
 .hist-err {
@@ -227,10 +229,10 @@ window.drawer .menu entry {
   color: mix(@ba_stop, @ba_bright, 0.7);
   border-radius: 6px;
   padding: 5px 8px;
-  font-size: 11.5px;
+  font-size: 0.88em;
 }
-.hist-fact .b { font-size: 12.5px; }
-.hist-fact .dim { font-size: 11px; }
+.hist-fact .b { font-size: 0.96em; }
+.hist-fact .dim { font-size: 0.85em; }
 button.hist-shot {
   background: @ba_well;
   border: 1px solid @ba_border;
@@ -240,8 +242,8 @@ button.hist-shot {
   color: @ba_fg;
 }
 button.hist-shot:hover { background: @ba_tile_hover; border-color: @ba_accent; }
-button.hist-shot .b { font-size: 12.5px; font-weight: bold; }
-button.hist-shot .dim { font-size: 11px; color: @ba_dim; }
+button.hist-shot .b { font-size: 0.96em; font-weight: bold; }
+button.hist-shot .dim { font-size: 0.85em; color: @ba_dim; }
 .hist-shot-thumb { border-radius: 5px; }
 
 /* ---- inspection ---- */
@@ -249,72 +251,9 @@ button.hist-shot .dim { font-size: 11px; color: @ba_dim; }
 .insp-tags flowboxchild, .actions flowboxchild, .row flowboxchild { padding: 0; min-width: 0; min-height: 0; }
 button.insp-tag {
   background: transparent; color: @ba_dim; border: 1px solid @ba_border; border-radius: 7px;
-  padding: 0 8px; min-height: 0; font-size: 11.5px; box-shadow: none;
+  padding: 0 8px; min-height: 0; font-size: 0.88em; box-shadow: none;
 }
 button.insp-tag:hover { color: @ba_fg; }
 button.insp-tag.active { background: @ba_tile_hover; color: @ba_fg; border-color: @ba_accent; }
 .insp-act { border: 1px solid alpha(@ba_caution, 0.5); border-radius: 7px; padding: 2px 9px 3px 9px; color: @ba_caution; }
 .insp-act:hover { background: alpha(@ba_caution, 0.08); }
-
-/* ---- bar-anchor v0.7.0 scale presets ---- */
-window.drawer.scale-comfort .car-sub,
-window.drawer.scale-comfort .car-meta,
-window.drawer.scale-comfort .line-stats,
-window.drawer.scale-comfort .line-legend,
-window.drawer.scale-comfort .job-right,
-window.drawer.scale-comfort .need-why,
-window.drawer.scale-comfort .need-act,
-window.drawer.scale-comfort .recent button,
-window.drawer.scale-comfort textview.log,
-window.drawer.scale-comfort textview.log text,
-window.drawer.scale-comfort .hist-callout,
-window.drawer.scale-comfort .hist-err,
-window.drawer.scale-comfort button.insp-tag { font-size: 13px; }
-window.drawer.scale-comfort .depot-name,
-window.drawer.scale-comfort .job-what,
-window.drawer.scale-comfort .hist-fact .b,
-window.drawer.scale-comfort button.hist-shot .b { font-size: 14.5px; }
-window.drawer.scale-comfort .depot-word,
-window.drawer.scale-comfort .bar-tip,
-window.drawer.scale-comfort .job-from,
-window.drawer.scale-comfort .depot-more,
-window.drawer.scale-comfort .depot-why2,
-window.drawer.scale-comfort .hist-fact .dim,
-window.drawer.scale-comfort button.hist-shot .dim { font-size: 12.5px; }
-window.drawer.scale-comfort .depot-why,
-window.drawer.scale-comfort .platform,
-window.drawer.scale-comfort .chips button.chip { font-size: 14px; }
-window.drawer.scale-comfort .depot-ticks,
-window.drawer.scale-comfort .hist-stat .k,
-window.drawer.scale-comfort .hist-day { font-size: 12px; }
-
-window.drawer.scale-large .car-sub,
-window.drawer.scale-large .car-meta,
-window.drawer.scale-large .line-stats,
-window.drawer.scale-large .line-legend,
-window.drawer.scale-large .job-right,
-window.drawer.scale-large .need-why,
-window.drawer.scale-large .need-act,
-window.drawer.scale-large .recent button,
-window.drawer.scale-large textview.log,
-window.drawer.scale-large textview.log text,
-window.drawer.scale-large .hist-callout,
-window.drawer.scale-large .hist-err,
-window.drawer.scale-large button.insp-tag { font-size: 14.5px; }
-window.drawer.scale-large .depot-name,
-window.drawer.scale-large .job-what,
-window.drawer.scale-large .hist-fact .b,
-window.drawer.scale-large button.hist-shot .b { font-size: 15.5px; }
-window.drawer.scale-large .depot-word,
-window.drawer.scale-large .bar-tip,
-window.drawer.scale-large .job-from,
-window.drawer.scale-large .depot-more,
-window.drawer.scale-large .depot-why2,
-window.drawer.scale-large .hist-fact .dim,
-window.drawer.scale-large button.hist-shot .dim { font-size: 13.5px; }
-window.drawer.scale-large .depot-why,
-window.drawer.scale-large .platform,
-window.drawer.scale-large .chips button.chip { font-size: 15px; }
-window.drawer.scale-large .depot-ticks,
-window.drawer.scale-large .hist-stat .k,
-window.drawer.scale-large .hist-day { font-size: 13px; }
