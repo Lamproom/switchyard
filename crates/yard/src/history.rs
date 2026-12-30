@@ -381,35 +381,13 @@ impl History {
         }
         let Some((family, _)) = id.split_once('~') else { return (default, MemFrom::Default) };
         let prefix = format!("{family}~");
-        let mut peaks: [u64; 64] = [0; 64];
-        let mut count = 0usize;
-        let mut most = 0u64;
+        let mut peaks = Vec::new();
         let mut kill: Option<u64> = None;
-        let mut overflow: Option<Vec<u64>> = None;
         for (_, t) in self.tasks.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)) {
-            if let Some(k) = t.mem_kill.as_ref() {
-                kill = Some(kill.map_or(k.cap, |prev| prev.max(k.cap)));
-            }
-            for &m in &t.mems {
-                if m > most {
-                    most = m;
-                }
-                if let Some(v) = overflow.as_mut() {
-                    v.push(m);
-                } else if count < peaks.len() {
-                    peaks[count] = m;
-                } else {
-                    let mut v = Vec::with_capacity(128);
-                    v.extend_from_slice(&peaks);
-                    v.push(m);
-                    overflow = Some(v);
-                }
-                count += 1;
-            }
+            kill = kill.max(t.mem_kill.as_ref().map(|k| k.cap));
+            peaks.extend_from_slice(&t.mems);
         }
-        let _ = most;
-        let slice = overflow.as_deref().unwrap_or(&peaks[..count]);
-        match learn_mem(slice, kill, default) {
+        match learn_mem(&peaks, kill, default) {
             (b, MemFrom::Learned { runs, most, .. }) => (b, MemFrom::Learned { runs, most, like: true }),
             other => other,
         }
@@ -694,6 +672,19 @@ mod tests {
         assert_eq!(h.mem_ask("storefront", d), (d, MemFrom::Default));
         let one = MemFrom::Learned { runs: 1, most: G, like: true };
         assert_eq!(one.note().unwrap(), "learned: most 1.0 GB in 1 run of it with other arguments");
+    }
+
+    /// A batch of many variants once ended the daemon here (2026-12-30).
+    #[test]
+    fn a_command_with_many_siblings_still_learns_from_them() {
+        const G: u64 = GB;
+        let mut h = History::default();
+        for i in 0..200 {
+            h.record_mem(&format!("exec.r.drive~{i:03}"), if i == 150 { 4 * G } else { G });
+            let runs = i as usize + 1;
+            let most = if i >= 150 { 4 * G } else { G };
+            assert_eq!(h.mem_ask("exec.r.drive~new", 16 * G).1, MemFrom::Learned { runs, most, like: true });
+        }
     }
 
     #[test]
