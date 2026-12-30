@@ -108,6 +108,7 @@ struct RepoRow {
 pub struct InspectView {
     pub root: gtk::Box,
     stats: gtk::Box,
+    storage_card: gtk::Box,
     chips: gtk::FlowBox,
     list: gtk::Box,
     scroller: gtk::ScrolledWindow,
@@ -130,6 +131,9 @@ impl InspectView {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
         let stats = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         stats.set_homogeneous(true);
+        let storage_card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        storage_card.add_css_class("agent-storage-card");
+        storage_card.set_visible(false);
         let chips = gtk::FlowBox::new();
         chips.set_selection_mode(gtk::SelectionMode::None);
         chips.set_homogeneous(false);
@@ -145,11 +149,13 @@ impl InspectView {
         scroller.set_propagate_natural_height(true);
         scroller.set_max_content_height(520);
         root.append(&stats);
+        root.append(&storage_card);
         root.append(&chips);
         root.append(&scroller);
         Rc::new(InspectView {
             root,
             stats,
+            storage_card,
             chips,
             list,
             scroller,
@@ -212,6 +218,8 @@ impl InspectView {
         self.group_headers.borrow_mut().clear();
         self.sel_idx.set(None);
         widgets::clear(&self.stats);
+        widgets::clear(&self.storage_card);
+        self.storage_card.set_visible(false);
         while let Some(c) = self.chips.first_child() {
             self.chips.remove(&c);
         }
@@ -263,6 +271,53 @@ impl InspectView {
         self.stats.append(&stat(&human(output), "build output", ""));
     }
 
+    fn render_storage_card(&self, d: &InspectionData) {
+        widgets::clear(&self.storage_card);
+        let Some(st) = &d.agent_storage else {
+            self.storage_card.set_visible(false);
+            return;
+        };
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        top.append(&widgets::label("AGENT STORAGE", &["agent-storage-head"]));
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        top.append(&spacer);
+        top.append(&widgets::label(
+            &format!("{} total · {} reclaimable", human(st.total_bytes), human(st.reclaimable_bytes)),
+            &["agent-storage-val", "num"],
+        ));
+        self.storage_card.append(&top);
+
+        let metrics = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+        metrics.append(&widgets::label(
+            &format!("{} safe merged worktrees ({})", st.safe_worktree_count, human(st.safe_worktree_bytes)),
+            &["agent-storage-meta", "num"],
+        ));
+        metrics.append(&widgets::label(
+            &format!("{} cold jsonl (~{} savings)", st.cold_jsonl_count, human(st.cold_estimated_savings_bytes)),
+            &["agent-storage-meta", "num"],
+        ));
+        metrics.append(&widgets::label(&format!("backup delta: {}", human(st.backup_delta_savings_bytes)), &["agent-storage-meta", "num"]));
+        self.storage_card.append(&metrics);
+
+        if !st.db_bloat_warnings.is_empty() {
+            let warn = widgets::label(&st.db_bloat_warnings.join(" · "), &["agent-storage-warn", "num"]);
+            warn.set_wrap(true);
+            warn.set_xalign(0.0);
+            self.storage_card.append(&warn);
+        }
+
+        if !st.top_projects.is_empty() {
+            let projs = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            for p in st.top_projects.iter().take(3) {
+                let l = widgets::label(&format!("{}  {}", p.project, human(p.total_bytes())), &["agent-storage-proj", "num"]);
+                projs.append(&l);
+            }
+            self.storage_card.append(&projs);
+        }
+        self.storage_card.set_visible(true);
+    }
+
     fn render_chips(self: &Rc<Self>) {
         while let Some(c) = self.chips.first_child() {
             self.chips.remove(&c);
@@ -298,6 +353,8 @@ impl InspectView {
         let data = self.data.borrow().clone();
         let Some(d) = data else {
             widgets::clear(&self.stats);
+            widgets::clear(&self.storage_card);
+            self.storage_card.set_visible(false);
             while let Some(c) = self.chips.first_child() {
                 self.chips.remove(&c);
             }
@@ -308,6 +365,7 @@ impl InspectView {
             return;
         };
         self.render_stats(&d);
+        self.render_storage_card(&d);
         self.render_chips();
 
         if d.repos.is_empty() {

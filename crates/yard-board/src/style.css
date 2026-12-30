@@ -257,3 +257,28 @@ button.insp-tag:hover { color: @ba_fg; }
 button.insp-tag.active { background: @ba_tile_hover; color: @ba_fg; border-color: @ba_accent; }
 .insp-act { border: 1px solid alpha(@ba_caution, 0.5); border-radius: 7px; padding: 2px 9px 3px 9px; color: @ba_caution; }
 .insp-act:hover { background: alpha(@ba_caution, 0.08); }
+.agent-storage-card {
+  background: @ba_tile;
+  border: 1px solid @ba_border;
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+.agent-storage-head { font-size: 0.82em; font-weight: bold; letter-spacing: 1.4px; color: @ba_dim; }
+.agent-storage-val { font-size: 0.96em; font-weight: bold; color: @ba_fg; }
+.agent-storage-meta { font-size: 0.85em; color: @ba_dim; }
+.agent-storage-warn {
+  background: alpha(@ba_caution, 0.14);
+  border: 1px solid alpha(@ba_caution, 0.45);
+  border-radius: 6px;
+  padding: 4px 8px;
+  color: @ba_caution;
+  font-size: 0.85em;
+}
+.agent-storage-proj {
+  background: @ba_well;
+  border: 1px solid @ba_border;
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-size: 0.85em;
+  color: @ba_fg;
+}
