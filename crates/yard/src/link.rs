@@ -90,7 +90,7 @@ fn serve_verb(v: LinkVerb, stager: &mut Option<Result<crate::stage::Stager, Stri
         LinkVerb::ServeCollect { stage, rel, outputs } => {
             let mut send = |c: Chunk| say(&serde_json::to_string(&ChunkLine { file: c }).unwrap_or_default());
             match s.collect(&stage, &rel, &outputs, &mut send) {
-                Ok(n) => Reply::msg(format!("{n} files")),
+                Ok(how) => Reply::msg(how),
                 Err(e) => Reply::err(e),
             }
         }

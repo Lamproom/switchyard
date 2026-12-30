@@ -857,6 +857,9 @@ fn collect(r: &RemoteSpec, stage: &str, reach: &mut Reach, log: &File) -> Result
             if !a.ok {
                 return Ok(Err(a.error.unwrap_or_default()));
             }
+            if let Some(m) = a.message.filter(|m| m.starts_with(crate::stage::LEFT_OUT)) {
+                let _ = writeln!(&mut &*log, "switchyard: {m}");
+            }
             break;
         }
         let Ok(ChunkLine { file: c }) = serde_json::from_str::<ChunkLine>(&line) else { continue };

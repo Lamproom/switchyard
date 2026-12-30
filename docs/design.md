@@ -1157,7 +1157,9 @@ to stderr, leaving stdout the command's own.
    included, so an agent reads what a failure left, then `serve_release`
    marks the stage `collected`. Only what `outputs` names is written, whatever
    the place sends: a link is made only when it leads nowhere outside the
-   outputs, and a link the job left is never written through.
+   outputs, and a link the job left is never written through. A file whose
+   name is not UTF-8 or has a backslash in it is left out, with a line in the
+   log.
 
 **A dropped link loses nothing.** The run goes on at the place whatever
 happens to the sender: the desktop sleeping, a grant running out, the

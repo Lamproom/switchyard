@@ -208,14 +208,14 @@ impl Stager {
     }
 
     /// Sends back what a run left at `outputs` (from `rel`), one chunk at a
-    /// time; how many files there were.
-    pub fn collect(&self, stage: &str, rel: &str, outputs: &[String], send: &mut dyn FnMut(Chunk) -> bool) -> Result<usize, String> {
+    /// time; how it went, in a line.
+    pub fn collect(&self, stage: &str, rel: &str, outputs: &[String], send: &mut dyn FnMut(Chunk) -> bool) -> Result<String, String> {
         let dir = self.dir(stage)?;
         if !rel.is_empty() && !rel_ok(rel) {
             return Err(format!("bad folder {rel}"));
         }
         let base = if rel.is_empty() { dir.join("src") } else { dir.join("src").join(rel) };
-        let mut n = 0;
+        let (mut n, mut odd) = (0, vec![]);
         for o in outputs {
             let o = o.replace('\\', "/");
             let o = o.trim_start_matches("./").trim_end_matches('/');
@@ -226,9 +226,14 @@ impl Stager {
                 continue;
             }
             let mut buf = vec![0u8; CHUNK];
-            n += walk(&base, o, &mut buf, send)?;
+            n += walk(&base, o, &mut buf, send, &mut odd)?;
         }
-        Ok(n)
+        if odd.is_empty() {
+            return Ok(format!("{n} files"));
+        }
+        let more = if odd.len() > 5 { format!(" and {} more", odd.len() - 5) } else { String::new() };
+        odd.truncate(5);
+        Ok(format!("{LEFT_OUT}{}{more}, for a name that is not UTF-8 or has a backslash in it", odd.join(", ")))
     }
 
     /// The requester has what it needs.
@@ -243,8 +248,12 @@ fn entry_ok(p: &str) -> bool {
     rel_ok(p) && (p.starts_with("src/") || (p.starts_with("also/") && p.split('/').count() >= 3))
 }
 
-/// Sends `path` under `base`, a file, link or folder, as chunks.
-fn walk(base: &Path, path: &str, buf: &mut [u8], send: &mut dyn FnMut(Chunk) -> bool) -> Result<usize, String> {
+/// How the line about a collection starts that names what could not be sent.
+pub const LEFT_OUT: &str = "left out: ";
+
+/// Sends `path` under `base`, a file, link or folder, as chunks. What has a
+/// name that does not travel is left out, and named in `odd`.
+fn walk(base: &Path, path: &str, buf: &mut [u8], send: &mut dyn FnMut(Chunk) -> bool, odd: &mut Vec<String>) -> Result<usize, String> {
     let full = base.join(path);
     let m = std::fs::symlink_metadata(&full).map_err(|e| format!("{path}: {e}"))?;
     let gone = || "the link went away".to_string();
@@ -255,18 +264,21 @@ fn walk(base: &Path, path: &str, buf: &mut [u8], send: &mut dyn FnMut(Chunk) -> 
         return if send(c) { Ok(1) } else { Err(gone()) };
     }
     if t.is_dir() {
-        let mut names: Vec<String> = std::fs::read_dir(&full)
-            .map_err(|e| format!("{path}: {e}"))?
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .collect();
+        let mut names: Vec<String> = vec![];
+        for e in std::fs::read_dir(&full).map_err(|e| format!("{path}: {e}"))?.flatten() {
+            match e.file_name().into_string() {
+                Ok(n) if !n.contains('\\') => names.push(n),
+                Ok(n) => odd.push(format!("{path}/{n}")),
+                Err(n) => odd.push(format!("{path}/{}", n.to_string_lossy())),
+            }
+        }
         names.sort();
         if names.is_empty() && !send(Chunk { path: path.into(), dir: true, end: true, ..Default::default() }) {
             return Err(gone());
         }
         let mut n = 0;
         for name in names {
-            n += walk(base, &format!("{path}/{name}"), buf, send)?;
+            n += walk(base, &format!("{path}/{name}"), buf, send, odd)?;
         }
         return Ok(n);
     }
@@ -536,9 +548,23 @@ mod tests {
             got.push(c);
             true
         });
-        assert_eq!(n, Ok(1));
+        assert_eq!(n, Ok("1 files".into()));
         let paths: Vec<(&str, bool)> = got.iter().map(|c| (c.path.as_str(), c.end)).collect();
         assert_eq!(paths, [("out/empty", true), ("out/r.txt", false), ("out/r.txt", true)]);
+        // A name that does not travel is left out, and the rest comes back.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            for n in [&b"a\xe9.txt"[..], b"a\\b.txt"] {
+                std::fs::write(run2.join("src/sub/out").join(std::ffi::OsStr::from_bytes(n)), "x").unwrap();
+            }
+            let mut n = 0;
+            let how = s.collect(&st2, "sub", &["out".into()], &mut |c| {
+                n += usize::from(c.path == "out/r.txt" && c.end);
+                true
+            });
+            assert!(how.as_ref().is_ok_and(|h| h.starts_with(LEFT_OUT) && h.contains("a\\b.txt")) && n == 1, "{how:?}");
+        }
         assert!(s.collect(&st2, "..", &["out".into()], &mut |_| true).is_err());
         s.release(&st2).unwrap();
         assert!(run2.join("collected").exists());
