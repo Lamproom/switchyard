@@ -13,7 +13,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -84,7 +86,11 @@ class Model(app: Application) : AndroidViewModel(app) {
     private var serverNow = 0.0
     private var logPollJob: Job? = null
 
+    /** The app is on the screen: only then is an open log asked for. */
+    private val shown = MutableStateFlow(false)
+
     suspend fun follow(): Unit = coroutineScope {
+        shown.value = true
         launch { tick() }
         var lastAppliedVersion: Long? = null
         var lastAppliedPeerUrl: String? = null
@@ -150,6 +156,7 @@ class Model(app: Application) : AndroidViewModel(app) {
                 }
             }
         } finally {
+            shown.value = false
             lease.close()
         }
     }
@@ -245,6 +252,9 @@ class Model(app: Application) : AndroidViewModel(app) {
             val l = st.logSheet ?: return@update st
             st.copy(logSheet = l.copy(follow = !l.follow))
         }
+        // The poller ends by itself once nothing is followed.
+        val l = _state.value.logSheet ?: return
+        if (l.follow && logPollJob?.isActive != true) startLogPolling(l.id, l.run)
     }
 
     private data class LogDelta(
@@ -265,9 +275,11 @@ class Model(app: Application) : AndroidViewModel(app) {
             var errText: String? = null
             val maxLines = 4_000
             while (true) {
+                shown.first { it }
+                // Opened from a notice, the log is asked for before a hub has answered.
+                val ep = _state.value.activePeer ?: _state.mapNotNull { it.activePeer }.first()
                 val sheet = _state.value.logSheet ?: return@launch
                 if (sheet.id != id || sheet.run != run) return@launch
-                val ep = _state.value.activePeer ?: return@launch
                 try {
                     var reply = withContext(Dispatchers.IO) { Api(ep).log(id, run, offset) }
                     if (offset != null && head != 0L && reply.head != 0L && reply.head != head) {
@@ -352,11 +364,16 @@ class Model(app: Application) : AndroidViewModel(app) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    val following = _state.value.logSheet?.follow == true && run == null
                     _state.update { st ->
                         val cur = st.logSheet ?: return@update st
-                        st.copy(logSheet = cur.copy(loading = false, error = e.message ?: "Log unavailable."))
+                        if (cur.id != id || cur.run != run) return@update st
+                        // What is there stays readable while it is asked for again.
+                        val say = if (following && cur.lines.isNotEmpty()) null else e.message ?: "Log unavailable."
+                        st.copy(logSheet = cur.copy(loading = false, error = say))
                     }
-                    return@launch
+                    if (!following) return@launch
+                    delay(4_000)
                 }
             }
         }
