@@ -2181,11 +2181,13 @@ is an error reply.
 
 `log` reads a task's log (or, with `"run":<id>`, that run's copy in
 History) from byte `from` on, or its last 768 KB from a whole line without
-it, and answers `{"ok":true,"log":{"from":n,"end":n,"text":"..."}}`. The
-next read asks from `end`; an answer whose `from` is not what was asked
+it, and answers `{"ok":true,"log":{"from":n,"end":n,"text":"...","head":n}}`.
+The next read asks from `end`; an answer whose `from` is not what was asked
 means the log started over (a new run) or was cut, and its text is all
-there is now. A task with no log yet answers an empty `log` and a
-`message`. It is how a board reads a log that is on another machine, and
+there is now. `head` names the run the log is of (a hash of its first line,
+0 while unknown): when it changes, the log is another run's that is already
+past `end`, to be read anew. A task with no log yet answers an empty `log`
+and a `message`. It is how a board reads a log that is on another machine, and
 the one log request a read-only link passes on.
 
 `exec` takes `"on":"<place>"` (or `"here"`) for `--on` and `--here`. A run on

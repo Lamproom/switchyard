@@ -1181,14 +1181,20 @@ fn peer_log(id: &str, follow: bool, n: Option<usize>) -> Result<i32> {
     if !follow {
         return Ok(0);
     }
-    let mut at = c.end;
+    let (mut at, mut head) = (c.end, c.head);
     loop {
         std::thread::sleep(Duration::from_millis(1000));
-        let c = ask(Some(at))?;
-        if c.from < at {
+        let mut c = ask(Some(at))?;
+        let another = yard_core::logtail::another_run(head, c.head);
+        if another && c.from > 0 {
+            // From the middle of a new run's log, which is past where the
+            // old one ended: from its start instead.
+            c = ask(Some(0))?;
+        }
+        if another || c.from < at {
             writeln!(out, "----- new run -----")?;
         }
-        at = c.end;
+        (at, head) = (c.end, c.head);
         out.write_all(c.text.as_bytes())?;
         out.flush()?;
     }

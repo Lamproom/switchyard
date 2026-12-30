@@ -3,6 +3,7 @@
   "run": null,
   "from": 0,
   "end": 316,
+  "head": 0,
   "text": "===== step 1/2: build =====\nCompiling atlas-web v0.4.1 (/src)\nFinished release target in 18.4s\n===== step 2/2: deploy =====\nChecking deploy manifest...\nerror[E0308]: mismatched types in deploy config\n--> src/deploy.rs:42:9\n|\n42 |   timeout: \"30s\",\n|            ^^^^^ expected u64, found &str\nexit 101 in step 2 of 2\n",
   "error_line": 5,
   "error_text": "error[E0308]: mismatched types in deploy config",

@@ -33,6 +33,34 @@ pub struct LogChunk {
     pub end: u64,
     /// The bytes as text; anything not UTF-8 is replaced.
     pub text: String,
+    /// Which run's log it is, by its first line (see [`head`]).
+    pub head: u64,
+}
+
+/// How much of a first line tells one log from another.
+const HEAD_BYTES: usize = 1024;
+
+/// Names a log by its first line, which holds what ran and when: a new run
+/// starts its log at the same path, and its length does not tell, since it
+/// can be past the old one's by the next look. 0 until that line is whole,
+/// or from a daemon that does not say. Fits an `i64`, for the phone.
+fn head(f: &mut std::fs::File) -> u64 {
+    let mut buf = Vec::with_capacity(HEAD_BYTES);
+    if f.seek(SeekFrom::Start(0)).is_err() || f.take(HEAD_BYTES as u64).read_to_end(&mut buf).is_err() {
+        return 0;
+    }
+    let line = match memchr::memchr(b'\n', &buf) {
+        Some(n) => &buf[..n],
+        None if buf.len() == HEAD_BYTES => &buf[..],
+        None => return 0,
+    };
+    let h = line.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+    (h >> 1).max(1)
+}
+
+/// Whether two [`head`]s are of two logs, as far as both are known.
+pub fn another_run(a: u64, b: u64) -> bool {
+    a != 0 && b != 0 && a != b
 }
 
 /// A log's bytes from `from` on, or its last [`MAX_BYTES`] from its first
@@ -41,6 +69,7 @@ pub struct LogChunk {
 /// there is no file.
 pub fn chunk(path: &Path, from: Option<u64>) -> Option<LogChunk> {
     let mut f = std::fs::File::open(path).ok()?;
+    let head = head(&mut f);
     let len = f.metadata().ok()?.len();
     let req_from = from.filter(|&fr| fr <= len).unwrap_or(0);
     let (bytes, end) = read_file(&mut f, len, req_from)?;
@@ -49,7 +78,7 @@ pub fn chunk(path: &Path, from: Option<u64>) -> Option<LogChunk> {
         Ok(s) => s,
         Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
     };
-    Some(LogChunk { from: from_pos, end, text })
+    Some(LogChunk { from: from_pos, end, text, head })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -58,6 +87,10 @@ pub struct LogTail {
     lines: Vec<String>,
     total_bytes: usize,
     offset: u64,
+    /// Which run's log the lines are of (see [`head`]).
+    head: u64,
+    /// The next chunk fed is of another run: it starts the lines over.
+    stale: bool,
     /// The last line has no newline yet.
     open_line: bool,
     error: Option<usize>,
@@ -90,13 +123,14 @@ impl LogTail {
     }
 
     fn reload(&mut self) -> bool {
-        let Some((bytes, skip, end)) = read_raw(&self.path, 0) else { return false };
+        let Some((bytes, skip, end, head)) = read_raw(&self.path) else { return false };
         let slice = &bytes[skip..];
         self.lines.clear();
         self.total_bytes = 0;
         split_into(slice, &mut self.lines, &mut self.total_bytes, false);
         self.open_line = !slice.is_empty() && !slice.ends_with(b"\n");
         self.offset = end;
+        self.head = head;
         // The old line number means nothing in the new lines.
         self.error = None;
         self.find_error(0);
@@ -194,9 +228,19 @@ impl LogTail {
     }
 
     /// Takes a chunk of a remote log: what follows the last one, or, when it
-    /// does not start where that one ended, the log anew.
+    /// does not start where that one ended, the log anew. A chunk from the
+    /// middle of another run's log is left alone, and that log asked for from
+    /// its start next.
     pub fn feed(&mut self, c: &LogChunk) -> Change {
-        if self.got && c.from == self.offset {
+        if self.got && !self.stale && c.from > 0 && another_run(self.head, c.head) {
+            self.stale = true;
+            self.offset = 0;
+            return Change::None;
+        }
+        if self.got && !self.stale && c.from == self.offset && !another_run(self.head, c.head) {
+            if self.head == 0 {
+                self.head = c.head;
+            }
             if c.end <= self.offset {
                 return Change::None;
             }
@@ -213,6 +257,8 @@ impl LogTail {
             return if self.trim_head() { Change::Restarted } else { Change::Added(from) };
         }
         self.got = true;
+        self.stale = false;
+        self.head = c.head;
         self.lines.clear();
         self.total_bytes = 0;
         split_into(c.text.as_bytes(), &mut self.lines, &mut self.total_bytes, false);
@@ -232,12 +278,16 @@ impl LogTail {
             Ok(f) => f,
             Err(_) => return Change::None,
         };
+        let head = head(&mut f);
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < self.offset || another_run(self.head, head) || (self.offset == 0 && len > 0) {
+            return if self.reload() { Change::Restarted } else { Change::None };
+        }
         if len == self.offset {
             return Change::None;
         }
-        if len < self.offset || self.offset == 0 {
-            return if self.reload() { Change::Restarted } else { Change::None };
+        if self.head == 0 {
+            self.head = head;
         }
         let Some((bytes, skip, end)) = read_file_raw(&mut f, len, self.offset) else { return Change::None };
         let slice = &bytes[skip..];
@@ -343,12 +393,6 @@ fn split_into(bytes: &[u8], out: &mut Vec<String>, total_bytes: &mut usize, mut 
 
 /// The file from `from`, or its last `MAX_BYTES` from the first whole line,
 /// returning `(buf, skip_offset, end)` so callers avoid memmoving 768 KB.
-fn read_raw(path: &Path, from: u64) -> Option<(Vec<u8>, usize, u64)> {
-    let mut f = std::fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    read_file_raw(&mut f, len, from)
-}
-
 fn read_file_raw(f: &mut std::fs::File, len: u64, from: u64) -> Option<(Vec<u8>, usize, u64)> {
     let start = if len.saturating_sub(from) > MAX_BYTES { len - MAX_BYTES } else { from };
     f.seek(SeekFrom::Start(start)).ok()?;
@@ -357,6 +401,15 @@ fn read_file_raw(f: &mut std::fs::File, len: u64, from: u64) -> Option<(Vec<u8>,
     let end = start + buf.len() as u64;
     let skip = if start > from { memchr::memchr(b'\n', &buf).map_or(0, |p| p + 1) } else { 0 };
     Some((buf, skip, end))
+}
+
+/// A whole log's end as [`read_file_raw`] reads it, and its [`head`].
+fn read_raw(path: &Path) -> Option<(Vec<u8>, usize, u64, u64)> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let head = head(&mut f);
+    let len = f.metadata().ok()?.len();
+    let (buf, skip, end) = read_file_raw(&mut f, len, 0)?;
+    Some((buf, skip, end, head))
 }
 
 fn read_file(f: &mut std::fs::File, len: u64, from: u64) -> Option<(Vec<u8>, u64)> {
@@ -412,6 +465,29 @@ mod tests {
         std::fs::write(&f.0, "").unwrap();
         assert_eq!(t.poll(), Change::Restarted);
         assert_eq!(t.excerpt(), "");
+    }
+
+    #[test]
+    fn a_new_run_that_is_already_longer_starts_the_lines_over() {
+        let f = File::new("longer", "== run 1\nold\n");
+        let mut t = LogTail::open(&f.0).unwrap();
+        let mut far = LogTail::remote("rime.x", "");
+        far.feed(&chunk(&f.0, far.next_from()).unwrap());
+        let new = "== run 2\nnew 1\nnew 2\nnew 3\n";
+        std::fs::write(&f.0, new).unwrap();
+        let want: Vec<&str> = new.lines().collect();
+        assert_eq!(t.poll(), Change::Restarted);
+        assert_eq!(t.lines(), want);
+        // Read over a link, the old lines stay until the new ones are here.
+        assert_eq!(far.feed(&chunk(&f.0, far.next_from()).unwrap()), Change::None);
+        assert_eq!(far.lines(), ["== run 1", "old"]);
+        assert_eq!(far.feed(&chunk(&f.0, far.next_from()).unwrap()), Change::Restarted);
+        assert_eq!(far.lines(), want);
+        // Just as long as the old one.
+        std::fs::write(&f.0, new.replace("run 2", "run 3")).unwrap();
+        assert_eq!(t.poll(), Change::Restarted);
+        assert_eq!(t.lines()[0], "== run 3");
+        assert_eq!(t.poll(), Change::None);
     }
 
     #[test]

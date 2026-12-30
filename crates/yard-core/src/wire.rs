@@ -462,6 +462,8 @@ pub struct LogReply {
     pub run: Option<u64>,
     pub from: u64,
     pub end: u64,
+    /// Which run's log it is: another number than before starts it over.
+    pub head: u64,
     pub text: String,
     pub error_line: Option<usize>,
     pub error_text: Option<String>,
@@ -1233,6 +1235,7 @@ pub fn build_log_reply(id: &str, run: Option<u64>, chunk: LogChunk, phase: Phase
         run,
         from: chunk.from,
         end: chunk.end,
+        head: chunk.head,
         text,
         error_line,
         error_text: error_text.map(String::from),
@@ -1759,7 +1762,7 @@ pub mod demo {
         };
         let err = (id == "atlas-deploy").then_some("error[E0308]: mismatched types in deploy config");
         let phase = if id == "atlas-deploy" { Phase::Failed } else { Phase::Building };
-        build_log_reply(id, None, LogChunk { from: 0, end: text.len() as u64, text: text.into() }, phase, err)
+        build_log_reply(id, None, LogChunk { end: text.len() as u64, text: text.into(), ..Default::default() }, phase, err)
     }
 }
 
@@ -1789,7 +1792,7 @@ mod tests {
 
     #[test]
     fn log_reply_strips_ansi_and_finds_error_line() {
-        let chunk = LogChunk { from: 0, end: 42, text: "line 1\n\x1b[31merror[E0308]: bad\x1b[0m\nok\n".into() };
+        let chunk = LogChunk { end: 42, text: "line 1\n\x1b[31merror[E0308]: bad\x1b[0m\nok\n".into(), ..Default::default() };
         let r = build_log_reply("atlas-deploy", None, chunk, Phase::Failed, Some("error[E0308]: bad"));
         assert_eq!(r.error_line, Some(1));
         assert!(!r.text.contains('\x1b'));

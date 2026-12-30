@@ -580,6 +580,8 @@ data class LogReply(
     val run: Long? = null,
     val from: Long = 0,
     val end: Long = 0,
+    /** Which run's log it is: another number than before starts it over. */
+    val head: Long = 0,
     val text: String = "",
     @SerialName("error_line") val errorLine: Int? = null,
     @SerialName("error_text") val errorText: String? = null,

@@ -258,6 +258,7 @@ class Model(app: Application) : AndroidViewModel(app) {
         logPollJob?.cancel()
         logPollJob = viewModelScope.launch {
             var offset: Long? = null
+            var head = 0L
             var lines = ArrayList<String>()
             var trailing = ""
             var errLine: Int? = null
@@ -268,7 +269,13 @@ class Model(app: Application) : AndroidViewModel(app) {
                 if (sheet.id != id || sheet.run != run) return@launch
                 val ep = _state.value.activePeer ?: return@launch
                 try {
-                    val reply = withContext(Dispatchers.IO) { Api(ep).log(id, run, offset) }
+                    var reply = withContext(Dispatchers.IO) { Api(ep).log(id, run, offset) }
+                    if (offset != null && head != 0L && reply.head != 0L && reply.head != head) {
+                        // A new run's log, already past where the old one ended: all of it.
+                        offset = null
+                        reply = withContext(Dispatchers.IO) { Api(ep).log(id, run, null) }
+                    }
+                    head = reply.head
                     val delta = withContext(Dispatchers.Default) {
                         var changed = false
                         var drop = 0
