@@ -5,11 +5,13 @@ use anyhow::{bail, Context, Result};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::json;
+use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -919,21 +921,30 @@ impl Body {
 trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
 
+/// When the bytes now arriving must have arrived. Kept outside the socket, as
+/// TLS sits between it and the code that reads requests.
+type Deadline = Rc<Cell<Option<Instant>>>;
+
+/// The socket under TLS, so a handshake counts too: with only a timeout per
+/// read, a client that sends a byte now and then holds its seat for hours.
 struct UntilStream {
-    inner: Box<dyn Stream>,
-    deadline: Option<Instant>,
+    tcp: TcpStream,
+    deadline: Deadline,
 }
 
 impl Read for UntilStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if let Some(at) = self.deadline {
-            if Instant::now() > at {
-                return Err(std::io::ErrorKind::TimedOut.into());
-            }
+        let left = match self.deadline.get() {
+            Some(at) => at.saturating_duration_since(Instant::now()),
+            None => ARRIVE,
+        };
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
         }
-        let n = self.inner.read(buf)?;
-        if n > 0 && self.deadline.is_none() {
-            self.deadline = Some(Instant::now() + ARRIVE);
+        self.tcp.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+        let n = self.tcp.read(buf)?;
+        if n > 0 && self.deadline.get().is_none() {
+            self.deadline.set(Some(Instant::now() + ARRIVE));
         }
         Ok(n)
     }
@@ -941,11 +952,11 @@ impl Read for UntilStream {
 
 impl Write for UntilStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.inner.write(buf)
+        self.tcp.write(buf)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
+        self.tcp.flush()
     }
 }
 
@@ -1295,6 +1306,8 @@ fn handle(server: &Server, tcp: TcpStream, tls: Option<Arc<rustls::ServerConfig>
     let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(ARRIVE));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(15)));
+    let deadline: Deadline = Rc::new(Cell::new(Some(Instant::now() + ARRIVE)));
+    let tcp = UntilStream { tcp, deadline: deadline.clone() };
     let stream: Box<dyn Stream> = match tls {
         Some(cfg) => match rustls::ServerConnection::new(cfg) {
             Ok(conn) => Box::new(rustls::StreamOwned::new(conn, tcp)),
@@ -1302,14 +1315,12 @@ fn handle(server: &Server, tcp: TcpStream, tls: Option<Arc<rustls::ServerConfig>
         },
         None => Box::new(tcp),
     };
-    let mut reader = BufReader::with_capacity(8 * 1024, UntilStream { inner: stream, deadline: None });
+    let mut reader = BufReader::with_capacity(8 * 1024, stream);
     loop {
-        reader.get_mut().deadline = if reader.buffer().is_empty() { None } else { Some(Instant::now() + ARRIVE) };
         let req = match read_request(&mut reader) {
             Ok(r) if !r.method.is_empty() => r,
             _ => return,
         };
-        reader.get_mut().deadline = None;
         let (status, body, etag) = route(server, &req, LONG_POLL);
         // Drop unauthenticated or malformed clients immediately instead of holding a seat.
         let keep_alive = !req.close && !matches!(status, 400 | 401 | 405);
@@ -1320,6 +1331,8 @@ fn handle(server: &Server, tcp: TcpStream, tls: Option<Arc<rustls::ServerConfig>
         if !keep_alive {
             return;
         }
+        // The next request may take its time to start, but not to arrive.
+        deadline.set((!reader.buffer().is_empty()).then(|| Instant::now() + ARRIVE));
     }
 }
 
