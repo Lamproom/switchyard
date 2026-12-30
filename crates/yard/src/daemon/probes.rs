@@ -456,19 +456,17 @@ fn limited(mut c: Command, limit: Duration) -> Result<(Option<i32>, String, Stri
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     let mut child = c.spawn().map_err(|e| format!("could not run {name}: {e}"))?;
-    let read = |r: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut s = String::new();
-            if let Some(r) = r {
-                let mut buf = vec![];
-                let _ = r.take(1 << 20).read_to_end(&mut buf);
-                s = String::from_utf8_lossy(&buf).to_string();
-            }
-            s
-        })
+    let out = Heard::of(child.stdout.take());
+    let err = Heard::of(child.stderr.take());
+    // Everything it started, for something that would outlive its answer.
+    #[cfg(unix)]
+    let group = child.id() as i32;
+    let end_group = || {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-group, libc::SIGKILL);
+        }
     };
-    let out = read(child.stdout.take().map(|o| Box::new(o) as Box<dyn Read + Send>));
-    let err = read(child.stderr.take().map(|e| Box::new(e) as Box<dyn Read + Send>));
     let start = Instant::now();
     let mut backoff = Duration::from_millis(1);
     let code = loop {
@@ -479,16 +477,61 @@ fn limited(mut c: Command, limit: Duration) -> Result<(Option<i32>, String, Stri
                 backoff = (backoff * 2).min(Duration::from_millis(50));
             }
             _ => {
-                #[cfg(unix)]
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
-                }
+                end_group();
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = (out.join(), err.join());
                 return Err(format!("no answer in {}", manifest::span_text(limit.as_secs_f64())));
             }
         }
     };
-    Ok((code, out.join().unwrap_or_default(), err.join().unwrap_or_default()))
+    // Something it left in the background may hold its output open for good:
+    // the answer is what came by then, and the check goes on.
+    let until = Instant::now() + LEFTOVER;
+    if !(out.ended(until) && err.ended(until)) {
+        end_group();
+        let until = Instant::now() + LEFTOVER;
+        let _ = out.ended(until) && err.ended(until);
+    }
+    Ok((code, out.text(), err.text()))
+}
+
+/// How long a check's output may stay open after its command ended.
+const LEFTOVER: Duration = Duration::from_millis(500);
+
+/// What a check says on one of its pipes, read as it comes so that it can be
+/// used without waiting for the end.
+struct Heard {
+    said: Arc<Mutex<Vec<u8>>>,
+    end: Receiver<()>,
+}
+
+impl Heard {
+    fn of(from: Option<impl Read + Send + 'static>) -> Heard {
+        let said = Arc::new(Mutex::new(vec![]));
+        let (tx, end) = channel();
+        let to = said.clone();
+        if let Some(mut from) = from {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                while let Ok(n @ 1..) = from.read(&mut buf) {
+                    let Ok(mut s) = to.lock() else { break };
+                    // Past a megabyte it is read and dropped, so that the
+                    // command never blocks on a full pipe.
+                    let room = (1usize << 20).saturating_sub(s.len());
+                    s.extend_from_slice(&buf[..n.min(room)]);
+                }
+                let _ = tx.send(());
+            });
+        }
+        Heard { said, end }
+    }
+
+    /// Whether the pipe closed by then.
+    fn ended(&self, until: Instant) -> bool {
+        !matches!(self.end.recv_timeout(until.saturating_duration_since(Instant::now())), Err(std::sync::mpsc::RecvTimeoutError::Timeout))
+    }
+
+    fn text(&self) -> String {
+        self.said.lock().map(|s| String::from_utf8_lossy(&s).to_string()).unwrap_or_default()
+    }
 }

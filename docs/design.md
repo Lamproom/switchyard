@@ -627,7 +627,9 @@ host has no system battery.
 
 `yard probes` prints each probe with its lamp ("up since 09:12", "down since
 03:40: HTTP 502", "failing since 03:41, held behind proxy") and
-exits 1 while any is down; `--json` prints the snapshot's `probes`.
+exits 1 while any is down; `--json` prints the snapshot's `probes`. A `cmd`
+that leaves something running in the background is answered by what it said
+half a second after it ended, and what it left is killed.
 
 ### Anchoring
 
