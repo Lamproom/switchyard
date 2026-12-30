@@ -474,7 +474,9 @@ impl Daemon {
         let unseen_cores = unseen.iter().map(|j| typical(j)).sum::<Option<f32>>();
         let unseen_mem = unseen.iter().map(|j| self.line_mem(j).0).sum::<u64>();
         let (load, used) = place_load(v, unseen_cores, unseen_mem);
-        let ask = self.mem_ask(head).0;
+        let ask = self.mem_need(head);
+        // A quick job counts what is too new to judge there at what it uses now.
+        let load = load.or_else(|| self.is_quick(head).then_some(v.cores_used));
         fits(v.cores, v.mem, load, used, typical(&head.id).unwrap_or(0.0), v.mem.map_or(ask, |m| ask.min(m)))
     }
 
@@ -483,8 +485,7 @@ impl Daemon {
     /// memory. What it judges its room by and tells the machines that send
     /// it jobs.
     fn served_load(&self, jobs: &[String]) -> (Option<f32>, u64) {
-        let cores = jobs.iter().map(|j| self.line_load(j)).sum::<Option<f32>>();
-        (cores, jobs.iter().map(|j| self.line_mem(j).0).sum())
+        (self.lane_load(jobs, false), jobs.iter().map(|j| self.line_mem(j).0).sum())
     }
 
     /// Whether the served lane can take `head` now, by the line's own rules:
@@ -512,8 +513,9 @@ impl Daemon {
         }
         let (cores, mem) = capacity(&cfg, &probe);
         let (load, used) = self.served_load(&jobs);
+        let load = load.or_else(|| self.is_quick(head).then(|| self.lane_load(&jobs, true)).flatten());
         let head_cores = self.history.typical_cores(&self.stats_of(&head.id)).unwrap_or(0.0);
-        fits(Some(cores), Some(mem), load, used, head_cores, self.mem_ask(head).0.min(mem))
+        fits(Some(cores), Some(mem), load, used, head_cores, self.mem_need(head).min(mem))
     }
 
     /// Asks this machine's Docker what it has for the served lane, off the

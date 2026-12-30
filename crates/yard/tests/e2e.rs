@@ -1494,6 +1494,51 @@ fn a_quick_job_passes_one_that_waits_and_an_unknown_one_does_not() {
     sb.wait_for("huge", &["ok", "idle"], 60);
 }
 
+/// A quick job does not wait for a build to be old enough to judge, and one
+/// that is over before it was measured has a record all the same.
+#[test]
+fn a_quick_job_starts_beside_a_build_too_new_to_judge() {
+    let mut sb = Sandbox::new("unjudged");
+    sb.stop_daemon();
+    std::fs::write(sb.root.join("state/state.json"), r#"{"tasks":{"light-b":{"cpus":[0.1],"durations":[2.0]}}}"#).unwrap();
+    sb.start();
+    sb.run("light-a");
+    sb.wait_for("light-a", &["building"], 10);
+    sb.run("light-c");
+    sb.run("light-b");
+    sb.wait_for("light-b", &["building", "ok"], 10);
+    assert_eq!(sb.task("light-a")["phase"], "building");
+    assert!(["queued", "waiting"].contains(&sb.task("light-c")["phase"].as_str().unwrap_or("")), "{}", sb.task("light-c"));
+    sb.wait_for("light-c", &["ok", "idle"], 60);
+
+    let argv = [cmds::SH[0], cmds::SH[1], "echo brief"].map(String::from);
+    let o = sb.cmd().current_dir(sb.root.join("work")).args(["exec", "--"]).args(&argv).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    sb.stop_daemon();
+    let state: Value = serde_json::from_str(&std::fs::read_to_string(sb.root.join("state/state.json")).unwrap()).unwrap();
+    let seen = &state["tasks"][yard_core::manifest::exec_stats(&argv, "work")];
+    assert_eq!((seen["mems"].as_array().map(Vec::len), seen["cpus"].as_array().map(Vec::len)), (Some(1), Some(1)), "{state}");
+}
+
+/// A task its manifest no longer has goes when its run ends, its schedule
+/// with it.
+#[test]
+fn a_task_deleted_while_it_runs_goes_when_it_ends() {
+    let sb = Sandbox::new("leaving");
+    let file = sb.root.join("config/tasks.d/gone.toml");
+    let work = sb.root.join("work").to_string_lossy().replace('\\', "/");
+    std::fs::write(&file, format!("[task.gone]\ndir = \"{work}\"\nschedule = \"every 1h\"\nsteps = [\"{}\"]\n", cmds::sleep(4))).unwrap();
+    sb.cmd().arg("reload").output().unwrap();
+    sb.run("gone");
+    sb.wait_for("gone", &["building"], 10);
+    std::fs::remove_file(&file).unwrap();
+    sb.cmd().arg("reload").output().unwrap();
+    let t = sb.task("gone");
+    assert_eq!((t["phase"].as_str(), t["schedule"].as_str()), (Some("building"), None), "{t}");
+    until("it to go", 20, || sb.task("gone").is_null());
+    assert_eq!(outcomes(&sb, "gone"), ["ok"]);
+}
+
 #[test]
 fn an_unseen_exec_variant_passes_using_its_siblings_history() {
     let mut sb = Sandbox::new("quick-sib");

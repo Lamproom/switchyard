@@ -258,19 +258,27 @@ running when all of these hold:
   this run or a recent good one, and never past its cap (the whole cap while
   it has no good build on record and has run under two minutes).
 
+An exec nobody has seen, whose cap is the default, counts as 4 GB here and on
+a place, not as its whole cap: of 700 such jobs in four days of 2026-12, nine
+in ten stayed under 2.6 GB, and they waited 45 hours between them for 16 GB
+each. Its cap stays the default. A clean build that ends within 5 seconds may
+be over before it was measured; it goes on record as one core and 256 MB, so
+it has a record next time.
+
 Heavy builds are FIFO with one exception, the quick lane: a job whose
 usual run (the median of its last clean ones, or for an unseen `yard exec`
 variant, the slowest sibling's median in the same command family and repo) is
 at most `mainline.quick` seconds (default 300) and whose memory is known
 (learned from its runs, its siblings, or asked for with `--mem` or `mem`) may
 start past jobs that wait ahead of it, whenever a lane has room for it by the
-rules above. A waiting job holds its
+rules above, where a build too new to judge counts at the cores it uses now
+instead of closing the lane. A waiting job holds its
 lanes against everything else behind it. Before this, a 20-second test suite
 could wait five hours behind a batch job that waited for memory; quick jobs
 end long before the one they pass would have started, so it loses minutes at
 most. `quick = 0` keeps the queue strictly in order.
 
-A newcomer is too new to judge, so jobs join one at a time. A single-threaded
+A newcomer is too new to judge, so longer jobs join one at a time. A single-threaded
 test suite no longer holds a four-second test and a release script behind
 it, and a build that fills the cores still runs alone. `share_cores = 0`
 keeps one build at a time.

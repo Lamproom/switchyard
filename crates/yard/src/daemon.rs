@@ -55,6 +55,19 @@ const CPU_WINDOW: usize = 20;
 /// line judges how busy it is: long enough to see a compiler past its
 /// single-threaded start.
 const SETTLE_SECS: f64 = 120.0;
+/// A clean build shorter than this may end between two samples. It then goes
+/// on record at these figures: without a record it would ask for the default
+/// memory and close the line to every job beside it, each time it ran.
+const BRIEF_SECS: f64 = 5.0;
+const BRIEF_CORES: f32 = 1.0;
+const BRIEF_MEM: u64 = 256 << 20;
+/// What the line counts an exec at that was never seen before, whose cap is
+/// the default. Of 700 such jobs in four days of 2026-12 half stayed under
+/// 0.7 GB and nine in ten under 2.6 GB, and they waited 45 hours for 16 GB
+/// each. The cap stays the default, and `min_free` is there for the rest.
+const UNSEEN_MEM: u64 = 4 << 30;
+/// How long a `peers` subscription goes without a line.
+const PEERS_REPEAT: Duration = Duration::from_secs(30);
 /// Under this many cores a build is doing nothing: a test waiting on a
 /// socket, a lock or a child that never comes. Its runner's own polling
 /// and a container's idle bookkeeping stay well below it.
@@ -1517,6 +1530,15 @@ impl Daemon {
         }
     }
 
+    /// What the line takes `def` to need when it looks for room: what it asks
+    /// for, or less for an exec nobody has seen yet.
+    fn mem_need(&self, def: &TaskDef) -> u64 {
+        match self.mem_ask(def) {
+            (cap, MemFrom::Default) if def.origin == manifest::Origin::Exec => cap.min(UNSEEN_MEM),
+            (ask, _) => ask,
+        }
+    }
+
     /// What a task is while nothing of it runs: red for a failure nobody has
     /// acknowledged, idle otherwise.
     fn rest(&mut self, id: &str) {
@@ -2346,11 +2368,11 @@ impl Daemon {
     fn here_room(&self, head: &TaskDef, mem: sys::MemInfo) -> Room {
         let mut min_free = self.cfg.mainline.min_free_bytes();
         if !self.mainline.is_empty() {
-            if !self.can_share(&head.id) {
+            if !self.can_share(head) {
                 return Room::Full;
             }
             let running: Vec<(u64, u64)> = self.mainline.iter().map(|id| self.line_mem(id)).collect();
-            min_free = share_needs(min_free, self.mem_ask(head).0, &running);
+            min_free = share_needs(min_free, self.mem_need(head), &running);
         }
         if mem.available < min_free {
             if !self.mainline.is_empty() {
@@ -2372,20 +2394,31 @@ impl Daemon {
     /// Whether `head` may start beside the builds already on the main line:
     /// there is a free place, every build there has run long enough (or
     /// often enough) to judge, and together with what `head` used last time
-    /// they stay under `share_cores`.
-    fn can_share(&self, head: &str) -> bool {
+    /// they stay under `share_cores`. A quick job does not wait for a build
+    /// too new to judge: that one counts at what it uses now, since the job is
+    /// over before a wrong guess costs anyone much.
+    fn can_share(&self, head: &TaskDef) -> bool {
         let cfg = &self.cfg.mainline;
         if cfg.share_cores <= 0.0 || self.mainline.len() >= cfg.max_jobs.max(1) {
             return false;
         }
-        let mut load = 0.0;
-        for id in &self.mainline {
-            match self.line_load(id) {
-                Some(l) => load += l,
-                None => return false,
-            }
+        let Some(load) = self.lane_load(&self.mainline, self.is_quick(head)) else { return false };
+        load + self.history.typical_cores(&self.stats_of(&head.id)).unwrap_or(0.0) <= cfg.share_cores
+    }
+
+    /// What a lane's builds use together: None while one is too new to judge,
+    /// unless `live`, which counts such a one at what it uses now.
+    fn lane_load(&self, jobs: &[String], live: bool) -> Option<f32> {
+        jobs.iter().map(|id| self.line_load(id).or_else(|| live.then(|| self.live_load(id)))).sum()
+    }
+
+    /// The cores a build uses now, averaged over `CPU_WINDOW`.
+    fn live_load(&self, id: &str) -> f32 {
+        let Some(r) = self.rt.get(id) else { return 0.0 };
+        match r.cpu_hist.len() {
+            0 => r.meta.as_ref().and_then(|m| m.busiest).unwrap_or(0.0),
+            n => r.cpu_hist.iter().sum::<f32>() / n as f32,
         }
-        load + self.history.typical_cores(&self.stats_of(head)).unwrap_or(0.0) <= cfg.share_cores
     }
 
     /// What a main line build may come to use, as far as anyone can tell, and
@@ -2399,7 +2432,13 @@ impl Daemon {
         let cap = meta.and_then(|m| m.mem_cap).unwrap_or(self.cfg.mainline.mem_bytes());
         let seen = meta.and_then(|m| m.peak).unwrap_or(0);
         let settled = meta.is_some_and(|m| now() - m.started >= SETTLE_SECS);
-        (expected_mem(cap, seen, self.history.largest(&self.stats_of(id)), settled), r.and_then(|r| r.mem).unwrap_or(0))
+        let known = self.history.largest(&self.stats_of(id));
+        let need = match self.def(id) {
+            // Unseen: what it was let in at, or more once it shows more.
+            Some(d) if known.is_none() && !settled => self.mem_need(d).max(seen.saturating_add(seen / 2)).min(cap),
+            _ => expected_mem(cap, seen, known, settled),
+        };
+        (need, r.and_then(|r| r.mem).unwrap_or(0))
     }
 
     /// Cores a build on the main line uses, as far as anyone can tell: what
@@ -2411,8 +2450,7 @@ impl Daemon {
     fn line_load(&self, id: &str) -> Option<f32> {
         let r = self.rt.get(id)?;
         let m = r.meta.as_ref()?;
-        let now_load =
-            if r.cpu_hist.is_empty() { m.busiest.unwrap_or(0.0) } else { r.cpu_hist.iter().sum::<f32>() / r.cpu_hist.len() as f32 };
+        let now_load = self.live_load(id);
         // A stalled build uses what it uses: nothing. Counted at its usual
         // cores, a hung test kept a place full for 61 hours (2026-12).
         if r.stalled {
@@ -2969,10 +3007,13 @@ impl Daemon {
         }
         if code == 0 {
             self.history.record_duration(def.stats_id(), secs);
-            if let Some(b) = self.rt(&def.id).meta.as_ref().and_then(|m| m.busiest) {
+            let r = self.rt(&def.id);
+            let sampled = (!r.cpu_hist.is_empty()).then(|| r.cpu_hist.iter().sum::<f32>() / r.cpu_hist.len() as f32);
+            let (busiest, peak) = r.meta.as_ref().map(|m| (m.busiest, m.peak)).unwrap_or_default();
+            if let Some(b) = busiest.or(sampled).or((secs < BRIEF_SECS).then_some(BRIEF_CORES)) {
                 self.history.record_cpu(def.stats_id(), b);
             }
-            if let Some(p) = self.rt(&def.id).meta.as_ref().and_then(|m| m.peak) {
+            if let Some(p) = peak.or((secs < BRIEF_SECS).then_some(BRIEF_MEM)) {
                 self.history.record_mem(def.stats_id(), p);
             }
             if rec.run_cmd.is_some() {
