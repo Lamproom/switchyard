@@ -690,7 +690,7 @@ impl Board {
                         ToggleAction::Open | ToggleAction::Switch => self.show(anchor),
                         ToggleAction::Ignore => {}
                     },
-                    Event::Bar(_) | Event::RhSnapshot { .. } | Event::Undecoded { state: false } => {}
+                    Event::Bar(_) | Event::Peers { .. } | Event::RhSnapshot { .. } | Event::Undecoded { state: false } => {}
                     Event::Undecoded { state: true } => self
                         .notice
                         .set_standing(Some(("The daemon sent something this board cannot read: restart the board.", Tone::Error))),

@@ -527,6 +527,20 @@ impl Daemon {
             .collect()
     }
 
+    /// What a `peers` subscription tells of each peer.
+    pub(super) fn peer_briefs(&self) -> Vec<PeerBrief> {
+        self.peers
+            .iter()
+            .map(|p| PeerBrief {
+                name: p.cfg.name.clone(),
+                host: p.cfg.host.clone(),
+                state: p.state.into(),
+                reason: p.reason.clone(),
+                health: p.copy.health.clone(),
+            })
+            .collect()
+    }
+
     /// Hangs up on every peer, as the daemon stops.
     pub(super) fn close_peers(&mut self) {
         for p in &self.peers {

@@ -930,9 +930,23 @@ fn a_peer_is_linked_copied_lost_and_found_again() {
     until("the hook", 10, || std::fs::read_to_string(&heard).is_ok_and(|t| !t.is_empty()));
     assert_eq!(std::fs::read_to_string(&heard).unwrap().trim(), "bee.bad failed bee");
 
+    // A client that follows only the peers is told at once and on a change.
+    let peers = {
+        use std::io::{BufRead, Write};
+        let mut s = std::os::unix::net::UnixStream::connect(a.root.join("run/yard.sock")).unwrap();
+        s.set_read_timeout(Some(limit(20))).unwrap();
+        s.write_all(b"{\"cmd\":\"subscribe\",\"kind\":\"peers\"}\n").unwrap();
+        let mut lines = std::io::BufReader::new(s).lines();
+        move || -> Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() }
+    };
+    let mut peers = peers;
+    assert_eq!(peers(), serde_json::json!({"event": "peers", "peers": [{"name": "bee", "host": "b.example", "state": "up"}]}));
+
     // Gone, then back.
     b.stop_daemon();
     until("bee unreachable", 20, || peer(&a)["state"] == "down");
+    let said = peers();
+    assert!(said["peers"][0]["state"] == "down" && said["peers"][0]["reason"].is_string(), "{said}");
     let o = a.cmd().arg("peers").output().unwrap();
     assert_eq!(o.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&o.stdout).contains("unreachable since"), "{o:?}");

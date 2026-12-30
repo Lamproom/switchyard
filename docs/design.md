@@ -2108,6 +2108,7 @@ and stream events.
 {"cmd":"peer_rh_watch","peer":"rime"}
 {"cmd":"toggle","anchor":{"monitor":"DP-2","edge":"bottom","x":2310,"y":1428,"reserved":[0,0,0,24]}}
 {"cmd":"subscribe","kind":"board"}
+{"cmd":"subscribe","kind":"peers"}
 ```
 
 Every reply and every snapshot carries `version`, the protocol the daemon
@@ -2125,7 +2126,12 @@ Events on a subscription are `{"event":"snapshot",...}` (full state),
 `{"event":"show","anchor":...}`, `{"event":"hide"}` and
 `{"event":"toggle","anchor":...}`. A watched peer's live Roundhouse stream
 sends `{"event":"rh_snapshot","snap":{...}}`. The bar subscription receives only
-`{"event":"bar",...}` lines, already in waybar's JSON format.
+`{"event":"bar",...}` lines, already in waybar's JSON format. A `peers`
+subscription receives only `{"event":"peers","peers":[...]}`, each peer's
+`name`, `host`, `state`, `reason` and Roundhouse `health` (the last two left
+out when empty): at once, when any of those changes (a health that only moved
+its `now` has not), and again at least every 30 seconds. It is local, not for
+`yard link`. A daemon older than 0.17 answers it with an error.
 
 `exec` answers with the `task` and the `run` it started; every request is a
 run of its own. `follow`, and `exec` with `"follow":true` after its reply,

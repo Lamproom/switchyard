@@ -1190,6 +1190,9 @@ impl Daemon {
                 consider_wall(&mut best, p.next_try());
             }
         }
+        if self.subs.iter().any(|s| s.kind == SubKind::Peers) {
+            consider_instant(&mut best, self.peers_said + PEERS_REPEAT);
+        }
         for def in &self.tasks {
             if def.schedule.is_some() {
                 if let Some(at) = self.rt.get(&def.id).and_then(|r| r.next_due) {
@@ -2017,6 +2020,11 @@ impl Daemon {
                 bytes.push(b'\n');
                 Arc::new(bytes)
             }
+            SubKind::Peers => {
+                sub.last = Some(self.peers_key());
+                self.peers_said = Instant::now();
+                self.peers_frame()
+            }
             _ => self.cached_snapshot(false).1,
         };
         let (ack_tx, ack_rx) = sync_channel(1);
@@ -2040,6 +2048,39 @@ impl Daemon {
             if self.pending_board.is_none() {
                 self.pending_board = pending;
             }
+        }
+    }
+
+    /// What has to change for a `peers` subscription to get a line.
+    fn peers_key(&self) -> String {
+        serde_json::to_string(&self.peer_briefs().iter().map(PeerBrief::steady).collect::<Vec<_>>()).unwrap_or_default()
+    }
+
+    fn peers_frame(&self) -> Arc<Vec<u8>> {
+        let mut bytes = serde_json::to_vec(&Event::Peers { peers: self.peer_briefs() }).unwrap_or_default();
+        bytes.push(b'\n');
+        Arc::new(bytes)
+    }
+
+    /// Tells the `peers` subscriptions what changed, or the same again after
+    /// `PEERS_REPEAT`.
+    fn tell_peers(&mut self, changed: bool) {
+        let again = self.peers_said.elapsed() >= PEERS_REPEAT;
+        if !(changed || again) || !self.subs.iter().any(|s| s.kind == SubKind::Peers) {
+            return;
+        }
+        let key = self.peers_key();
+        let mut frame = None;
+        for i in 0..self.subs.len() {
+            if self.subs[i].kind != SubKind::Peers || (!again && self.subs[i].last.as_deref() == Some(key.as_str())) {
+                continue;
+            }
+            let f = frame.get_or_insert_with(|| self.peers_frame()).clone();
+            self.subs[i].last = Some(key.clone());
+            self.subs[i].slot.push_latest(f);
+        }
+        if again {
+            self.peers_said = Instant::now();
         }
     }
 
@@ -4849,6 +4890,7 @@ impl Daemon {
         }
         self.tell_followers();
         self.subs.retain(|s| !s.slot.is_dead());
+        self.tell_peers(self.dirty);
         if (!self.dirty && !self.dirty_sample) || self.subs.is_empty() {
             if self.dirty || self.dirty_sample {
                 self.snap_cache = None;
@@ -4893,6 +4935,7 @@ impl Daemon {
                     }
                 }
                 SubKind::Board if !self.board_visible => {}
+                SubKind::Peers => {}
                 _ => {
                     if let Some(ref sf) = snap_frame {
                         s.slot.push_latest(sf.clone());

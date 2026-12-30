@@ -30,6 +30,9 @@ pub enum SubKind {
     Board,
     Bar,
     Snapshot,
+    /// The peers and their health only ([`PeerBrief`]): for a client that
+    /// needs no tasks, and so no line for every change to one.
+    Peers,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -396,6 +399,11 @@ pub enum Event {
         anchor: Option<Anchor>,
     },
     Bar(BarLine),
+    /// What a `peers` subscription gets: at once, when one of them changes,
+    /// and again after a while without a change.
+    Peers {
+        peers: Vec<PeerBrief>,
+    },
     /// A live Roundhouse snapshot streamed from a watched peer.
     RhSnapshot {
         snap: serde_json::Value,
@@ -416,6 +424,34 @@ impl Event {
             let kind = serde_json::from_str::<serde_json::Value>(line).ok().and_then(|v| Some(v.get("event")?.as_str()?.to_string()));
             Event::Undecoded { state: kind.is_none_or(|k| k == "snapshot") }
         })
+    }
+}
+
+/// A peer as a `peers` subscription tells it: the fields of the snapshot's
+/// [`crate::model::PeerView`] of the same names.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct PeerBrief {
+    pub name: String,
+    pub host: String,
+    pub state: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health: Option<serde_json::Value>,
+}
+
+impl PeerBrief {
+    /// Without the clock readings in its health, which move on their own.
+    pub fn steady(&self) -> PeerBrief {
+        let mut b = self.clone();
+        if let Some(h) = b.health.as_mut().and_then(|h| h.as_object_mut()) {
+            h.remove("now");
+            if let Some(s) = h.get_mut("summary").and_then(|s| s.as_object_mut()) {
+                s.remove("now");
+            }
+        }
+        b
     }
 }
 
