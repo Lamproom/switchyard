@@ -77,7 +77,8 @@ impl WirePalette {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct LampLine {
-    /// "idle", "ok", "running", "queued", "building", "overdue" or "failed".
+    /// "idle", "ok", "running", "queued", "building", "overdue", "failed" or
+    /// "offline".
     pub state: String,
     pub count: usize,
     pub tooltip: String,
@@ -373,6 +374,9 @@ pub struct MachineLine {
 pub struct Screen {
     pub wire: u32,
     pub version: u64,
+    /// The daemon does not answer: the rest is how things stood before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub away: bool,
     pub read_only: bool,
     pub now: f64,
     pub machine: String,
@@ -435,6 +439,9 @@ pub struct GlancePeer {
 pub struct Glance {
     pub wire: u32,
     pub version: u64,
+    /// As in [`Screen::away`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub away: bool,
     pub now: f64,
     pub machine: String,
     pub lamp: LampLine,
@@ -573,6 +580,19 @@ fn job_mem_and_cores(place: Option<&PlaceView>, id: &str) -> (Option<u64>, Optio
 /// list, mainline plan, task index, monitor groups, and need lines.
 pub fn build_screen_and_glance(snap: &Snapshot, version: u64, read_only: bool, palette: WirePalette) -> (Screen, Glance) {
     build_screen_inner(snap, version, read_only, palette, true)
+}
+
+/// Makes both say that the daemon is away, in the fields an app from before
+/// `away` shows too.
+pub fn mark_away(screen: &mut Screen, glance: &mut Glance) {
+    let say = "Switchyard is not running here: this is how it stood before";
+    let lamp = LampLine { state: "offline".into(), count: 0, tooltip: say.into() };
+    screen.away = true;
+    screen.lamp = lamp.clone();
+    screen.notices.insert(0, say.into());
+    glance.away = true;
+    glance.lamp = lamp;
+    glance.summary = "Switchyard is not running".into();
 }
 
 pub fn build_screen(snap: &Snapshot, version: u64, read_only: bool, palette: WirePalette) -> Screen {
@@ -1045,6 +1065,7 @@ fn build_screen_inner(snap: &Snapshot, version: u64, read_only: bool, palette: W
         Glance {
             wire: VERSION,
             version,
+            away: false,
             now,
             machine: machine.clone(),
             lamp: lamp.clone(),
@@ -1064,6 +1085,7 @@ fn build_screen_inner(snap: &Snapshot, version: u64, read_only: bool, palette: W
     let screen = Screen {
         wire: VERSION,
         version,
+        away: false,
         read_only,
         now,
         machine,
@@ -1154,6 +1176,7 @@ pub fn build_glance(snap: &Snapshot, version: u64) -> Glance {
     Glance {
         wire: VERSION,
         version,
+        away: false,
         now,
         machine,
         lamp: lamp_line(snap),

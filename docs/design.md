@@ -1515,6 +1515,11 @@ keep alive), `/v1/screen` and `/v1/glance` return `ETag` and honor
 `/v1/history`, `/v1/inspection`, and `/v1/log/*` compress responses >= 512 bytes
 when the client sends `Accept-Encoding: gzip`.
 
+It follows the daemon only while a phone asks (and for three minutes after),
+so an idle viewer costs nothing. When the daemon goes, screen and glance say
+`"away": true`, with the lamp `offline` and a notice in front of how things
+stood; the app then tries its next hub, and says so when it has none.
+
 | Route | Purpose |
 |---|---|
 | `GET /v1/hello` | Wire version, current screen version, machine name, `read_only` and `daemon_ok` flags. |

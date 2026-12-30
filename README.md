@@ -162,8 +162,8 @@ cargo build && examples/demo/run-demo.sh
 ## On your phone
 
 Switchyard includes a read-only Android viewer app (`android/`) that follows one
-or more hosts running `yard serve`, failing over automatically when a hub goes
-down. Add `[phone]` to `config.toml` (optional `cert` and `key` for HTTPS),
+or more hosts running `yard serve`, failing over automatically when a hub or its
+daemon goes down. Add `[phone]` to `config.toml` (optional `cert` and `key` for HTTPS),
 enable `packaging/switchyard-serve.service`, and run `yard pair` to print the
 pairing link and QR code.
 

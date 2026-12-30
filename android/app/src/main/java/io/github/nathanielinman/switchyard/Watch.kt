@@ -21,7 +21,14 @@ class Watch(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, param
         val peers = orderedPeers(Store.peers(applicationContext), Store.preferredUrl(applicationContext))
         if (peers.isEmpty()) return Result.success()
         val glance = withContext(Dispatchers.IO) {
-            peers.firstNotNullOfOrNull { ep -> runCatching { Api(ep).glance() }.getOrNull() }
+            // A hub whose daemon is down only knows how things stood: another one first.
+            var stale: Glance? = null
+            for (ep in peers) {
+                val g = runCatching { Api(ep).glance() }.getOrNull() ?: continue
+                if (!g.away) return@withContext g
+                stale = stale ?: g
+            }
+            stale
         } ?: return Result.success()
         Store.setGlance(applicationContext, glance)
         WidgetProvider.update(applicationContext)

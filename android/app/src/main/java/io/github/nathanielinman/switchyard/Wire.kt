@@ -381,6 +381,8 @@ data class ProblemLine(
 data class Screen(
     val wire: Int = 1,
     val version: Long = 0,
+    /** The hub's daemon does not answer: the rest is how things stood before. */
+    val away: Boolean = false,
     @SerialName("read_only") val readOnly: Boolean = false,
     val now: Double = 0.0,
     val machine: String = "",
@@ -445,6 +447,7 @@ data class GlancePeer(
 data class Glance(
     val wire: Int = 1,
     val version: Long = 0,
+    val away: Boolean = false,
     val now: Double = 0.0,
     val machine: String = "",
     val lamp: LampLine = LampLine(),

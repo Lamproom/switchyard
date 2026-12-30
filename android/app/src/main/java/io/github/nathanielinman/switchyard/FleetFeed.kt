@@ -119,7 +119,7 @@ object FleetFeed {
             if (idx > 0 && SystemClock.elapsedRealtime() - lastPreferredProbe >= 30_000) {
                 lastPreferredProbe = SystemClock.elapsedRealtime()
                 val primary = ordered.first()
-                val ok = runCatching { withContext(Dispatchers.IO) { Api(primary).hello() } }.isSuccess
+                val ok = runCatching { withContext(Dispatchers.IO) { Api(primary).hello() } }.getOrNull()?.daemonOk == true
                 currentCoroutineContext().ensureActive()
                 if (gen != lastGeneration) return
                 if (ok) {
@@ -159,6 +159,25 @@ object FleetFeed {
                                 problem = "${endpoint.displayName} speaks a newer wire version (${screen.wire}). Update this app.",
                             )
                             backoffDelay(gen, 10_000)
+                            continue
+                        }
+                        // Its Switchyard is down and the screen is how it stood before:
+                        // another hub may know better, and none is said to be live.
+                        if (screen.away) {
+                            offline += endpoint.displayName
+                            val more = ordered.size > 1
+                            if (more) idx = (idx + 1) % ordered.size
+                            lastVersion = null
+                            lastEtag = null
+                            _updates.value = FleetSnapshot(
+                                activePeer = endpoint,
+                                offlinePeers = offline.toList(),
+                                screen = _updates.value.screen?.takeIf { more } ?: screen,
+                                problem = "Switchyard is not running on ${endpoint.displayName}.",
+                                receivedAtMs = _updates.value.receivedAtMs.takeIf { more } ?: 0L,
+                            )
+                            backoffDelay(gen, backoffMs.coerceAtLeast(3_000).coerceAtMost(30_000))
+                            backoffMs = (backoffMs * 2).coerceAtMost(30_000)
                             continue
                         }
                         offline.remove(endpoint.displayName)

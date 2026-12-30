@@ -488,6 +488,8 @@ struct Current {
     built_at: Instant,
     machine: String,
     daemon_ok: bool,
+    /// The daemon is followed, and has said something since it was.
+    live: bool,
     snap: Arc<Snapshot>,
     built_ver: u64,
     screen_json: Arc<String>,
@@ -502,6 +504,9 @@ struct Server {
     daemon_epoch: std::sync::atomic::AtomicU64,
     current: Mutex<Current>,
     changed: Condvar,
+    /// When a phone last asked for something.
+    asked_at: Mutex<Instant>,
+    wanted: Condvar,
     inspection_cache: Mutex<Option<CachedPayload>>,
     history_cache: Mutex<Option<CachedPayload>>,
 }
@@ -523,6 +528,7 @@ impl Server {
                 built_at: Instant::now(),
                 machine,
                 daemon_ok: true,
+                live: demo,
                 snap: Arc::new(snap),
                 built_ver: version,
                 screen_json,
@@ -531,6 +537,8 @@ impl Server {
                 glance_gz: None,
             }),
             changed: Condvar::new(),
+            asked_at: Mutex::new(Instant::now()),
+            wanted: Condvar::new(),
             inspection_cache: Mutex::new(None),
             history_cache: Mutex::new(None),
         }
@@ -548,12 +556,52 @@ impl Server {
         self.token_override.clone().or_else(current_token)
     }
 
+    /// The daemon went or came back. The screen says which, so it is a new one.
     fn set_daemon_ok(&self, ok: bool) {
         let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        cur.live = false;
         if cur.daemon_ok != ok {
             cur.daemon_ok = ok;
-            self.changed.notify_all();
+            cur.version = (cur.version + 1).max(model::now().max(0.0) as u64);
         }
+        self.changed.notify_all();
+    }
+
+    /// A phone asks: the daemon is followed from now, if it was not, and the
+    /// first word from it waited for.
+    fn asked(&self) {
+        if self.demo {
+            return;
+        }
+        *self.asked_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        self.wanted.notify_all();
+        let until = Instant::now() + FIRST_WORD;
+        let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        while !cur.live && cur.daemon_ok {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            cur = self.changed.wait_timeout(cur, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// Whether no phone has asked for a while.
+    fn quiet(&self) -> bool {
+        self.asked_at.lock().unwrap_or_else(|e| e.into_inner()).elapsed() > QUIET
+    }
+
+    /// Blocks until a phone asks.
+    fn wait_for_a_phone(&self) {
+        let mut at = self.asked_at.lock().unwrap_or_else(|e| e.into_inner());
+        while at.elapsed() > QUIET {
+            at = self.wanted.wait(at).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// The daemon is no longer followed: what is here is old, not wrong.
+    fn unfollowed(&self) {
+        self.current.lock().unwrap_or_else(|e| e.into_inner()).live = false;
     }
 
     fn ingest(&self, snap: Snapshot) {
@@ -561,8 +609,13 @@ impl Server {
         let active = snap.tasks.iter().any(|t| t.phase.active()) || !snap.mainline.queue.is_empty();
         let now_s = model::now();
         let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        let first = !std::mem::replace(&mut cur.live, true);
+        if first {
+            self.changed.notify_all();
+        }
         let elapsed = cur.built_at.elapsed();
-        let structural_changed = key != cur.structural;
+        // Back from being away is a change of its own.
+        let structural_changed = key != cur.structural || !cur.daemon_ok;
         let telemetry_due = active && elapsed >= TELEMETRY_INTERVAL;
         let heartbeat_due = elapsed >= HEARTBEAT_INTERVAL;
         if !structural_changed && !telemetry_due && !heartbeat_due && cur.version > 0 {
@@ -588,7 +641,7 @@ impl Server {
     }
 
     fn ensure_built(&self, want_screen: bool, want_gz: bool) -> (u64, Body) {
-        let (need_build, snap) = {
+        let (need_build, snap, away) = {
             let cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
             let ver = cur.version;
             if cur.built_ver == ver {
@@ -613,10 +666,13 @@ impl Server {
                 }
                 return (ver, Body::Shared(json));
             }
-            (ver, cur.snap.clone())
+            (ver, cur.snap.clone(), !cur.daemon_ok)
         };
         let palette = cached_wire_palette();
-        let (screen, glance) = wire::build_screen_and_glance(&snap, need_build, self.demo, palette);
+        let (mut screen, mut glance) = wire::build_screen_and_glance(&snap, need_build, self.demo, palette);
+        if away {
+            wire::mark_away(&mut screen, &mut glance);
+        }
         let screen_json = Arc::new(serde_json::to_string(&screen).unwrap_or_else(|_| "{}".into()));
         let glance_json = Arc::new(serde_json::to_string(&glance).unwrap_or_else(|_| "{}".into()));
         let mut out_gz = None;
@@ -736,13 +792,15 @@ pub fn serve(rest: &[String]) -> Result<i32> {
     let server = if demo {
         Arc::new(Server::from_snapshot(wire::demo::snapshot(), true, 1, WirePalette::nord()))
     } else {
-        let initial = protocol::request(&Request::Snapshot).ok().and_then(|r| r.snapshot.map(|s| *s)).unwrap_or_else(|| Snapshot {
-            machine: crate::sys::machine_name(&cfg),
-            now: model::now(),
-            ..Default::default()
-        });
+        let initial = protocol::request(&Request::Snapshot).ok().and_then(|r| r.snapshot.map(|s| *s));
+        let away = initial.is_none();
+        let initial =
+            initial.unwrap_or_else(|| Snapshot { machine: crate::sys::machine_name(&cfg), now: model::now(), ..Default::default() });
         let version = model::now().max(0.0) as u64;
         let s = Arc::new(Server::from_snapshot(initial, false, version, WirePalette::active()));
+        if away {
+            s.set_daemon_ok(false);
+        }
         let follower = s.clone();
         std::thread::Builder::new().name("yard-phone-sub".into()).spawn(move || follow_daemon(follower))?;
         s
@@ -772,16 +830,33 @@ pub fn serve(rest: &[String]) -> Result<i32> {
     Ok(0)
 }
 
+/// How long after the last request the daemon is still followed.
+const QUIET: Duration = Duration::from_secs(180);
+/// How long the first request after a quiet time waits for the daemon.
+const FIRST_WORD: Duration = Duration::from_secs(3);
+
 fn follow_daemon(server: Arc<Server>) {
     loop {
+        // Each snapshot is the whole state, read and hashed: nothing to do
+        // while no phone looks.
+        server.wait_for_a_phone();
         if let Ok(events) = protocol::subscribe(SubKind::Snapshot) {
             server.bump_daemon_epoch();
+            let mut quiet = false;
             for ev in events {
                 match ev {
                     Ok(Event::Snapshot(snap)) => server.ingest(*snap),
                     Ok(_) => {}
                     Err(_) => break,
                 }
+                quiet = server.quiet();
+                if quiet {
+                    break;
+                }
+            }
+            if quiet {
+                server.unfollowed();
+                continue;
             }
         }
         server.set_daemon_ok(false);
@@ -999,6 +1074,7 @@ fn route(server: &Server, req: &HttpReq, wait: Duration) -> (u16, Body, Option<S
         return err_json(405, "This viewer server is read-only (GET only).");
     }
     let path = req.path.trim_end_matches('/');
+    server.asked();
     match path {
         "/v1/hello" => (200, Body::Owned(server.hello()), None),
         "/v1/screen" => server.screen_after(query_u64(&req.query, "after"), wait, req.if_none_match.as_deref(), req.accept_gzip),
@@ -1273,6 +1349,24 @@ mod tests {
             accept_gzip: false,
             close: true,
         }
+    }
+
+    #[test]
+    fn a_daemon_that_goes_is_a_new_screen_that_says_so() {
+        let s = test_server();
+        let tok = "a".repeat(64);
+        s.set_daemon_ok(false);
+        let (st, body, _) = route(&s, &req("GET", "/v1/screen", "after=7", Some(&tok)), Duration::ZERO);
+        let screen: wire::Screen = serde_json::from_str(body.as_str()).unwrap();
+        assert_eq!((st, screen.away, screen.lamp.state.as_str()), (200, true, "offline"));
+        assert!(screen.version > 7 && !screen.notices.is_empty());
+        let (_, body, _) = route(&s, &req("GET", "/v1/glance", "", Some(&tok)), Duration::ZERO);
+        assert!(serde_json::from_str::<wire::Glance>(body.as_str()).unwrap().away);
+        // Back, with nothing changed meanwhile: a new screen again.
+        s.ingest(wire::demo::snapshot());
+        let (_, body, _) = route(&s, &req("GET", "/v1/screen", "", Some(&tok)), Duration::ZERO);
+        let back: wire::Screen = serde_json::from_str(body.as_str()).unwrap();
+        assert!(!back.away && back.version > screen.version);
     }
 
     #[test]
