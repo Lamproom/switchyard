@@ -40,6 +40,7 @@ fn mark_color(ink: &Ink, m: &str) -> (f64, f64, f64) {
     match m {
         "stop" => ink.stop,
         "retry" => ink.caution,
+        "stopped" => ink.dim,
         _ => ink.go,
     }
 }

@@ -140,6 +140,7 @@ private fun EpisodeCard(ep: Episode, actions: ViewerActions) {
                     "stop" -> c.bad
                     "retry" -> c.warn
                     "missed" -> c.warn
+                    "stopped" -> c.dim
                     else -> c.ok
                 }
                 Box(Modifier.width(5.dp).height(9.dp).clip(Shapes.r2).background(mc))

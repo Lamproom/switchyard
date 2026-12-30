@@ -37,6 +37,7 @@ fn mark_color(m: &str) -> Color32 {
     match m {
         "stop" => stop(),
         "retry" => caution(),
+        "stopped" => dim(),
         _ => go(),
     }
 }

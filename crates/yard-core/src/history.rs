@@ -133,10 +133,11 @@ impl RunRecord {
         }
     }
 
-    /// "go", "stop" or "retry": how a run is drawn.
+    /// "go", "stop", "stopped" (by hand) or "retry": how a run is drawn.
     pub fn mark(&self) -> &'static str {
         match self.outcome {
             Outcome::Failed => "stop",
+            Outcome::Stopped => "stopped",
             Outcome::Missed => "missed",
             _ if self.retried() => "retry",
             _ => "go",
@@ -174,17 +175,18 @@ impl Lamp {
 /// An episode's runs in words: "3 ok, 1 failed".
 pub fn marks_spoken(marks: &[String]) -> String {
     use std::fmt::Write;
-    let (mut go, mut retry, mut stop) = (0usize, 0usize, 0usize);
+    let (mut go, mut retry, mut stop, mut stopped) = (0usize, 0usize, 0usize, 0usize);
     for m in marks {
         match m.as_str() {
             "go" => go += 1,
             "retry" => retry += 1,
             "stop" => stop += 1,
+            "stopped" => stopped += 1,
             _ => {}
         }
     }
     let mut out = String::new();
-    for (n, w) in [(go, "ok"), (retry, "retried"), (stop, "failed")] {
+    for (n, w) in [(go, "ok"), (retry, "retried"), (stop, "failed"), (stopped, "stopped")] {
         if n > 0 {
             if !out.is_empty() {
                 out.push_str(", ");
@@ -381,17 +383,21 @@ pub fn episodes(records: &[RunRecord], now: f64) -> Vec<Day> {
             while k < today_runs.len() {
                 let failing = today_runs[k].outcome == Outcome::Failed;
                 let mut e = k;
-                while e < today_runs.len() && (today_runs[e].outcome == Outcome::Failed) == failing {
-                    e += 1;
-                }
-                let streak = &today_runs[k..e];
                 eps.push(if failing {
-                    let fix = today_runs.get(e).copied();
-                    let consumed = if fix.is_some() { e + 1 } else { e };
-                    let ep = broken(task, streak, fix, now);
-                    k = consumed;
+                    // To the pass that ends it, or its last failure. A run
+                    // stopped by hand is neither.
+                    let ok = |r: &&RunRecord| r.outcome == Outcome::Ok;
+                    let fix = today_runs[k..].iter().position(ok).map(|i| k + i);
+                    e = fix.unwrap_or_else(|| k + 1 + today_runs[k..].iter().rposition(|r| r.outcome == Outcome::Failed).unwrap_or(0));
+                    let later = runs[j..].iter().copied().find(ok);
+                    let ep = broken(task, &today_runs[k..e], fix.map(|i| today_runs[i]), later, now);
+                    k = if fix.is_some() { e + 1 } else { e };
                     ep
                 } else {
+                    while e < today_runs.len() && today_runs[e].outcome != Outcome::Failed {
+                        e += 1;
+                    }
+                    let streak = &today_runs[k..e];
                     let earlier_slice = earlier.make_contiguous();
                     let ep = green(task, streak, earlier_slice, usual, &mut scratch);
                     k = e;
@@ -441,7 +447,10 @@ fn skipped(runs: &[&RunRecord]) -> Episode {
     }
 }
 
-fn broken(task: &str, fails: &[&RunRecord], fix: Option<&RunRecord>, now: f64) -> Episode {
+/// `streak` starts with a failure; `fix` is the same day's pass that ended
+/// it, `later` a later day's.
+fn broken(task: &str, streak: &[&RunRecord], fix: Option<&RunRecord>, later: Option<&RunRecord>, now: f64) -> Episode {
+    let fails: Vec<&RunRecord> = streak.iter().copied().filter(|r| r.outcome == Outcome::Failed).collect();
     let first = fails[0];
     let last = fails[fails.len() - 1];
     let err = fails
@@ -463,8 +472,8 @@ fn broken(task: &str, fails: &[&RunRecord], fix: Option<&RunRecord>, now: f64) -
         .unwrap_or_else(|| "failed".into());
     let n = fails.len();
     let fails_txt = if n == 1 { "1 fail".to_string() } else { format!("{n} fails") };
-    let mut marks: Vec<String> = fails.iter().map(|r| r.mark().to_string()).collect();
-    let mut runs: Vec<u64> = fails.iter().map(|r| r.run).collect();
+    let mut marks: Vec<String> = streak.iter().map(|r| r.mark().to_string()).collect();
+    let mut runs: Vec<u64> = streak.iter().map(|r| r.run).collect();
     match fix {
         Some(f) => {
             marks.push(f.mark().into());
@@ -493,19 +502,28 @@ fn broken(task: &str, fails: &[&RunRecord], fix: Option<&RunRecord>, now: f64) -
         None => Episode {
             task: task.into(),
             who: last.label.clone(),
-            lamp: Lamp::Stop,
-            what: if n == 1 { "failed".into() } else { format!("failing, {n} in a row") },
+            lamp: if later.is_some() { Lamp::Fix } else { Lamp::Stop },
+            what: match (n, later) {
+                (1, _) => "failed".into(),
+                (n, None) => format!("failing, {n} in a row"),
+                (n, Some(_)) => format!("failed, {n} in a row"),
+            },
             sub: err,
-            chip: Some(("still red".into(), "bad".into())),
+            chip: later.is_none().then(|| ("still red".into(), "bad".into())),
             when: clock_time(last.ended),
             marks,
             runs,
-            detail: format!(
-                "Failing since {} ({} ago). {}",
-                clock_time(first.ended),
-                duration((now - first.ended).max(0.0)),
-                last.message.clone().unwrap_or_default()
-            ),
+            detail: match later {
+                Some(ok) => {
+                    format!("First failure at {}. Passed again {} later.", clock_time(first.ended), duration(ok.ended - first.ended))
+                }
+                None => format!(
+                    "Failing since {} ({} ago). {}",
+                    clock_time(first.ended),
+                    duration((now - first.ended).max(0.0)),
+                    last.message.clone().unwrap_or_default()
+                ),
+            },
             ended: last.ended,
         },
     }
@@ -513,10 +531,13 @@ fn broken(task: &str, fails: &[&RunRecord], fix: Option<&RunRecord>, now: f64) -
 
 fn green(task: &str, runs: &[&RunRecord], earlier: &[&RunRecord], usual: Option<f64>, scratch: &mut Vec<f64>) -> Episode {
     let last = runs[runs.len() - 1];
-    let n = runs.len();
-    let stopped = runs.iter().all(|r| r.outcome == Outcome::Stopped);
+    let passed: Vec<&RunRecord> = runs.iter().copied().filter(|r| r.outcome != Outcome::Stopped).collect();
+    let stopped = passed.is_empty();
+    // A run stopped by hand is no pass, and took as long as someone let it.
+    let counted: &[&RunRecord] = if stopped { runs } else { &passed };
+    let n = counted.len();
     scratch.clear();
-    scratch.extend(runs.iter().map(|r| r.work_secs()));
+    scratch.extend(counted.iter().map(|r| r.work_secs()));
     let med = median(scratch).unwrap_or(0.0);
     let retries: u32 = runs.iter().flat_map(|r| r.steps.iter()).map(|s| s.attempts.saturating_sub(1)).sum();
     let queued: f64 = runs.iter().map(|r| r.queued_secs).sum();
@@ -526,10 +547,12 @@ fn green(task: &str, runs: &[&RunRecord], earlier: &[&RunRecord], usual: Option<
         } else {
             format!("{n} sessions")
         }
-    } else if n == 1 {
-        "ok".into()
     } else {
-        format!("{n} ok")
+        let ok = if n == 1 { "ok".to_string() } else { format!("{n} ok") };
+        match runs.len() - n {
+            0 => ok,
+            s => format!("{ok}, {s} stopped"),
+        }
     };
     let mut chip = None;
     let mut lamp = if stopped { Lamp::Frost } else { Lamp::Go };
@@ -547,7 +570,7 @@ fn green(task: &str, runs: &[&RunRecord], earlier: &[&RunRecord], usual: Option<
     if let Some(u) = usual.filter(|u| *u > 2.0) {
         let growth = med / u - 1.0;
         if growth >= 0.2 && n >= 2 && !stopped {
-            let step = grown_step(earlier, runs).filter(|(_, g)| *g > 0.15);
+            let step = grown_step(earlier, counted).filter(|(_, g)| *g > 0.15);
             sub = format!("usually {}, now {}", duration(u), duration(med));
             chip = Some((
                 format!("+{:.0}%{}", growth * 100.0, step.as_ref().map(|(s, _)| format!(" {s}")).unwrap_or_default()),
@@ -558,7 +581,7 @@ fn green(task: &str, runs: &[&RunRecord], earlier: &[&RunRecord], usual: Option<
                 Some((s, g)) => format!("The {s} step is {:.0}% slower than in the runs before.", g * 100.0),
                 None => "Every run took longer than the ones before.".into(),
             };
-        } else if growth <= -0.2 && n >= 2 {
+        } else if growth <= -0.2 && n >= 2 && !stopped {
             chip = Some((format!("{:.0}% faster", -growth * 100.0), "ok".into()));
         }
     }
@@ -598,7 +621,7 @@ fn green(task: &str, runs: &[&RunRecord], earlier: &[&RunRecord], usual: Option<
         what,
         sub,
         chip,
-        when: if n == 1 { clock_time(last.ended) } else { format!("since {}", clock_time(runs[0].started)) },
+        when: if runs.len() == 1 { clock_time(last.ended) } else { format!("since {}", clock_time(runs[0].started)) },
         marks: runs.iter().map(|r| r.mark().to_string()).collect(),
         runs: runs.iter().map(|r| r.run).collect(),
         detail,
@@ -740,6 +763,31 @@ mod tests {
         assert_eq!(w.runs, 11);
         assert_eq!(w.failures, 1);
         assert!(w.slower.unwrap().1 > 0.3);
+    }
+
+    #[test]
+    fn a_stopped_run_is_no_fix_and_no_pass() {
+        let t0 = 300.0 * DAY + 9.0 * 3600.0;
+        let at = |outcomes: &[Outcome]| -> Vec<RunRecord> {
+            outcomes.iter().enumerate().map(|(i, o)| rec(i as u64, "dev", t0 + i as f64 * 600.0, *o, 100.0)).collect()
+        };
+        let told = |outcomes: &[Outcome]| -> Vec<(String, bool)> {
+            let days = episodes(&at(outcomes), t0 + 6.0 * 3600.0);
+            days[0].episodes.iter().map(|e| (e.what.clone(), e.chip.as_ref().is_some_and(|c| c.0 == "still red"))).collect()
+        };
+        use Outcome::{Failed as F, Ok as O, Stopped as S};
+        assert_eq!(told(&[F, F, S]), [("ran, stopped by hand".to_string(), false), ("failing, 2 in a row".to_string(), true)]);
+        assert_eq!(told(&[F, S, F]), [("failing, 2 in a row".to_string(), true)]);
+        assert_eq!(marks_spoken(&episodes(&at(&[F, S, F]), t0 + 3600.0)[0].episodes[0].marks), "2 failed, 1 stopped");
+        assert_eq!(told(&[F, S, O]), [("broken for 20m, fixed by 0000002".to_string(), false)]);
+        assert_eq!(told(&[O, S, O]), [("2 ok, 1 stopped".to_string(), false)]);
+        // Fixed on a later day: over, on the day it failed too.
+        let mut rs = at(&[F]);
+        rs.push(rec(1, "dev", t0 + DAY, O, 100.0));
+        let days = episodes(&rs, t0 + DAY + 3600.0);
+        let e = &days[1].episodes[0];
+        assert_eq!((e.what.as_str(), e.lamp.clone(), &e.chip), ("failed", Lamp::Fix, &None));
+        assert!(e.detail.ends_with("Passed again 24h 0m later."), "{}", e.detail);
     }
 
     #[test]

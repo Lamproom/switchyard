@@ -800,7 +800,8 @@ the week's numbers, computed in its local timezone:
 - **Episodes.** Per task and per day, runs fold by outcome. Consecutive passes
   are one line ("9 ok"). A failure streak followed by a pass is one line
   ("broken for 18m, fixed by 3f2a1c"), naming the error code and file. A streak
-  with no pass yet stays red ("still red").
+  with no pass yet, that day or later, stays red ("still red"). A run stopped by
+  hand is neither: it ends no streak and is not counted as a pass.
 - **Callouts.** A passing episode is compared with the ten passes before it: 20%
   slower or more names the step that grew ("+23% next build"); retries and
   queue waits over a minute get a chip.
