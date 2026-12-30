@@ -5343,8 +5343,10 @@ impl Daemon {
             .map(|r| RunRec {
                 meta: self.rt.get(&r.task).and_then(|t| t.meta.clone()).filter(|m| m.run == r.id),
                 def: self.def(&r.task).cloned().map(|d| match d.origin {
-                    // Its environment was handed over when it started; it has no second phase.
-                    manifest::Origin::Exec => TaskDef { env: BTreeMap::new(), ..d },
+                    // Its environment was handed over when it started; it has no
+                    // second phase. One on a place may be handed back, though,
+                    // and then starts again here or on the next.
+                    manifest::Origin::Exec if r.place.is_none() => TaskDef { env: BTreeMap::new(), ..d },
                     _ => d,
                 }),
                 ..r.clone()

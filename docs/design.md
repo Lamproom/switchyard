@@ -861,7 +861,8 @@ its task's definition and all its History record needs (the commit it started
 on, its trigger, its steps so far), so a run whose manifest is gone or does
 not parse just then is kept too, and for each queued run its parameters,
 variant, trigger, and for an exec its environment, which leaves the disk when
-the run starts.
+the run starts here, or ends on a place (one that hands it back leaves it to
+be started again).
 
 Each exec is a task of its own while it is queued or building: heavy, tagged
 `exec`, with the memory cap it asks for (below), `notify = "never"`, and
