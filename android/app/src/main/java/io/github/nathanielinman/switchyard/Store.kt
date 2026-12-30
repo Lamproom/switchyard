@@ -24,6 +24,7 @@ object Store {
     private const val GLANCE = "glance"
     private const val WATCHED_JOBS = "watched_jobs"
     private const val WATCH_LINE = "watch_line"
+    private const val WATCH_LINE_HUB = "watch_line_hub"
 
     private val peersSerializer = ListSerializer(PeerEndpoint.serializer())
     private val watchedSerializer = MapSerializer(String.serializer(), WatchedMeta.serializer())
@@ -89,6 +90,13 @@ object Store {
         prefs(ctx).edit { putString(GLANCE, raw) }
     }
 
+    /** No hub answers: what is stored is how things stood, and says so. */
+    fun setGlanceAway(ctx: Context) {
+        val g = glance(ctx) ?: return
+        if (g.away) return
+        setGlance(ctx, g.copy(away = true, lamp = LampLine(state = "offline"), summary = "No hub answers"))
+    }
+
     fun watchedJobs(ctx: Context): Map<String, WatchedMeta> {
         val raw = prefs(ctx).getString(WATCHED_JOBS, null) ?: return emptyMap()
         val c = cachedWatched
@@ -116,7 +124,11 @@ object Store {
 
     fun watchLine(ctx: Context): Boolean = prefs(ctx).getBoolean(WATCH_LINE, false)
 
-    fun setWatchLine(ctx: Context, on: Boolean) = prefs(ctx).edit {
+    /** The hub whose main line is watched. */
+    fun watchLineHub(ctx: Context): String? = prefs(ctx).getString(WATCH_LINE_HUB, null)
+
+    fun setWatchLine(ctx: Context, on: Boolean, hub: String? = null) = prefs(ctx).edit {
         putBoolean(WATCH_LINE, on)
+        if (on && hub != null) putString(WATCH_LINE_HUB, hub) else remove(WATCH_LINE_HUB)
     }
 }

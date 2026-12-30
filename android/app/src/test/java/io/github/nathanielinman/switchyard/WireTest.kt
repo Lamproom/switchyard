@@ -79,5 +79,12 @@ class WireTest {
         assertTrue(finished[0].ok)
         assertEquals("godot export", finished[0].label)
         assertTrue(finished[0].detail.contains("forge"))
+
+        // The same name on another hub is another run, and one stopped by hand has not failed.
+        val onDesk = watched.mapValues { it.value.copy(peerUrl = "https://desk:8447") }
+        assertTrue(detectFinishedJobs(onDesk, screen, "https://nas:8447").isEmpty())
+        assertEquals(1, detectFinishedJobs(onDesk, screen, "https://desk:8447").size)
+        val stopped = screen.copy(recent = screen.recent.map { it.copy(outcome = "stopped", code = 143) })
+        assertEquals("Stopped: godot export", detectFinishedJobs(watched, stopped)[0].title)
     }
 }

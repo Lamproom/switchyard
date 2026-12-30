@@ -123,7 +123,7 @@ class Model(app: Application) : AndroidViewModel(app) {
                     if (_state.value.tab == "history" && screen.historyRev != _state.value.historyRev) {
                         loadHistory()
                     }
-                    val finished = detectFinishedJobs(_state.value.watchedJobs, screen)
+                    val finished = detectFinishedJobs(_state.value.watchedJobs, screen, snap.activePeer?.url)
                     if (finished.isNotEmpty()) {
                         finished.forEach { ev ->
                             if (Store.claimFinishedWatch(ctx, ev.id)) {
@@ -377,7 +377,7 @@ class Model(app: Application) : AndroidViewModel(app) {
 
     fun toggleWatchLine() {
         val next = !_state.value.watchLine
-        Store.setWatchLine(ctx, next)
+        Store.setWatchLine(ctx, next, _state.value.activePeer?.url)
         _state.update { it.copy(watchLine = next) }
         RunWatchService.sync(ctx)
     }
@@ -393,8 +393,13 @@ class Model(app: Application) : AndroidViewModel(app) {
     fun removePeer(url: String) {
         val next = Store.removePeer(ctx, url)
         val pref = Store.preferredUrl(ctx)
+        // Nobody is left to say how what was watched there ends.
+        Store.setWatchedJobs(ctx, Store.watchedJobs(ctx).filterValues { it.peerUrl != url })
+        if (Store.watchLineHub(ctx) == url) Store.setWatchLine(ctx, false)
         _state.update {
             it.copy(
+                watchedJobs = Store.watchedJobs(ctx),
+                watchLine = Store.watchLine(ctx),
                 peers = next,
                 preferredUrl = pref,
                 activePeer = if (it.activePeer?.url == url) null else it.activePeer,
@@ -402,6 +407,7 @@ class Model(app: Application) : AndroidViewModel(app) {
                 generation = it.generation + 1,
             )
         }
+        RunWatchService.sync(ctx)
         FleetFeed.restart(ctx)
     }
 

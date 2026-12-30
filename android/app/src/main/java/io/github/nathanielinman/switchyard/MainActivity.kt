@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Application
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -120,7 +121,8 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         model.refreshStateFromPrefs()
         FleetFeed.nudge(this)
-        if (Store.peers(this).isNotEmpty() && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+        // Before Android 13 notices need no permission, and asking for it is refused.
+        if (Build.VERSION.SDK_INT >= 33 && Store.peers(this).isNotEmpty() && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
     }
