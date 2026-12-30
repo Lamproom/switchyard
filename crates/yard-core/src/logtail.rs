@@ -44,7 +44,7 @@ const HEAD_BYTES: usize = 1024;
 /// starts its log at the same path, and its length does not tell, since it
 /// can be past the old one's by the next look. 0 until that line is whole,
 /// or from a daemon that does not say. Fits an `i64`, for the phone.
-fn head(f: &mut std::fs::File) -> u64 {
+pub fn head(f: &mut std::fs::File) -> u64 {
     let mut buf = Vec::with_capacity(HEAD_BYTES);
     if f.seek(SeekFrom::Start(0)).is_err() || f.take(HEAD_BYTES as u64).read_to_end(&mut buf).is_err() {
         return 0;

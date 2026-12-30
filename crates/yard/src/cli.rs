@@ -1093,7 +1093,7 @@ pub fn log(rest: &[String]) -> Result<i32> {
         return peer_log(&id, follow, n);
     }
     let t = snap.tasks.iter().find(|t| t.id == id).ok_or_else(|| anyhow!("no task named \"{id}\""))?;
-    let path = PathBuf::from(&t.log);
+    let mut path = PathBuf::from(&t.log);
     let mut out = std::io::stdout().lock();
     let (mut f, mut pos) = match n {
         Some(n) => {
@@ -1124,27 +1124,61 @@ pub fn log(rest: &[String]) -> Result<i32> {
             (f, pos)
         }
     };
+    use yard_core::logtail::{another_run, head};
+    let mut was = head(&mut f);
+    let (mut quiet, mut rev) = (0u32, 0);
     loop {
         std::thread::sleep(Duration::from_millis(400));
+        quiet += 1;
+        if quiet % 5 == 0 && id.starts_with("exec.") {
+            path = next_exec_log(&id, &path, &mut rev).filter(|p| p.is_file()).unwrap_or(path);
+        }
         // Gone for the moment between two runs.
-        let Ok(m) = std::fs::metadata(&path) else { continue };
-        let rotated = m.len() < pos || !same_file(&f, &m);
-        if m.len() == pos && !rotated {
+        let Ok(mut new) = std::fs::File::open(&path) else { continue };
+        let Ok(m) = new.metadata() else { continue };
+        let is = head(&mut new);
+        let another = m.len() < pos || !same_file(&f, &m) || another_run(was, is);
+        if m.len() == pos && !another {
             continue;
         }
-        f.seek(SeekFrom::Start(pos))?;
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf)?;
-        pos += buf.len() as u64;
-        out.write_all(&buf)?;
-        if rotated {
-            // That was the end of the last run; a new one moved its log aside.
-            let Ok(new) = std::fs::File::open(&path) else { continue };
+        quiet = 0;
+        // The end of the last run comes first, unless its file is the one
+        // that was written over.
+        if !another_run(was, head(&mut f)) {
+            f.seek(SeekFrom::Start(pos))?;
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf)?;
+            pos += buf.len() as u64;
+            out.write_all(&buf)?;
+        }
+        if another {
             (f, pos) = (new, 0);
             writeln!(out, "----- new run -----")?;
         }
+        was = is;
         out.flush()?;
     }
+}
+
+/// Where the log of an exec's latest run is: each has one of its own. An exec
+/// is a task only while it runs; one that has ended is looked for in History,
+/// each time that has changed since `rev`. None while that is the run `now` is
+/// the log of.
+fn next_exec_log(id: &str, now: &Path, rev: &mut u64) -> Option<PathBuf> {
+    // Asked of a daemon that runs: following a log starts none.
+    let snap = request(&Request::Snapshot).ok()?.snapshot?;
+    if let Some(t) = snap.tasks.into_iter().find(|t| t.id == id) {
+        return Some(t.log.into());
+    }
+    if std::mem::replace(rev, snap.history_rev) == snap.history_rev {
+        return None;
+    }
+    let r = request(&Request::History { id: Some(id.to_string()), limit: Some(1) }).ok()?;
+    let last = r.history?.records.into_iter().next()?;
+    // The names of a log and of its copy in History both end in the run. The
+    // copy of a long log has lost its start, so its text does not say.
+    let read = now.file_stem()?.to_string_lossy().rsplit('.').next() == Some(last.run.to_string().as_str());
+    last.log.filter(|_| !read).map(PathBuf::from)
 }
 
 /// Whether `f` is still the file `now` was read from its path. The length

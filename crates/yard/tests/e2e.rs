@@ -1351,6 +1351,65 @@ fn targets_say_what_each_place_has() {
     assert!(table.contains("game") && table.contains("deck") && table.contains("at head") && table.contains("never"), "{table}");
 }
 
+/// An exec is gone from the board as it ends, and its next run has a log file
+/// of its own; a watched timer's log is written over the last one. Who follows
+/// one reads it to its end and then on into the next run.
+#[test]
+#[cfg(unix)]
+fn a_followed_log_goes_on_into_the_next_run() {
+    let sb = Sandbox::new("follow-log");
+    let work = sb.root.join("work");
+    let follow = |id: &str, to: &str| {
+        let out = std::fs::File::create(work.join(to)).unwrap();
+        sb.cmd().args(["log", id, "-f"]).stdout(out).spawn().unwrap()
+    };
+    let read = |from: &str| std::fs::read_to_string(work.join(from)).unwrap();
+    let ran = |says: &str, then: &mut dyn FnMut(&str)| {
+        let _ = std::fs::remove_file(work.join("go"));
+        let job = ["exec", "--", "sh", "-c", "echo begun; while ! [ -e go ]; do sleep 0.05; done; cat go; exit 3"];
+        let mut run = sb.cmd().current_dir(&work).args(job).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut id = String::new();
+        until("the exec started", 20, || {
+            let ls = sb.cmd().args(["ls", "--json"]).output().unwrap();
+            let ls: Value = serde_json::from_slice(&ls.stdout).unwrap_or(Value::Null);
+            let t = ls.as_array().and_then(|a| a.iter().find(|t| t["id"].as_str().is_some_and(|i| i.starts_with("exec.")))).cloned();
+            id = t.as_ref().and_then(|t| t["id"].as_str()).unwrap_or_default().to_string();
+            t.is_some_and(|t| t["phase"] == "building")
+        });
+        then(&id);
+        std::fs::write(work.join("go.new"), says).unwrap();
+        std::fs::rename(work.join("go.new"), work.join("go")).unwrap();
+        assert_eq!(run.wait().unwrap().code(), Some(3));
+        id
+    };
+    let mut reader = None;
+    let id = ran("the first end\n", &mut |id| {
+        reader = Some(follow(id, "exec.out"));
+        until("the follower began", 10, || read("exec.out").contains("begun"));
+    });
+    let o = sb.cmd().args(["__request", &format!(r#"{{"cmd":"log","id":"{id}"}}"#)]).output().unwrap();
+    assert!(String::from_utf8_lossy(&o.stdout).contains("the first end"), "{o:?}");
+    assert_eq!(ran("the second end\n", &mut |_| {}), id);
+    until("the follower went on", 15, || read("exec.out").contains("the second end"));
+    let mut reader = reader.unwrap();
+    let _ = reader.kill();
+    let _ = reader.wait();
+    let all = read("exec.out");
+    let at = |what: &str| all.find(what).unwrap_or_else(|| panic!("no {what} in {all}"));
+    assert!(at("the first end") < at("----- new run -----") && at("----- new run -----") < at("the second end"), "{all}");
+
+    sb.run("good");
+    sb.wait_for("good", &["ok", "idle"], 30);
+    let log = sb.task("good")["log"].as_str().unwrap().to_string();
+    let mut reader = follow("good", "good.out");
+    until("the follower began", 10, || read("good.out").contains("hello"));
+    std::fs::write(&log, format!("another run\n{}", "a longer line\n".repeat(500))).unwrap();
+    until("the follower went on", 10, || read("good.out").matches("a longer line").count() == 500);
+    let _ = reader.kill();
+    let _ = reader.wait();
+    assert!(read("good.out").contains("----- new run -----\nanother run\n"));
+}
+
 #[test]
 fn exec_help_prints_usage_and_runs_nothing() {
     let mut sb = Sandbox::new("exechelp");
