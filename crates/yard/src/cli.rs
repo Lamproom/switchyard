@@ -1417,11 +1417,11 @@ pub fn doctor(rest: &[String]) -> Result<i32> {
     Ok(if c.failed { 1 } else { 0 })
 }
 
-/// Where the board opens. Only Hyprland says where the bar is; elsewhere it is
+/// Where the board opens. Hyprland and Roadbed say where the bar is; elsewhere it is
 /// Gantry's own word, or a guess, and is called one.
 fn doctor_bar(c: &mut Checks, cfg: &Config) {
     let Some(wm) = bar_anchor::compositor() else {
-        c.may(false, "compositor IPC", "not under Hyprland, sway or niri: the board opens centered");
+        c.may(false, "compositor IPC", "not under Hyprland, roadbed, niri or sway: the board opens centered");
         return;
     };
     c.may(true, &format!("{wm} IPC"), "");
@@ -1433,7 +1433,7 @@ fn doctor_bar(c: &mut Checks, cfg: &Config) {
     let gantry = false;
     if gantry {
         c.may(found.is_some(), &format!("bar: Gantry, {edge} edge"), "the board opens centered");
-    } else if wm == "Hyprland" {
+    } else if matches!(wm, "Hyprland" | "roadbed") {
         let what = format!("bar \"{}\", {edge} edge", cfg.board.bar_namespace);
         c.may(found.is_some(), &what, "not found: set board.bar_namespace to your bar's layer namespace");
     } else {

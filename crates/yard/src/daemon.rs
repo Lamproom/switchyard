@@ -983,6 +983,9 @@ fn task_env(cfg: &Config, var: impl Fn(&str) -> Option<String>) -> BTreeMap<Stri
         "XDG_SESSION_TYPE",
         "XDG_SESSION_DESKTOP",
         "HYPRLAND_INSTANCE_SIGNATURE",
+        "ROADBED_SOCKET",
+        "NIRI_SOCKET",
+        "SWAYSOCK",
         "SSH_AUTH_SOCK",
         "SWITCHYARD_CONFIG_DIR",
         "SWITCHYARD_STATE_DIR",
@@ -5766,6 +5769,24 @@ mod tests {
         assert!(!env.contains_key("SWITCHYARD_RUNTIME_DIR"), "{env:?}");
         let env = task_env(&cfg, |k| (k == "SWITCHYARD_RUNTIME_DIR").then(|| "/iso".into()));
         assert_eq!(env.get("SWITCHYARD_RUNTIME_DIR").map(String::as_str), Some("/iso"));
+    }
+
+    #[test]
+    fn compositor_sockets_pass_through_task_env() {
+        let cfg = Config { path_prepend: vec![], env_passthrough: vec![], ..Default::default() };
+        let env = task_env(&cfg, |k| match k {
+            "HYPRLAND_INSTANCE_SIGNATURE" => Some("hypr".into()),
+            "ROADBED_SOCKET" => Some("/run/user/1000/roadbed.wayland-1.1.sock".into()),
+            "NIRI_SOCKET" => Some("/run/user/1000/niri.wayland-1.1.sock".into()),
+            "SWAYSOCK" => Some("/run/user/1000/sway-ipc.1.sock".into()),
+            "ROADBED_SHELL_SOCKET" => Some("/run/user/1000/roadbed-shell.sock".into()),
+            _ => None,
+        });
+        assert_eq!(env.get("HYPRLAND_INSTANCE_SIGNATURE").map(String::as_str), Some("hypr"));
+        assert_eq!(env.get("ROADBED_SOCKET").map(String::as_str), Some("/run/user/1000/roadbed.wayland-1.1.sock"));
+        assert_eq!(env.get("NIRI_SOCKET").map(String::as_str), Some("/run/user/1000/niri.wayland-1.1.sock"));
+        assert_eq!(env.get("SWAYSOCK").map(String::as_str), Some("/run/user/1000/sway-ipc.1.sock"));
+        assert!(!env.contains_key("ROADBED_SHELL_SOCKET"), "{env:?}");
     }
 
     fn record(build_secs: f64) -> RunRecord {
