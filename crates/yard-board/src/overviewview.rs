@@ -52,7 +52,7 @@ pub struct OverviewView {
     coming_box: gtk::Box,
     coming: gtk::Box,
     pinned_box: gtk::Box,
-    pinned: gtk::FlowBox,
+    pinned: bar_anchor::kit::WrapBox,
     quiet: gtk::Label,
     needs_key: RefCell<Vec<(String, NeedKind)>>,
     coming_key: RefCell<Vec<String>>,
@@ -84,11 +84,7 @@ impl OverviewView {
         coming_box.set_hexpand(true);
         coming_box.set_visible(false);
 
-        let pinned = gtk::FlowBox::new();
-        pinned.set_selection_mode(gtk::SelectionMode::None);
-        pinned.set_column_spacing(6);
-        pinned.set_row_spacing(6);
-        pinned.set_max_children_per_line(3);
+        let pinned = bar_anchor::kit::WrapBox::new(6, 6);
         pinned.set_valign(gtk::Align::Start);
         pinned.set_focusable(false);
         let pinned_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -226,9 +222,7 @@ impl OverviewView {
         }
 
         if *self.pinned_key.borrow() != hints {
-            while let Some(c) = self.pinned.first_child() {
-                self.pinned.remove(&c);
-            }
+            self.pinned.clear();
             let mut ws = vec![];
             for (c, t) in &pinned {
                 let (w, pw) = self.pin_button(*c, t);
@@ -238,8 +232,6 @@ impl OverviewView {
             *self.pinned_ws.borrow_mut() = ws;
             *self.pinned_key.borrow_mut() = hints.clone();
             self.pinned_box.set_visible(!pinned.is_empty());
-            // Half the width beside the schedule, all of it alone.
-            self.pinned.set_max_children_per_line(if coming.is_empty() { 6 } else { 3 });
         } else {
             for ((_, t), pw) in pinned.iter().zip(self.pinned_ws.borrow().iter()) {
                 let st = crate::tile::status_of(t);
@@ -250,10 +242,6 @@ impl OverviewView {
                     pw.name.set_text(&t.label);
                     *pw.last_label.borrow_mut() = t.label.clone();
                 }
-            }
-            let cols = if coming.is_empty() { 6 } else { 3 };
-            if self.pinned.max_children_per_line() != cols {
-                self.pinned.set_max_children_per_line(cols);
             }
         }
 

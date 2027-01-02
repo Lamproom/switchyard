@@ -101,13 +101,7 @@ impl MonitorView {
                 section.append(&head);
                 let mut probes_w = vec![];
                 let bad: Vec<_> = g.probes.iter().filter(|p| matches!(p.status, ProbeStatus::Down | ProbeStatus::Held)).collect();
-                let rows = gtk::FlowBox::new();
-                rows.set_selection_mode(gtk::SelectionMode::None);
-                rows.set_homogeneous(true);
-                rows.set_min_children_per_line(1);
-                rows.set_max_children_per_line(2);
-                rows.set_column_spacing(12);
-                rows.set_row_spacing(2);
+                let rows = bar_anchor::kit::WrapBox::new(12, 2);
                 rows.set_focusable(false);
                 for p in &bad {
                     let pw = row_widget(p, g.unreachable.is_some());
@@ -117,9 +111,6 @@ impl MonitorView {
                 for p in g.probes.iter().filter(|p| !bad.iter().any(|b| b.id == p.id)) {
                     let pw = row_widget(p, g.unreachable.is_some());
                     rows.append(&pw.root);
-                    if let Some(fc) = pw.root.parent() {
-                        fc.set_focusable(false);
-                    }
                     probes_w.push(pw);
                 }
                 section.append(&rows);

@@ -18,7 +18,7 @@
   border-radius: 5px;
   box-shadow: none;
   min-height: 0;
-  padding: 1px 9px;
+  padding: 0.14em 0.65em 0.10em 0.65em;
   color: @ba_dim;
   font-size: 0.88em;
 }
@@ -121,7 +121,7 @@ levelbar.meter.job-bar trough, levelbar.meter.job-bar block { min-height: 2px; }
   background: transparent;
   border: 1px solid @ba_border;
   border-radius: 999px;
-  padding: 1px 10px;
+  padding: 0.14em 0.72em 0.10em 0.72em;
   min-height: 0;
   box-shadow: none;
   color: @ba_dim;
@@ -133,7 +133,6 @@ levelbar.meter.job-bar trough, levelbar.meter.job-bar block { min-height: 2px; }
 .chips .chip-count { color: @ba_idle; }
 .chips button.chip.on .chip-count { color: @ba_fg; }
 .chips .chip-failed { color: @ba_stop; font-weight: bold; }
-.chips flowboxchild { padding: 0; }
 /* A peer's chip, and the probes'; a machine out of reach is dimmed, never red. */
 .chips button.chip.machine .chip-name, .chips button.chip.monitors .chip-name { font-style: italic; }
 .chips button.chip.unreachable { opacity: 0.5; }
@@ -181,7 +180,7 @@ levelbar.meter.job-bar trough, levelbar.meter.job-bar block { min-height: 2px; }
   background: transparent;
   border: 1px solid @ba_border;
   border-radius: 999px;
-  padding: 1px 10px;
+  padding: 0.14em 0.72em 0.10em 0.72em;
   min-height: 0;
   color: @ba_fg;
   box-shadow: none;
@@ -252,14 +251,13 @@ button.hist-shot .dim { font-size: 0.85em; color: @ba_dim; }
 
 /* ---- inspection ---- */
 .insp-tags { margin: 0 2px; }
-.insp-tags flowboxchild, .actions flowboxchild, .row flowboxchild { padding: 0; min-width: 0; min-height: 0; }
 button.insp-tag {
   background: transparent; color: @ba_dim; border: 1px solid @ba_border; border-radius: 7px;
-  padding: 0 8px; min-height: 0; font-size: 0.88em; box-shadow: none;
+  padding: 0.12em 0.58em 0.08em 0.58em; min-height: 0; font-size: 0.88em; box-shadow: none;
 }
 button.insp-tag:hover { color: @ba_fg; }
 button.insp-tag.active { background: @ba_tile_hover; color: @ba_fg; border-color: @ba_accent; }
-.insp-act { border: 1px solid alpha(@ba_caution, 0.5); border-radius: 7px; padding: 2px 9px 3px 9px; color: @ba_caution; }
+.insp-act { border: 1px solid alpha(@ba_caution, 0.5); border-radius: 7px; padding: 0.18em 0.65em 0.14em 0.65em; color: @ba_caution; }
 .insp-act:hover { background: alpha(@ba_caution, 0.08); }
 .agent-storage-card {
   background: @ba_tile;

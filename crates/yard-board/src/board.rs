@@ -189,7 +189,7 @@ pub struct Board {
     /// The chips picked on the Tasks tab, by name; none is "All". Unset
     /// until the first snapshot says which chip comes first.
     picked: RefCell<Option<Vec<String>>>,
-    chips: gtk::FlowBox,
+    chips: bar_anchor::kit::WrapBox,
     /// What the chip row shows, so it is rebuilt only when that changes.
     chips_shown: RefCell<Vec<String>>,
     last_problems_key: RefCell<Vec<(String, String)>>,
@@ -298,15 +298,8 @@ impl Board {
         grid_scroller.set_max_content_height(560);
         grid_scroller.set_vexpand(true);
         // The Tasks tab's chips, above its tiles: they wrap, never scroll.
-        let chips = gtk::FlowBox::new();
+        let chips = bar_anchor::kit::WrapBox::new(6, 6);
         chips.add_css_class("chips");
-        chips.set_selection_mode(gtk::SelectionMode::None);
-        chips.set_column_spacing(6);
-        chips.set_row_spacing(6);
-        chips.set_max_children_per_line(12);
-        chips.set_homogeneous(false);
-        // Each chip as wide as its words, not a share of the row.
-        chips.set_halign(gtk::Align::Start);
         chips.set_focusable(false);
         chips.set_accessible_role(gtk::AccessibleRole::Group);
         chips.update_property(&[gtk::accessible::Property::Label("Tags")]);
@@ -1447,9 +1440,7 @@ impl Board {
             return;
         }
         *self.chips_shown.borrow_mut() = key;
-        while let Some(c) = self.chips.first_child() {
-            self.chips.remove(&c);
-        }
+        self.chips.clear();
         let all = grid::Chip { name: "All".into(), configured: true, count: total, failed: red, ..Default::default() };
         let all_tip = "every task, on every machine".to_string();
         for ((c, on, name), tip) in std::iter::once((&all, picked.is_empty(), None))
@@ -1495,9 +1486,6 @@ impl Board {
                 board.pick_chip(name.clone(), shift);
             });
             self.chips.append(&b);
-            if let Some(fc) = b.parent() {
-                fc.set_focusable(false);
-            }
         }
     }
 
@@ -2574,6 +2562,9 @@ impl Board {
         if !self.drawer.is_open() {
             return Proceed;
         }
+        if !p.shift() && p.fresh && p.yields_enter(&self.window) {
+            return Proceed;
+        }
         match self.act_for(&p) {
             // The entries' own "activate" follows, after any input method.
             Act::Text | Act::Submit => Proceed,
@@ -2588,6 +2579,9 @@ impl Board {
     fn chord_pressed(self: &Rc<Self>, p: KeyPress) -> glib::Propagation {
         use glib::Propagation::{Proceed, Stop};
         if !self.drawer.is_open() {
+            return Proceed;
+        }
+        if !p.shift() && p.fresh && p.yields_enter(&self.window) {
             return Proceed;
         }
         match self.act_for(&p) {
@@ -2931,5 +2925,140 @@ mod tests {
         for line in css.lines() {
             assert!(!line.contains('#') && !line.contains("rgb"), "a color of its own: {line}");
         }
+        assert_eq!(bar_anchor::kit::has_hex_color(super::APP_CSS), None, "style.css must use only @ba_* tokens");
+    }
+
+    #[test]
+    #[ignore = "requires an isolated display (xvfb-run / broadway)"]
+    fn drawer_audit_fits_width_and_font_floor() {
+        use super::{Board, Mode};
+        use gtk::prelude::*;
+        use std::sync::{Arc, Mutex};
+        use yard_core::inspect::{Finding, InspectionCounts, InspectionData, Lamp, Repo, Severity, Status as RepoStatus};
+        use yard_core::model::{Aggregate, BoardView, LastRun, MainlineView, Outcome, Phase, ProbeView, Snapshot, TabView, TaskView};
+        use yard_core::probe::Status as ProbeStatus;
+
+        if gtk::init().is_err() {
+            return;
+        }
+        let app = gtk::Application::new(None::<&str>, gtk::gio::ApplicationFlags::NON_UNIQUE);
+        let _ = app.register(None::<&gtk::gio::Cancellable>);
+        let (tx, _rx) = async_channel::unbounded();
+        let b = Board::new(&app, tx, Arc::new(Mutex::new(None)));
+
+        let now = 1_700_000_000.0;
+        let tasks = vec![
+            TaskView {
+                id: "demo".into(),
+                label: "Demo build".into(),
+                description: "Builds demo".into(),
+                tags: vec!["rust".into(), "tools".into()],
+                pin: Some(1),
+                heavy: true,
+                phase: Phase::Failed,
+                last: Some(LastRun { outcome: Outcome::Failed, at: now - 30.0, duration: 12.0, message: Some("exit 1 in step 1".into()) }),
+                ..Default::default()
+            },
+            TaskView {
+                id: "lint".into(),
+                label: "Lint check".into(),
+                tags: vec!["tools".into()],
+                phase: Phase::Idle,
+                ..Default::default()
+            },
+        ];
+        let snap = Snapshot {
+            version: yard_core::protocol::VERSION,
+            tasks,
+            mainline: MainlineView::default(),
+            aggregate: Aggregate { phase: Phase::Failed, failed: vec!["demo".into()], ..Default::default() },
+            tabs: vec![TabView { name: "Tools".into(), tags: vec!["tools".into()] }],
+            problems: vec![],
+            board: BoardView::default(),
+            has_editor: false,
+            has_terminal: false,
+            history_rev: 1,
+            inspection: Some(InspectionCounts { repos: 1, act: 1, tidy: 0, rev: 1 }),
+            now,
+            places: vec![],
+            probes: vec![ProbeView {
+                id: "internet".into(),
+                label: "Internet".into(),
+                kind: "ping".into(),
+                target: "1.1.1.1".into(),
+                status: ProbeStatus::Up,
+                since: now - 600.0,
+                ..Default::default()
+            }],
+            peers: vec![],
+            machine: "desk".into(),
+            serve: None,
+            health: None,
+            battery: None,
+        };
+        *b.snap.borrow_mut() = Some(snap);
+        b.inspect.set_data(InspectionData {
+            repos: vec![Repo {
+                dir: "/tmp/demo".into(),
+                name: "demo".into(),
+                tags: vec!["rust".into()],
+                group: "personal".into(),
+                mine: true,
+                lamp: Lamp::Act,
+                headline: "1 uncommitted".into(),
+                sub: "main".into(),
+                status: RepoStatus { branch: "main".into(), dirty: 1, has_remotes: true, ..Default::default() },
+                signals: None,
+                findings: vec![Finding { rule: "dirty".into(), severity: Severity::Act, text: "dirty".into() }],
+                actions: vec![],
+            }],
+            tags: vec![("rust".into(), 1)],
+            scanning: false,
+            scanned_at: now,
+            agent_storage: None,
+        });
+        b.render_tabs();
+        b.render_overview();
+        b.render_grid(true);
+        b.render_shelf();
+
+        let Some(display) = gtk::gdk::Display::default() else { return };
+        let base_w = 640.0_f64;
+        for (scale_name, scale, is_large) in
+            [("default", bar_anchor::config::Scale::Default, false), ("large", bar_anchor::config::Scale::Large, true)]
+        {
+            let bcfg = bar_anchor::config::Config { scale, ..bar_anchor::config::Config::default() };
+            let prov = gtk::CssProvider::new();
+            if is_large {
+                prov.load_from_string(&bar_anchor::look::base_css_for(&bcfg));
+                gtk::style_context_add_provider_for_display(&display, &prov, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 5);
+                b.window.add_css_class("scale-large");
+            }
+            let cap = bcfg.effective_width(base_w).round() as i32;
+            let floor = bar_anchor::kit::DEFAULT_FONT_FLOOR_PX * scale.factor();
+            for mode in [Mode::Overview, Mode::Grid, Mode::Log("demo".into()), Mode::History, Mode::Inspection, Mode::Shelf] {
+                let ctx = format!(
+                    "{scale_name}/{}",
+                    match &mode {
+                        Mode::Overview => "overview",
+                        Mode::Grid => "grid",
+                        Mode::Log(_) => "log",
+                        Mode::History => "history",
+                        Mode::Strip(_) => "strip",
+                        Mode::Inspection => "inspection",
+                        Mode::Shelf => "shelf",
+                    }
+                );
+                b.set_mode(mode);
+                while gtk::glib::MainContext::default().iteration(false) {}
+                bar_anchor::kit::assert_width_fit(&b.panel, cap, &ctx);
+                bar_anchor::kit::assert_font_floor(&b.panel, floor, &ctx);
+            }
+            if is_large {
+                b.window.remove_css_class("scale-large");
+                gtk::style_context_remove_provider_for_display(&display, &prov);
+            }
+        }
+        b.window.destroy();
     }
 }

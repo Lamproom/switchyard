@@ -89,12 +89,7 @@ impl LogView {
         scroller.add_css_class("well");
 
         // Wraps on a narrow panel.
-        let actions = gtk::FlowBox::new();
-        actions.set_selection_mode(gtk::SelectionMode::None);
-        actions.set_max_children_per_line(6);
-        actions.set_column_spacing(6);
-        actions.set_row_spacing(6);
-        actions.set_halign(gtk::Align::Start);
+        let actions = bar_anchor::kit::WrapBox::new(6, 6);
         actions.add_css_class("actions");
         let copy_btn = button("y  copy error");
         let open_btn = button("e  open");
@@ -103,10 +98,7 @@ impl LogView {
         let ack_btn = button("a  acknowledge");
         let back_btn = button("esc  back");
         for b in [&copy_btn, &open_btn, &run_btn, &follow_btn, &ack_btn, &back_btn] {
-            actions.insert(b, -1);
-            if let Some(c) = b.parent() {
-                c.set_focusable(false);
-            }
+            actions.append(b);
         }
 
         root.append(&head);

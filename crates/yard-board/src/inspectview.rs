@@ -109,7 +109,7 @@ pub struct InspectView {
     pub root: gtk::Box,
     stats: gtk::Box,
     storage_card: gtk::Box,
-    chips: gtk::FlowBox,
+    chips: bar_anchor::kit::WrapBox,
     list: gtk::Box,
     scroller: gtk::ScrolledWindow,
     data: RefCell<Option<Rc<InspectionData>>>,
@@ -134,14 +134,8 @@ impl InspectView {
         let storage_card = gtk::Box::new(gtk::Orientation::Vertical, 6);
         storage_card.add_css_class("agent-storage-card");
         storage_card.set_visible(false);
-        let chips = gtk::FlowBox::new();
-        chips.set_selection_mode(gtk::SelectionMode::None);
-        chips.set_homogeneous(false);
-        chips.set_max_children_per_line(12);
-        chips.set_column_spacing(5);
-        chips.set_row_spacing(5);
+        let chips = bar_anchor::kit::WrapBox::new(5, 5);
         chips.add_css_class("insp-tags");
-        chips.set_halign(gtk::Align::Start);
         let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
         let scroller = gtk::ScrolledWindow::new();
         scroller.set_child(Some(&list));
@@ -220,9 +214,7 @@ impl InspectView {
         widgets::clear(&self.stats);
         widgets::clear(&self.storage_card);
         self.storage_card.set_visible(false);
-        while let Some(c) = self.chips.first_child() {
-            self.chips.remove(&c);
-        }
+        self.chips.clear();
         widgets::clear(&self.list);
     }
 
@@ -319,9 +311,7 @@ impl InspectView {
     }
 
     fn render_chips(self: &Rc<Self>) {
-        while let Some(c) = self.chips.first_child() {
-            self.chips.remove(&c);
-        }
+        self.chips.clear();
         let Some(d) = self.data.borrow().clone() else { return };
         let active = self.tag.borrow().clone();
         let mut chip_tags: Vec<String> = vec!["all".into()];
@@ -343,7 +333,7 @@ impl InspectView {
                     v.apply_filter();
                 }
             });
-            self.chips.insert(&b, -1);
+            self.chips.append(&b);
         }
     }
 
@@ -355,9 +345,7 @@ impl InspectView {
             widgets::clear(&self.stats);
             widgets::clear(&self.storage_card);
             self.storage_card.set_visible(false);
-            while let Some(c) = self.chips.first_child() {
-                self.chips.remove(&c);
-            }
+            self.chips.clear();
             self.list.append(&widgets::label("Reading your repos…", &["dim"]));
             self.rows.borrow_mut().clear();
             self.vis_indices.borrow_mut().clear();
@@ -520,12 +508,7 @@ impl InspectView {
 
         // Now.
         let sec = Self::section("NOW");
-        let facts = gtk::FlowBox::new();
-        facts.set_selection_mode(gtk::SelectionMode::None);
-        facts.set_max_children_per_line(8);
-        facts.set_column_spacing(5);
-        facts.set_row_spacing(4);
-        facts.set_halign(gtk::Align::Start);
+        let facts = bar_anchor::kit::WrapBox::new(5, 4);
         let chip = |text: &str, class: &str| {
             let c = widgets::label(text, &["badge"]);
             if !class.is_empty() {
@@ -533,20 +516,20 @@ impl InspectView {
             }
             c
         };
-        facts.insert(&chip(&s.branch, ""), -1);
+        facts.append(&chip(&s.branch, ""));
         for f in &r.findings {
             let class = match f.severity {
                 Severity::Act => "stop",
                 Severity::Tidy => "caution",
                 _ => "",
             };
-            facts.insert(&chip(&f.text, class), -1);
+            facts.append(&chip(&f.text, class));
         }
         if s.dirty == 0 {
-            facts.insert(&chip("clean", "go"), -1);
+            facts.append(&chip("clean", "go"));
         }
         if s.has_remotes && s.unpushed == 0 && s.ahead == 0 {
-            facts.insert(&chip("pushed", "go"), -1);
+            facts.append(&chip("pushed", "go"));
         }
         sec.append(&facts);
         for w in &s.worktrees {
