@@ -246,10 +246,11 @@ running when all of these hold:
   busiest (the median), or what it uses now (about 20 seconds' average),
   whichever is higher;
 - those loads, plus what the head usually used on its recent good builds
-  (none on record counts as nothing), come to at most `mainline.share_cores`.
-  Cores are counted at the usual, not the most, because too many cores only
-  makes builds slower at idle CPU weight, while too much memory kills one:
-  memory below is counted at its most. Before this, a test suite that once
+  (none on record counts as nothing), come to at most `mainline.share_cores`
+  plus 10% slack. Cores are counted at the usual with that small margin, not
+  the most, because cores are shared by weight and a hair over only costs a
+  hair of speed, while too much memory kills one: memory below stays strict
+  and is counted at its most. Before this, a test suite that once
   filled the cores while compiling counted as a whole-machine job forever,
   and with the default of 4 the line ran one build at a time nearly always
   (2026-12: 222 hours waited for 61 hours built in a week);
@@ -1188,7 +1189,8 @@ weeks.
 
 The queue is FIFO as before. The head goes to the first of its lanes with
 room by the line's own rules: under the place's `max_jobs`, every job there
-judged, their cores plus the head's usual cores within `cores`, their memory
+judged, their cores plus the head's usual cores within `cores` plus 10% slack
+(memory stays strict), their memory
 plus the head's cap within `mem`. A job there counts at what it may come to
 use (as on the main line here, never past its cap) and the head at its whole
 cap, which for an exec is what it asks for (see "What an exec asks for").
@@ -1228,7 +1230,7 @@ A job whose only lane is that place waits there as before. A place whose peer is
 connecting waits; one whose peer is down, or whose own Docker is down, or
 that lacks a volume or gpu the job needs, is skipped with the reason. A
 place with no jobs still turns down one whose busiest recent run used more
-cores than the place offers ("rime too small (4 cores)"): the job waits for a
+cores than the place offers plus 10% slack ("rime too small (4 cores)"): the job waits for a
 lane that fits, and takes the small one only when none of its other lanes
 could (the rest are down or too small as well). A job with no record goes to
 any empty place. A run

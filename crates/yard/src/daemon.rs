@@ -2529,7 +2529,7 @@ impl Daemon {
             return false;
         }
         let Some(load) = self.lane_load(&self.mainline, self.is_quick(head)) else { return false };
-        load + self.history.typical_cores(&self.stats_of(&head.id)).unwrap_or(0.0) <= cfg.share_cores
+        places::cores_fit(cfg.share_cores, load, self.history.typical_cores(&self.stats_of(&head.id)).unwrap_or(0.0))
     }
 
     /// What a lane's builds use together: None while one is too new to judge,

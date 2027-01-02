@@ -133,10 +133,20 @@ pub enum Room {
     Small(f32),
 }
 
+/// Cores may run this much over a lane's budget: they are shared by weight, so
+/// a hair over only costs a hair of speed, unlike memory which stays strict.
+/// Both a place and its sender judge by this same rule.
+pub(super) const CORE_SLACK: f32 = 1.1;
+
+/// Whether `load + head_cores` fits within `cores` allowing [`CORE_SLACK`].
+pub(super) fn cores_fit(cores: f32, load: f32, head_cores: f32) -> bool {
+    load + head_cores <= cores * CORE_SLACK
+}
+
 /// Whether a lane offering `cores` is too small for a job that used `busiest`
 /// cores at its busiest. A job with no record fits anywhere.
 pub fn too_small(busiest: Option<f32>, cores: Option<f32>) -> bool {
-    matches!((busiest, cores), (Some(b), Some(c)) if b > c)
+    matches!((busiest, cores), (Some(b), Some(c)) if b > c * CORE_SLACK)
 }
 
 /// What [`Daemon::pick_lane`] makes of its lanes' rooms, taken in order:
@@ -235,7 +245,7 @@ fn capacity(p: &ServeConfig, probe: &Probe) -> (f32, u64) {
 fn fits(cores: Option<f32>, mem: Option<u64>, load: Option<f32>, used: u64, head_cores: f32, head_mem: u64) -> Room {
     match (cores, load) {
         (_, None) => return Room::Full,
-        (Some(c), Some(l)) if l + head_cores > c => return Room::Full,
+        (Some(c), Some(l)) if !cores_fit(c, l, head_cores) => return Room::Full,
         _ => {}
     }
     match mem {
@@ -1052,6 +1062,25 @@ mod tests {
         v.unjudged = false;
         let (load, used) = place_load(&v, Some(0.0), 0);
         assert_eq!((load, used), (Some(1.0), 24 * G));
+    }
+
+    #[test]
+    fn core_slack_lets_a_hair_over_start_while_memory_stays_strict() {
+        const G: u64 = 1 << 30;
+        // 12.1 + 2.0 = 14.1 fits within 14 * 1.1 = 15.4.
+        assert_eq!(fits(Some(14.0), Some(48 * G), Some(2.0), 10 * G, 12.1, 4 * G), Room::Go);
+        // 12.0 + 12.0 = 24.0 does not fit.
+        assert_eq!(fits(Some(14.0), Some(48 * G), Some(12.0), 10 * G, 12.0, 4 * G), Room::Full);
+        // 13.5 + 2.0 = 15.5 is past 14 * 1.1 = 15.4.
+        assert_eq!(fits(Some(14.0), Some(48 * G), Some(2.0), 10 * G, 13.5, 4 * G), Room::Full);
+        // Memory stays strict even when cores fit.
+        assert_eq!(fits(Some(14.0), Some(48 * G), Some(2.0), 40 * G, 2.0, 8 * G + 1), Room::Full);
+        assert_eq!(fits(Some(14.0), Some(48 * G), Some(2.0), 40 * G, 2.0, 8 * G), Room::Go);
+        assert!(!too_small(Some(14.5), Some(14.0)));
+        assert!(too_small(Some(12.0), Some(10.0)));
+        assert!(too_small(Some(8.0), Some(4.0)));
+        assert!(cores_fit(16.0, 4.0, 12.1));
+        assert!(!cores_fit(16.0, 12.0, 12.0));
     }
 
     #[test]
