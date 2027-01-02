@@ -332,7 +332,7 @@ impl LineView {
         if self.hover_tip.text().as_str() != text {
             self.hover_tip.set_text(&text);
         }
-        if !self.hover_tip.is_visible() {
+        if !self.hover_tip.get_visible() {
             self.hover_tip.set_visible(true);
         }
         if prev_anchor != Some(anchor) || prev_target != target {
@@ -347,7 +347,7 @@ impl LineView {
     fn hide_hover(&self) {
         let prev_target = self.hover_target.replace(None);
         self.hover_anchor.set(None);
-        if self.hover_tip.is_visible() {
+        if self.hover_tip.get_visible() {
             self.hover_tip.set_visible(false);
         }
         self.chart.set_cursor_from_name(None);
@@ -379,10 +379,16 @@ impl LineView {
         self.show_view();
     }
 
+    /// Whether the strip itself is marked visible, regardless of parent slot state.
+    pub fn is_shown(&self) -> bool {
+        self.root.get_visible()
+    }
+
     /// The Overview's strip: both views, shown while the line is idle too.
     pub fn set_full(&self, on: bool) {
         if self.full.replace(on) != on {
             self.last_idle_minute.set(None);
+            self.tl_dirty.set(true);
             self.show_view();
         }
     }
@@ -420,14 +426,14 @@ impl LineView {
     pub fn update_tick(&self, s: &Snapshot, now: f64) {
         let should_show = self.full.get() || line::visible(&s.mainline, now);
         if !should_show {
-            if self.root.is_visible() {
+            if self.is_shown() {
                 self.clear_hover();
                 self.root.set_visible(false);
             }
             return;
         }
         let minute = (now / 60.0).floor() as i64;
-        if self.idle.get() && self.plan.borrow().idle() && self.root.is_visible() && self.last_idle_minute.get() == Some(minute) {
+        if self.idle.get() && self.plan.borrow().idle() && self.is_shown() && self.last_idle_minute.get() == Some(minute) {
             return;
         }
         self.update(s, now);

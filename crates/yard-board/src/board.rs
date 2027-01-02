@@ -1347,7 +1347,7 @@ impl Board {
             }
             target.append(widget);
         }
-        let line_vis = self.line.root.is_visible();
+        let line_vis = self.line.is_shown();
         self.overview.line_slot.set_visible(is_overview && line_vis);
         self.top_line_scroller.set_visible(!is_overview && line_vis);
     }
@@ -1703,6 +1703,7 @@ impl Board {
         }
         self.line.set_full(m == Mode::Overview);
         *self.mode.borrow_mut() = m;
+        self.render_mainline();
         self.sync_line_slot();
         self.stack.set_visible_child_name(page);
         self.drawer.stage().queue_allocate();
@@ -2055,7 +2056,7 @@ impl Board {
     /// The main line's train/timeline switch is on screen (ctrl+l works).
     /// The Overview shows both, with no switch.
     fn line_switch(&self) -> bool {
-        self.line.root.is_visible() && self.page() != Page::Overview
+        self.line.is_shown() && self.page() != Page::Overview
     }
 
     fn log_key(self: &Rc<Self>, k: char) {
