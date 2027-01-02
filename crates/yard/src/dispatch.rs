@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use yard_core::protocol::{request, Reply, Request};
@@ -47,6 +47,14 @@ pub(crate) const HELD_AFTER: Duration = Duration::from_secs(120);
 pub(crate) const HELD: &str = "kept it queued";
 /// How long an answer may take: a big tree is linked file by file.
 const ANSWER: Duration = Duration::from_secs(300);
+/// How long an initial `ping` handshake on a freshly dialed attended link may
+/// take before the place counts as down.
+const HANDSHAKE: Duration = Duration::from_secs(30);
+/// How long a single write into the SSH pipe may block before the place counts
+/// as wedged.
+const SEND_WAIT: Duration = Duration::from_secs(60);
+/// How often blocked link reads and writes check the stop file.
+const STOP_POLL: Duration = Duration::from_millis(200);
 
 /// What the runner has done so far, for a runner that picks the run up again.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -76,22 +84,43 @@ enum Stop {
     Held(String),
 }
 
+enum LinkErr {
+    Stopped,
+    Fail(String),
+}
+
 /// One attended link to the place's peer.
 struct Link {
     child: Child,
-    stdin: ChildStdin,
+    write_tx: Sender<(Vec<u8>, SyncSender<bool>)>,
     lines: Receiver<String>,
     said: Arc<Mutex<Vec<String>>>,
 }
 
 impl Link {
     fn dial(d: &PeerDial) -> Result<Link, String> {
-        let mut child = crate::daemon::link_command(&d.attended, &d.host, &d.yard, true)
-            .spawn()
-            .map_err(|e| format!("could not run {}: {e}", d.attended.first().map(String::as_str).unwrap_or("ssh")))?;
-        let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
+        let mut cmd = crate::daemon::link_command(&d.attended, &d.host, &d.yard, true);
+        // Own process group so Drop kills broker, wrapper, ssh-agent, and ssh together.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let child = cmd.spawn().map_err(|e| format!("could not run {}: {e}", d.attended.first().map(String::as_str).unwrap_or("ssh")))?;
+        Link::wrap(child)
+    }
+
+    fn wrap(mut child: Child) -> Result<Link, String> {
+        let (Some(mut stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
             return Err("no pipes to ssh".into());
         };
+        let (write_tx, write_rx) = channel::<(Vec<u8>, SyncSender<bool>)>();
+        std::thread::spawn(move || {
+            for (bytes, done) in write_rx {
+                let ok = stdin.write_all(&bytes).and_then(|()| stdin.flush()).is_ok();
+                let _ = done.send(ok);
+                if !ok {
+                    break;
+                }
+            }
+        });
         let (tx, lines) = channel();
         std::thread::spawn(move || {
             for l in BufReader::new(stdout).lines() {
@@ -110,7 +139,7 @@ impl Link {
                 }
             }
         });
-        Ok(Link { child, stdin, lines, said })
+        Ok(Link { child, write_tx, lines, said })
     }
 
     /// Why the link is gone: what ssh or broker said ("no_grant:
@@ -131,40 +160,76 @@ impl Link {
         }
     }
 
-    fn send<T: Serialize>(&mut self, v: &T) -> Result<(), String> {
-        let line = serde_json::to_string(v).unwrap_or_default();
-        let sent = self.stdin.write_all(line.as_bytes()).and_then(|()| self.stdin.write_all(b"\n")).and_then(|()| self.stdin.flush());
-        sent.map_err(|_| self.why())
-    }
-
-    /// The next line it says.
-    fn line(&mut self, wait: Duration) -> Result<String, String> {
+    fn send_for<T: Serialize>(&mut self, v: &T, wait: Duration, stop: Option<&Path>) -> Result<(), LinkErr> {
+        if stop.is_some_and(Path::exists) {
+            return Err(LinkErr::Stopped);
+        }
+        let mut bytes = serde_json::to_vec(v).unwrap_or_default();
+        bytes.push(b'\n');
+        let (tx, rx) = sync_channel(1);
+        if self.write_tx.send((bytes, tx)).is_err() {
+            return Err(LinkErr::Fail(self.why()));
+        }
+        let deadline = Instant::now() + wait;
         loop {
-            match self.lines.recv_timeout(wait) {
-                Ok(l) if l.trim().is_empty() => continue,
-                Ok(l) => return Ok(l),
-                Err(RecvTimeoutError::Timeout) => return Err("the place gave no answer".into()),
-                Err(RecvTimeoutError::Disconnected) => return Err(self.why()),
+            if stop.is_some_and(Path::exists) {
+                return Err(LinkErr::Stopped);
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(LinkErr::Fail("the place stopped reading".into()));
+            }
+            match rx.recv_timeout(rem.min(STOP_POLL)) {
+                Ok(true) => return Ok(()),
+                Ok(false) | Err(RecvTimeoutError::Disconnected) => return Err(LinkErr::Fail(self.why())),
+                Err(RecvTimeoutError::Timeout) => {}
             }
         }
     }
 
-    /// The answer to what was just asked. Err when the link failed; an
-    /// answer that says no is still an answer.
-    fn answer(&mut self, wait: Duration) -> Result<Reply, String> {
-        let l = self.line(wait)?;
-        let a = serde_json::from_str(&l).map_err(|e| format!("it answered something else ({e})"))?;
-        no_daemon(a)
+    /// The next line it says.
+    fn line(&mut self, wait: Duration, stop: Option<&Path>) -> Result<String, LinkErr> {
+        let deadline = Instant::now() + wait;
+        loop {
+            if stop.is_some_and(Path::exists) {
+                return Err(LinkErr::Stopped);
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(LinkErr::Fail("the place gave no answer".into()));
+            }
+            match self.lines.recv_timeout(rem.min(STOP_POLL)) {
+                Ok(l) if l.trim().is_empty() => continue,
+                Ok(l) => return Ok(l),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(LinkErr::Fail(self.why())),
+            }
+        }
     }
 
-    fn ask<T: Serialize>(&mut self, v: &T, wait: Duration) -> Result<Reply, String> {
-        self.send(v)?;
-        self.answer(wait)
+    /// The answer to what was just asked. Err when the link failed or stopped;
+    /// an answer that says no is still an answer.
+    fn answer(&mut self, wait: Duration, stop: Option<&Path>) -> Result<Reply, LinkErr> {
+        let l = self.line(wait, stop)?;
+        let a = serde_json::from_str(&l).map_err(|e| LinkErr::Fail(format!("it answered something else ({e})")))?;
+        no_daemon(a).map_err(LinkErr::Fail)
+    }
+
+    fn ask_for<T: Serialize>(&mut self, v: &T, wait: Duration, stop: Option<&Path>) -> Result<Reply, LinkErr> {
+        let began = Instant::now();
+        self.send_for(v, wait.min(SEND_WAIT), stop)?;
+        self.answer(wait.saturating_sub(began.elapsed()), stop)
     }
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        unsafe {
+            // Kill the whole process group (broker, wrapper, ssh-agent, ssh) so
+            // any blocked writer thread unblocks immediately with EPIPE.
+            libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL);
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -203,11 +268,23 @@ impl<'a> Reach<'a> {
 
     /// Asks over the link, dialing it first when there is none.
     fn ask<T: Serialize>(&mut self, v: &T, wait: Duration) -> Result<Reply, String> {
-        if self.link.is_none() {
-            self.link = Some(Link::dial(self.d)?);
+        match self.ask_stop(v, wait, None) {
+            Ok(r) => Ok(r),
+            Err(LinkErr::Fail(e)) => Err(e),
+            Err(LinkErr::Stopped) => Err("stopped".into()),
         }
-        let Some(l) = self.link.as_mut() else { return Err("no link".into()) };
-        let r = l.ask(v, wait);
+    }
+
+    /// Asks over the link, aborting promptly when `stop` appears.
+    fn ask_stop<T: Serialize>(&mut self, v: &T, wait: Duration, stop: Option<&Path>) -> Result<Reply, LinkErr> {
+        if stop.is_some_and(Path::exists) {
+            return Err(LinkErr::Stopped);
+        }
+        if self.link.is_none() {
+            self.link = Some(Link::dial(self.d).map_err(LinkErr::Fail)?);
+        }
+        let Some(l) = self.link.as_mut() else { return Err(LinkErr::Fail("no link".into())) };
+        let r = l.ask_for(v, wait, stop);
         if r.is_err() {
             self.link = None;
         } else {
@@ -404,6 +481,9 @@ fn send(
     log: &mut File,
     stop: &Path,
 ) -> Result<(String, u64), Stop> {
+    if stop.exists() {
+        return Err(Stop::Stopped);
+    }
     let failed = |log: &mut File, e: String| {
         let _ = writeln!(log, "switchyard: {e}");
         Stop::Code(1)
@@ -447,11 +527,30 @@ fn send(
         gpu: r.gpu,
     };
     let Some(link) = reach.link.as_mut() else { return Err(Stop::Down("no link".into())) };
-    let a = match link.ask(&Request::ServeExec { job: Box::new(job) }, ANSWER) {
-        Ok(a) => a,
-        // It may have taken the job before the link went: to go on elsewhere
-        // now would run the command twice.
-        Err(why) => return taken(reach, &stage, why, log, stop),
+    let began = Instant::now();
+    let a = match link.send_for(&Request::ServeExec { job: Box::new(job) }, SEND_WAIT, Some(stop)) {
+        Ok(()) => match link.answer(ANSWER.saturating_sub(began.elapsed()), Some(stop)) {
+            Ok(a) => a,
+            Err(LinkErr::Stopped) => {
+                reach.link = None;
+                return taken(reach, &stage, "stopped while handing over".into(), log, stop);
+            }
+            // It may have taken the job before the link went: to go on elsewhere
+            // now would run the command twice.
+            Err(LinkErr::Fail(why)) => {
+                reach.link = None;
+                return taken(reach, &stage, why, log, stop);
+            }
+        },
+        // Nothing was handed over when the send itself was stopped.
+        Err(LinkErr::Stopped) => {
+            reach.link = None;
+            return Err(Stop::Stopped);
+        }
+        Err(LinkErr::Fail(why)) => {
+            reach.link = None;
+            return taken(reach, &stage, why, log, stop);
+        }
     };
     match (a.ok, a.run) {
         (true, Some(run)) => {
@@ -485,13 +584,23 @@ fn send_tree(
     log: &mut File,
     stop: &Path,
 ) -> Result<Result<(String, String), String>, Stop> {
+    if stop.exists() {
+        return Err(Stop::Stopped);
+    }
     let failed = |log: &mut File, e: String| {
         let _ = writeln!(log, "switchyard: {e}");
         Stop::Code(1)
     };
     let began = Instant::now();
+    let link_err = |e: LinkErr| match e {
+        LinkErr::Stopped => Stop::Stopped,
+        LinkErr::Fail(w) => Stop::Down(w),
+    };
+    if reach.link.is_none() {
+        reach.ask_stop(&Request::Ping, HANDSHAKE, Some(stop)).map_err(link_err)?;
+    }
     let key = format!("{:016x}", crate::remote::fnv(format!("{}\n{}", r.owner, r.root.display()).as_bytes()));
-    let a = reach.ask(&LinkVerb::ServeStage { key, files: t.files.clone() }, ANSWER).map_err(Stop::Down)?;
+    let a = reach.ask_stop(&LinkVerb::ServeStage { key, files: t.files.clone() }, ANSWER, Some(stop)).map_err(link_err)?;
     let (Some(stage), Some(want)) = (a.stage.clone(), a.want.clone()) else {
         return Err(Stop::Down(refused(a.error.unwrap_or_else(|| "it did not open a stage".into()))));
     };
@@ -520,13 +629,22 @@ fn send_tree(
             let end = got < CHUNK;
             bytes += got as u64;
             let put = LinkVerb::ServePut { stage: stage.clone(), path: f.path.clone(), data: b64(&buf[..got]), end };
-            link.send(&put).map_err(Stop::Down)?;
+            if let Err(e) = link.send_for(&put, SEND_WAIT, Some(stop)) {
+                reach.link = None;
+                return Err(link_err(e));
+            }
             if end {
                 break;
             }
         }
     }
-    let a = link.ask(&LinkVerb::ServeStaged { stage: stage.clone() }, ANSWER).map_err(Stop::Down)?;
+    let a = match link.ask_for(&LinkVerb::ServeStaged { stage: stage.clone() }, ANSWER, Some(stop)) {
+        Ok(a) => a,
+        Err(e) => {
+            reach.link = None;
+            return Err(link_err(e));
+        }
+    };
     if !a.ok {
         return Err(Stop::Down(a.error.unwrap_or_else(|| "the tree did not arrive whole".into())));
     }
@@ -623,13 +741,16 @@ fn follow(
                 }
             }
         }
-        let a = match reach.ask(&Request::ServePoll { run, offset: state.offset }, Duration::from_secs(60)) {
-            Ok(a) => a,
-            Err(why) => {
-                reach.lost(why, log, stop)?;
-                continue;
-            }
-        };
+        let a =
+            match reach.ask_stop(&Request::ServePoll { run, offset: state.offset }, Duration::from_secs(60), (!asked_stop).then_some(stop))
+            {
+                Ok(a) => a,
+                Err(LinkErr::Stopped) => continue,
+                Err(LinkErr::Fail(why)) => {
+                    reach.lost(why, log, stop)?;
+                    continue;
+                }
+            };
         let Some(p) = a.served else {
             let e = a.error.unwrap_or_default();
             if asked_stop {
@@ -839,9 +960,12 @@ fn collect(r: &RemoteSpec, stage: &str, reach: &mut Reach, log: &File) -> Result
     }
     let Some(link) = reach.link.as_mut() else { return Err("no link".into()) };
     let ask = LinkVerb::ServeCollect { stage: stage.into(), rel: r.rel.clone(), outputs: r.outputs.clone() };
-    if let Err(e) = link.send(&ask) {
+    if let Err(e) = link.send_for(&ask, SEND_WAIT, None) {
         reach.link = None;
-        return Err(e);
+        return Err(match e {
+            LinkErr::Fail(w) => w,
+            LinkErr::Stopped => "stopped".into(),
+        });
     }
     let outputs: Vec<String> =
         r.outputs.iter().map(|o| o.replace('\\', "/").trim_start_matches("./").trim_end_matches('/').to_string()).collect();
@@ -849,11 +973,14 @@ fn collect(r: &RemoteSpec, stage: &str, reach: &mut Reach, log: &File) -> Result
     let mut wrote = vec![];
     let mut made_dirs = std::collections::HashSet::<PathBuf>::new();
     loop {
-        let line = match link.line(ANSWER) {
+        let line = match link.line(ANSWER, None) {
             Ok(l) => l,
             Err(e) => {
                 reach.link = None;
-                return Err(e);
+                return Err(match e {
+                    LinkErr::Fail(w) => w,
+                    LinkErr::Stopped => "stopped".into(),
+                });
             }
         };
         if !line.starts_with("{\"file\"") {
@@ -1471,6 +1598,45 @@ mod tests {
             std::fs::set_permissions(d.join("req.txt"), std::fs::Permissions::from_mode(0o755)).unwrap();
             assert_ne!(image_tag(&r, &tree()).0, before);
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_for_stops_and_times_out_when_child_ignores_stdin() {
+        let d = std::env::temp_dir().join(format!("yard-send-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let stop = d.join("run.stop");
+        let spawn = || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 300"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+            Link::wrap(cmd.spawn().unwrap()).unwrap()
+        };
+        let big = serde_json::json!({ "blob": "x".repeat(256 * 1024) });
+
+        // Stop file aborts a blocked pipe write promptly.
+        let mut link = spawn();
+        let stop_bg = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = std::fs::write(&stop_bg, "");
+        });
+        let t = Instant::now();
+        let r = link.send_for(&big, Duration::from_secs(30), Some(&stop));
+        assert!(matches!(r, Err(LinkErr::Stopped)));
+        assert!(t.elapsed() < Duration::from_secs(3), "stop took {:?}", t.elapsed());
+        drop(link);
+
+        // Timeout expires cleanly when the peer never reads stdin.
+        let _ = std::fs::remove_file(&stop);
+        let mut link = spawn();
+        let t = Instant::now();
+        let r = link.send_for(&big, Duration::from_millis(300), Some(&stop));
+        assert!(matches!(r, Err(LinkErr::Fail(ref m)) if m.contains("stopped reading")));
+        assert!(t.elapsed() < Duration::from_secs(3), "timeout took {:?}", t.elapsed());
+        drop(link);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
