@@ -12,10 +12,10 @@
   "headline": {
     "active": 2,
     "queued": 1,
-    "clears_in": 167.0,
+    "clears_in": 210.0,
     "guessed": 0,
-    "summary": "1 waiting · clears in ~3m",
-    "stats": "waited 3m this hour · worst 1:32 · clears in ~3m",
+    "summary": "1 waiting · clears in ~4m",
+    "stats": "waited 3m this hour · worst 1:32 · clears in ~4m",
     "idle_summary": "last run 7m ago · 3 runs this hour · waited 3m",
     "mem_used": 6700000000,
     "mem_cap": 23622320128,

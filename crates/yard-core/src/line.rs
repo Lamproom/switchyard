@@ -163,6 +163,10 @@ impl Plan {
         self.cars.iter().filter(|c| c.place.is_some()).count()
     }
 
+    pub fn running(&self) -> usize {
+        self.cars.iter().filter(|c| c.running.is_some()).count()
+    }
+
     /// Nothing on the line now; the strip shows the hour behind it.
     pub fn idle(&self) -> bool {
         self.cars.is_empty()
@@ -217,6 +221,16 @@ impl Plan {
         parts.join(" · ")
     }
 
+    /// The timeline's wait headline without queue projections:
+    /// "waited 41m this hour · worst 18:20".
+    pub fn wait_stats(&self) -> String {
+        let mut parts = vec![format!("{} this hour", self.waits())];
+        if self.worst >= 1.0 {
+            parts.push(format!("worst {}", clock(self.worst)));
+        }
+        parts.join(" · ")
+    }
+
     /// The timeline's x range in seconds from now: back to the earliest row
     /// and on past the projection, with a little room either side.
     pub fn span(&self) -> (f64, f64) {
@@ -225,7 +239,7 @@ impl Plan {
             let to = self.rows.iter().map(|r| r.end).fold(0.0, f64::max);
             (from, to)
         } else {
-            let bars = || self.tracks.iter().flat_map(|t| t.bars.iter().map(|b| &b.row));
+            let bars = || self.tracks.iter().flat_map(|t| t.bars.iter().chain(t.overflow.iter()).map(|b| &b.row));
             let from = bars()
                 .map(|r| r.start)
                 .chain(self.tracks.iter().flat_map(|t| t.downs.iter().map(|d| d.0)))
@@ -418,9 +432,13 @@ pub fn plan(m: &MainlineView, tasks: &[TaskView], places: &[PlaceView], now: f64
 }
 
 /// The most of the hour's runs a depot shows as ticks.
-pub const MAX_TICKS: usize = 24;
-/// The most waiting jobs a depot lists; the rest are counted.
+pub const MAX_TICKS: usize = 16;
+/// The most running jobs a collapsed depot lists; the rest are counted.
+pub const DEPOT_RUNNING: usize = 3;
+/// The most waiting jobs a depot lists when fewer than [`DEPOT_RUNNING`] run.
 pub const DEPOT_WAITING: usize = 2;
+/// The most waiting jobs a collapsed depot lists when [`DEPOT_RUNNING`] or more run.
+pub const DEPOT_WAITING_BUSY: usize = 1;
 /// The most lines a track splits into for runs that overlap.
 pub const TRACK_LINES: usize = 3;
 /// Track geometry both boards draw with: a line's height, the padding above
@@ -429,6 +447,23 @@ pub const TRACK_LINE_H: f64 = 15.0;
 pub const TRACK_PAD: f64 = 4.0;
 pub const TRACK_GAP: f64 = 5.0;
 pub const WAIT_ROW_H: f64 = 17.0;
+
+/// Tone for a depot's corner badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadgeTone {
+    Stop,
+    Caution,
+    Dim,
+}
+
+/// Visible and hidden job slices for a depot card.
+#[derive(Debug, Clone, Copy)]
+pub struct DepotSlice<'a> {
+    pub running: &'a [DepotJob],
+    pub hidden_running: &'a [DepotJob],
+    pub waiting: &'a [DepotJob],
+    pub hidden_waiting: &'a [DepotJob],
+}
 
 /// A depot's or a track's lamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -455,9 +490,11 @@ pub struct Depot {
     pub load: f64,
     /// Set while it is down.
     pub down: Option<Down>,
-    /// Its jobs: those running, then those waiting for it in order.
+    /// Its jobs: all running jobs, then all waiting jobs in order.
     pub jobs: Vec<DepotJob>,
-    /// Jobs waiting for it past those listed.
+    /// Number of running jobs at the front of `jobs`.
+    pub running: usize,
+    /// Jobs waiting for it past [`DEPOT_WAITING`] (kept for wire compatibility).
     pub more: usize,
     /// The hour's runs on it, oldest first (the last [`MAX_TICKS`]).
     pub ticks: Vec<RowKind>,
@@ -507,6 +544,8 @@ pub struct DepotJob {
     pub right: String,
     /// How far through its usual time it is, while it runs.
     pub progress: Option<f64>,
+    /// True when a running job has exceeded its usual time.
+    pub overrun: bool,
     pub waiting: bool,
     /// It has waited [`LONG_WAIT_SECS`].
     pub long: bool,
@@ -533,6 +572,25 @@ impl Stranded {
 }
 
 impl Depot {
+    /// Splits `jobs` into visible and hidden running/waiting slices.
+    pub fn slice(&self, expanded: bool) -> DepotSlice<'_> {
+        let (run_all, wait_all) = self.jobs.split_at(self.running.min(self.jobs.len()));
+        if expanded {
+            return DepotSlice { running: run_all, hidden_running: &[], waiting: wait_all, hidden_waiting: &[] };
+        }
+        let r_cap = DEPOT_RUNNING.min(run_all.len());
+        let w_cap = (if self.running >= DEPOT_RUNNING { DEPOT_WAITING_BUSY } else { DEPOT_WAITING }).min(wait_all.len());
+        let (running, hidden_running) = run_all.split_at(r_cap);
+        let (waiting, hidden_waiting) = wait_all.split_at(w_cap);
+        DepotSlice { running, hidden_running, waiting, hidden_waiting }
+    }
+
+    /// Whether collapsing hides at least one running or waiting job.
+    pub fn can_collapse(&self) -> bool {
+        let s = self.slice(false);
+        !s.hidden_running.is_empty() || !s.hidden_waiting.is_empty()
+    }
+
     /// The word in its corner: "down", "full" or "checking".
     pub fn word(&self) -> Option<&'static str> {
         if self.down.is_some() {
@@ -541,6 +599,23 @@ impl Depot {
             Some("full")
         } else if self.checking {
             Some("checking")
+        } else {
+            None
+        }
+    }
+
+    /// Corner badge including running count when helpful.
+    pub fn badge(&self) -> Option<(String, BadgeTone)> {
+        if self.down.is_some() {
+            Some(("down".into(), BadgeTone::Stop))
+        } else if self.full && self.running > 0 {
+            Some((format!("{} full", self.running), BadgeTone::Caution))
+        } else if self.full {
+            Some(("full".into(), BadgeTone::Caution))
+        } else if self.checking {
+            Some(("checking".into(), BadgeTone::Dim))
+        } else if self.running > 0 {
+            Some((self.running.to_string(), BadgeTone::Dim))
         } else {
             None
         }
@@ -557,6 +632,16 @@ impl Depot {
     }
 }
 
+/// Tooltip text listing hidden depot jobs and the action hint.
+pub fn hidden_jobs_tooltip(jobs: &[DepotJob], action: &str) -> String {
+    let mut lines: Vec<String> = jobs
+        .iter()
+        .map(|j| if j.from.is_empty() { format!("{} · {}", j.what, j.right) } else { format!("{} ({}) · {}", j.what, j.from, j.right) })
+        .collect();
+    lines.push(action.to_string());
+    lines.join("\n")
+}
+
 /// One track of the timeline with places.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Track {
@@ -568,10 +653,64 @@ pub struct Track {
     /// Lines its bars take, so runs that overlap don't cover each other.
     pub lines: usize,
     pub bars: Vec<Bar>,
+    /// Bars omitted because all [`TRACK_LINES`] lines were occupied.
+    pub overflow: Vec<Bar>,
+    pub overflow_running: usize,
+    pub overflow_failed: usize,
     /// When it was down, in seconds from now.
     pub downs: Vec<(f64, f64)>,
     /// What hovering a down stretch says.
     pub down_note: String,
+}
+
+impl Track {
+    /// Label for overflow bars in the track's left column, and whether any failed.
+    pub fn overflow_label(&self) -> Option<(String, bool)> {
+        if self.overflow.is_empty() {
+            return None;
+        }
+        let past = self.overflow.len().saturating_sub(self.overflow_running);
+        let text = if self.overflow_running > 0 && past == 0 {
+            format!("+{} running", self.overflow_running)
+        } else if self.overflow_running > 0 {
+            format!("+{} run +{}", self.overflow_running, past)
+        } else {
+            format!("+{} more", past)
+        };
+        Some((text, self.overflow_failed > 0))
+    }
+
+    /// Hover tooltip describing bars omitted from the track.
+    pub fn overflow_detail(&self) -> String {
+        let mut lines = vec![format!("{} · {} more not on track", self.name, self.overflow.len())];
+        let mut running = vec![];
+        let mut other = vec![];
+        for b in &self.overflow {
+            if b.row.kind == RowKind::Running {
+                running.push(b);
+            } else {
+                other.push(b);
+            }
+        }
+        for b in &running {
+            lines.push(format!("{} · running {}", b.row.label, clock(-b.row.start)));
+        }
+        let shown_other = other.len().min(6);
+        for b in &other[..shown_other] {
+            let state = match b.row.kind {
+                RowKind::Ok => "ok",
+                RowKind::Failed => "failed",
+                RowKind::Stopped => "stopped",
+                RowKind::Next => "queued",
+                RowKind::Running => "running",
+            };
+            lines.push(format!("{} · {state}", b.row.label));
+        }
+        if other.len() > shown_other {
+            lines.push(format!("+{} more", other.len() - shown_other));
+        }
+        lines.join("\n")
+    }
 }
 
 /// A run on a track.
@@ -590,6 +729,7 @@ pub enum TrackTarget {
     Bar(usize, usize),
     Down(usize, usize),
     Stranded(usize),
+    Overflow(usize),
 }
 
 /// A hit on the tracks timeline: what was hit, its task id (if clickable),
@@ -627,6 +767,23 @@ impl Plan {
     /// The middle of a track's line, from the top of the tracks.
     pub fn line_mid(&self, top: f64, line: usize) -> f64 {
         top + TRACK_PAD + line as f64 * TRACK_LINE_H + TRACK_LINE_H / 2.0
+    }
+
+    /// Hit-tests a track's left label column for overflow details.
+    pub fn track_overflow_hit_at(&self, y: f64) -> Option<TrackHit> {
+        let mut top = 0.0;
+        for (ti, tr) in self.tracks.iter().enumerate() {
+            let h = tr.lines.max(1) as f64 * TRACK_LINE_H + 2.0 * TRACK_PAD;
+            if y >= top && y < top + h {
+                return (!tr.overflow.is_empty()).then(|| TrackHit {
+                    target: TrackTarget::Overflow(ti),
+                    task_id: None,
+                    detail: tr.overflow_detail(),
+                });
+            }
+            top += h + TRACK_GAP;
+        }
+        None
     }
 
     /// What is under the pointer at `t` seconds from now and `y` from the top
@@ -876,12 +1033,14 @@ fn depots<'a, 'b>(
                 detail.push_str(&format!("\nusing {n:.1} cores"));
             }
             detail.push_str(&format!("\n{}\nclick for its log", usual_text(c.usual)));
+            let overrun = c.running.zip(c.usual).is_some_and(|(r, u)| r > u);
             jobs.push(DepotJob {
                 id: c.id.clone(),
                 what: c.what.clone(),
                 from: c.from.clone(),
                 right: clock(running),
                 progress: c.progress(),
+                overrun,
                 waiting: false,
                 long: false,
                 detail: detail.clone(),
@@ -914,22 +1073,21 @@ fn depots<'a, 'b>(
                 usual_text(c.usual),
                 approx(*start)
             );
-            if i < DEPOT_WAITING {
-                let mut right = if i == 0 { "next".to_string() } else { format!("#{}", i + 1) };
-                if c.waited >= 60.0 {
-                    right.push_str(&format!(" · {}", clock(c.waited)));
-                }
-                jobs.push(DepotJob {
-                    id: c.id.clone(),
-                    what: c.what.clone(),
-                    from: c.from.clone(),
-                    right,
-                    progress: None,
-                    waiting: true,
-                    long: c.long_wait(),
-                    detail: detail.clone(),
-                });
+            let mut right = if i == 0 { "next".to_string() } else { format!("#{}", i + 1) };
+            if c.waited >= 60.0 {
+                right.push_str(&format!(" · {}", clock(c.waited)));
             }
+            jobs.push(DepotJob {
+                id: c.id.clone(),
+                what: c.what.clone(),
+                from: c.from.clone(),
+                right,
+                progress: None,
+                overrun: false,
+                waiting: true,
+                long: c.long_wait(),
+                detail: detail.clone(),
+            });
             bars.push(Bar {
                 row: Row {
                     id: c.id.clone(),
@@ -946,7 +1104,9 @@ fn depots<'a, 'b>(
                 detail,
             });
         }
-        let lines = lay_out(&mut bars);
+        let (lines, bars, overflow) = lay_out(bars);
+        let overflow_running = overflow.iter().filter(|b| b.row.kind == RowKind::Running).count();
+        let overflow_failed = overflow.iter().filter(|b| b.row.kind == RowKind::Failed).count();
         let failures = recent.iter().filter(|r| r.outcome == Outcome::Failed).count();
         let word = if down.is_some() {
             Some(("down".to_string(), true))
@@ -968,9 +1128,26 @@ fn depots<'a, 'b>(
             let retry = d.retry_in.map(|r| format!(" · tries again in {}", clock(r))).unwrap_or_default();
             p.notices.push(format!("{lane} down: {}{retry}", d.reason));
         }
-        // A word under the name needs a second line's height.
-        let lines = if word.is_some() { lines.max(2) } else { lines };
-        p.tracks.push(Track { name: lane.to_string(), here, lamp, word, lines, bars, downs, down_note });
+        // A word under the name needs a second line's height; an overflow label needs a third when word is shown.
+        let min_lines = match (word.is_some(), !overflow.is_empty()) {
+            (true, true) => 3,
+            (true, false) | (false, true) => 2,
+            (false, false) => 1,
+        };
+        let lines = lines.max(min_lines);
+        p.tracks.push(Track {
+            name: lane.to_string(),
+            here,
+            lamp,
+            word,
+            lines,
+            bars,
+            overflow,
+            overflow_running,
+            overflow_failed,
+            downs,
+            down_note,
+        });
         p.depots.push(Depot {
             name: lane.to_string(),
             here,
@@ -980,33 +1157,51 @@ fn depots<'a, 'b>(
             load: load.clamp(0.0, 1.0),
             down,
             jobs,
+            running: run.len(),
             more: wait.len().saturating_sub(DEPOT_WAITING),
             ticks,
             runs: recent.len(),
             failed,
         });
     }
+    if !p.tracks.is_empty() {
+        let track_end = p
+            .tracks
+            .iter()
+            .flat_map(|t| t.bars.iter().chain(t.overflow.iter()))
+            .filter(|b| matches!(b.row.kind, RowKind::Running | RowKind::Next))
+            .map(|b| b.row.end)
+            .fold(0.0, f64::max);
+        let stranded_end: f64 = p.stranded.iter().map(|s| task(&s.id).and_then(|t| t.typical).unwrap_or(GUESS_SECS)).sum();
+        p.clears_in = track_end.max(stranded_end);
+    }
 }
 
-/// Puts each bar on the first line that is free when it starts, so bars
-/// that overlap don't cover each other; returns how many lines it took.
-fn lay_out(bars: &mut [Bar]) -> usize {
+/// Puts each bar on the first free line (up to [`TRACK_LINES`]) so overlapping
+/// bars never cover each other; bars that do not fit go into overflow.
+fn lay_out(mut bars: Vec<Bar>) -> (usize, Vec<Bar>, Vec<Bar>) {
     bars.sort_by(|a, b| a.row.start.total_cmp(&b.row.start));
     let mut ends: Vec<f64> = vec![];
-    for b in bars.iter_mut() {
+    let mut placed = Vec::with_capacity(bars.len());
+    let mut overflow = vec![];
+    for mut b in bars {
         let line = match ends.iter().position(|e| *e <= b.row.start + 0.5) {
-            Some(i) => i,
+            Some(i) => Some(i),
             None if ends.len() < TRACK_LINES => {
                 ends.push(f64::MIN);
-                ends.len() - 1
+                Some(ends.len() - 1)
             }
-            // Out of lines: the one that frees first.
-            None => (0..ends.len()).min_by(|x, y| ends[*x].total_cmp(&ends[*y])).unwrap_or(0),
+            None => None,
         };
-        ends[line] = ends[line].max(b.row.end);
-        b.line = line;
+        if let Some(i) = line {
+            ends[i] = b.row.end;
+            b.line = i;
+            placed.push(b);
+        } else {
+            overflow.push(b);
+        }
     }
-    ends.len().max(1)
+    (ends.len().max(1), placed, overflow)
 }
 
 #[cfg(test)]
@@ -1368,8 +1563,98 @@ mod tests {
         let p = plan(&m, &tasks, &places, now);
         assert!(!p.tracks.is_empty());
         assert!(p.rows.iter().map(|r| r.end).fold(0.0, f64::max) >= 1200.0);
+        assert!(p.clears_in > 590.0 && p.clears_in < 610.0, "expected parallel clears_in near 600s, got {}", p.clears_in);
         let (a, b) = p.span();
         assert!(b > 600.0 && b < 1000.0, "expected track span end near 600s, got {b}");
         assert!(a > -100.0, "expected track span start near 0s, got {a}");
+    }
+
+    #[test]
+    fn depots_collapse_running_and_waiting_and_mark_overruns() {
+        let now = 10_000.0;
+        let mut m = MainlineView { max_jobs: 8, ..Default::default() };
+        let mut tasks = vec![];
+        for i in 0..5 {
+            let id = format!("run{i}");
+            if i == 0 {
+                m.current = Some(id.clone());
+            } else {
+                m.beside.push(id.clone());
+            }
+            let elapsed = if i == 0 { 400.0 } else { 60.0 };
+            tasks.push(task(&id, &format!("repo · r{i}"), Phase::Building, now - elapsed, Some(300.0)));
+        }
+        for i in 0..3 {
+            let id = format!("wait{i}");
+            m.queue.push(id.clone());
+            m.asked.insert(id.clone(), now - (i as f64 + 1.0) * 120.0);
+            tasks.push(task(&id, &format!("repo · w{i}"), Phase::Queued, now - 120.0, Some(100.0)));
+        }
+        let mut hf = place("hoarfrost", "up", &[]);
+        hf.max_jobs = 2;
+        let p = plan(&m, &tasks, &[hf], now);
+        let here = p.depots.iter().find(|d| d.here).unwrap();
+        assert_eq!(here.running, 5);
+        assert!(here.can_collapse());
+        assert_eq!(here.badge(), Some(("5".into(), BadgeTone::Dim)));
+        assert!(here.jobs[0].overrun);
+        assert!(!here.jobs[1].overrun);
+        let collapsed = here.slice(false);
+        assert_eq!(collapsed.running.len(), DEPOT_RUNNING);
+        assert_eq!(collapsed.hidden_running.len(), 2);
+        assert_eq!(collapsed.waiting.len(), DEPOT_WAITING_BUSY);
+        assert_eq!(collapsed.hidden_waiting.len(), 2);
+        let expanded = here.slice(true);
+        assert_eq!(expanded.running.len(), 5);
+        assert_eq!(expanded.waiting.len(), 3);
+        assert!(expanded.hidden_running.is_empty() && expanded.hidden_waiting.is_empty());
+
+        // Fewer than 3 running keeps 2 waiting visible when collapsed.
+        let mut small = here.clone();
+        small.running = 2;
+        small.jobs = here.jobs[..2].iter().chain(&here.jobs[5..]).cloned().collect();
+        let cs = small.slice(false);
+        assert_eq!(cs.running.len(), 2);
+        assert!(cs.hidden_running.is_empty());
+        assert_eq!(cs.waiting.len(), DEPOT_WAITING);
+        assert_eq!(cs.hidden_waiting.len(), 1);
+    }
+
+    #[test]
+    fn track_bars_never_overlap_and_overflow_is_reported() {
+        let now = 10_000.0;
+        let mut m = MainlineView { max_jobs: 8, ..Default::default() };
+        let mut tasks = vec![];
+        for i in 0..6 {
+            let id = format!("r{i}");
+            if i == 0 {
+                m.current = Some(id.clone());
+            } else {
+                m.beside.push(id.clone());
+            }
+            tasks.push(task(&id, &format!("repo · job{i}"), Phase::Building, now - 600.0 + i as f64 * 10.0, Some(900.0)));
+        }
+        m.recent.push(ran("fail1", "repo · bad", None, now - 100.0, 400.0, Outcome::Failed));
+        let p = plan(&m, &tasks, &[place("hoarfrost", "up", &[])], now);
+        let tr = p.tracks.iter().find(|t| t.here).unwrap();
+        assert_eq!(tr.lines, TRACK_LINES);
+        for line in 0..TRACK_LINES {
+            let mut on_line: Vec<&Bar> = tr.bars.iter().filter(|b| b.line == line).collect();
+            on_line.sort_by(|a, b| a.row.start.total_cmp(&b.row.start));
+            for pair in on_line.windows(2) {
+                assert!(pair[0].row.end <= pair[1].row.start + 0.5, "overlap on line {line}: {:?} vs {:?}", pair[0].row, pair[1].row);
+            }
+        }
+        assert_eq!(tr.overflow_running, 3);
+        assert_eq!(tr.overflow_failed, 1);
+        assert_eq!(tr.overflow_label(), Some(("+3 run +1".into(), true)));
+        assert!(tr.overflow_detail().contains("4 more not on track"));
+        let (layout, _) = p.track_layout();
+        let hi = p.tracks.iter().position(|t| t.here).unwrap();
+        let hit = p.track_overflow_hit_at(layout[hi].0 + 10.0).unwrap();
+        assert_eq!(hit.target, TrackTarget::Overflow(hi));
+        assert!(hit.task_id.is_none());
+        let ws = p.wait_stats();
+        assert!(ws.contains("this hour") && !ws.contains("clears in") && !ws.contains("guessed"));
     }
 }

@@ -25,13 +25,19 @@ fn section(ui: &mut egui::Ui, text: &str) {
 }
 
 /// Draws the Overview; returns the pinned tasks' letters and what was clicked.
-pub fn view(ui: &mut egui::Ui, s: &Snapshot, now: f64, max_h: f32) -> (Vec<(char, String)>, Option<Action>) {
+pub fn view(
+    ui: &mut egui::Ui,
+    s: &Snapshot,
+    now: f64,
+    max_h: f32,
+    mainline: impl FnOnce(&mut egui::Ui) -> Option<String>,
+) -> (Vec<(char, String)>, Option<Action>) {
     let needs = overview::needs(s, now);
     let coming = overview::coming(s);
     let pinned = overview::pinned(s);
     let hints = pinned.iter().map(|(c, t)| (*c, t.id.clone())).collect();
     let mut act = None;
-    egui::ScrollArea::vertical().id_salt("overview").max_height(max_h.min(420.0)).auto_shrink([false, true]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("overview").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
         if !needs.is_empty() {
             section(ui, "NEEDS YOU");
@@ -40,8 +46,12 @@ pub fn view(ui: &mut egui::Ui, s: &Snapshot, now: f64, max_h: f32) -> (Vec<(char
                     act = Some(a);
                 }
             }
-            ui.add_space(8.0);
+            ui.add_space(4.0);
         }
+        if let Some(id) = mainline(ui) {
+            act = Some(Action::Log(id));
+        }
+        ui.add_space(4.0);
         let mut pins = |ui: &mut egui::Ui| {
             section(ui, "PINNED");
             ui.horizontal_wrapped(|ui| {

@@ -7,6 +7,7 @@
 
 use crate::draw::{self, border, caution, dim, fg, frost, go, mono, stop, tile, tile_hover};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Rect, Sense, Shape, Stroke, StrokeKind};
+use std::collections::HashSet;
 use yard_core::line::{self, Car, Plan, Row, RowKind};
 use yard_core::model::{clock, Phase, Snapshot};
 use yard_core::size::human;
@@ -22,12 +23,21 @@ const CAR_H: f32 = 56.0;
 
 /// Draws the strip when anything is on the line, or always when `full`;
 /// returns the task to open when a car or a row was clicked.
-pub fn show(ui: &mut egui::Ui, s: &Snapshot, now: f64, detail: &mut bool, pulse: f32, full: bool) -> Option<String> {
+pub fn show(
+    ui: &mut egui::Ui,
+    s: &Snapshot,
+    now: f64,
+    detail: &mut bool,
+    expanded: &mut HashSet<String>,
+    pulse: f32,
+    full: bool,
+) -> Option<String> {
     let m = &s.mainline;
     if !full && !line::visible(m, now) {
         return None;
     }
     let plan = line::plan(m, &s.tasks, &s.places, now);
+    let depots = !plan.depots.is_empty();
     let tint = if plan.idle() {
         dim()
     } else if m.waiting_memory {
@@ -44,19 +54,19 @@ pub fn show(ui: &mut egui::Ui, s: &Snapshot, now: f64, detail: &mut bool, pulse:
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
-            header(ui, s, &plan, detail, pulse, tint, !full);
+            header(ui, s, &plan, depots, detail, pulse, tint, !full);
             if full {
-                let train = if !plan.depots.is_empty() {
-                    crate::depotview::depots(ui, &plan)
+                let train = if depots {
+                    crate::depotview::depots(ui, &plan, expanded)
                 } else if plan.idle() {
                     None
                 } else {
                     train(ui, &plan)
                 };
                 let chart = if !plan.tracks.is_empty() {
-                    crate::depotview::tracks(ui, &plan)
+                    crate::depotview::tracks(ui, &plan, true)
                 } else if !plan.rows.is_empty() {
-                    timeline(ui, &plan)
+                    timeline(ui, &plan, true)
                 } else {
                     None
                 };
@@ -64,11 +74,11 @@ pub fn show(ui: &mut egui::Ui, s: &Snapshot, now: f64, detail: &mut bool, pulse:
                 return;
             }
             open = if *detail && !plan.tracks.is_empty() {
-                crate::depotview::tracks(ui, &plan)
+                crate::depotview::tracks(ui, &plan, false)
             } else if *detail {
-                timeline(ui, &plan)
-            } else if !plan.depots.is_empty() {
-                crate::depotview::depots(ui, &plan)
+                timeline(ui, &plan, false)
+            } else if depots {
+                crate::depotview::depots(ui, &plan, expanded)
             } else if plan.idle() {
                 None
             } else {
@@ -78,7 +88,8 @@ pub fn show(ui: &mut egui::Ui, s: &Snapshot, now: f64, detail: &mut bool, pulse:
     open
 }
 
-fn header(ui: &mut egui::Ui, s: &Snapshot, plan: &Plan, detail: &mut bool, pulse: f32, tint: Color32, switch: bool) {
+#[allow(clippy::too_many_arguments)]
+fn header(ui: &mut egui::Ui, s: &Snapshot, plan: &Plan, depots: bool, detail: &mut bool, pulse: f32, tint: Color32, switch: bool) {
     let m = &s.mainline;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
     let p = ui.painter().clone();
@@ -87,19 +98,35 @@ fn header(ui: &mut egui::Ui, s: &Snapshot, plan: &Plan, detail: &mut bool, pulse
     let summary = plan.summary();
     let join = |a: String| if summary.is_empty() { a } else { format!("{a} · {summary}") };
     let head = plan.cars.first().map(|c| c.what.clone()).unwrap_or_default();
-    let (title, right, frac) = if plan.idle() {
-        (MAIN_LINE.to_string(), plan.idle_summary(), None)
+    let (title, right, frac, gauge_tip) = if plan.idle() {
+        (MAIN_LINE.to_string(), plan.idle_summary(), None, None)
     } else if m.current.is_some() {
-        let used = m.current_mem.unwrap_or(0);
-        ("Main line".to_string(), join(format!("{} of {}", human(used), human(m.cap))), Some(used as f32 / m.cap.max(1) as f32))
+        if depots {
+            let mut parts = vec![format!("{} running", plan.running())];
+            let (frac, gtip) = match m.current_mem {
+                Some(used) => {
+                    parts.push(format!("here {}/{}", human(used), human(m.cap)));
+                    (Some(used as f32 / m.cap.max(1) as f32), Some(format!("here memory: {} of {}", human(used), human(m.cap))))
+                }
+                None => (None, None),
+            };
+            if !summary.is_empty() {
+                parts.push(summary.clone());
+            }
+            ("Main line".to_string(), parts.join(" · "), frac, gtip)
+        } else {
+            let used = m.current_mem.unwrap_or(0);
+            ("Main line".to_string(), join(format!("{} of {}", human(used), human(m.cap))), Some(used as f32 / m.cap.max(1) as f32), None)
+        }
     } else if m.waiting_memory {
         (
             format!("Main line: {head} waiting for memory"),
             join(format!("needs {} free, {} available", human(m.min_free), human(m.mem_available))),
             Some(1.0 - m.mem_available as f32 / m.mem_total.max(1) as f32),
+            None,
         )
     } else {
-        (format!("Main line: {head} next"), summary.clone(), None)
+        (format!("Main line: {head} next"), summary.clone(), None, None)
     };
     // The switch, right-aligned: [Train|Timeline]. The Overview shows both.
     let font = mono(11.0);
@@ -149,6 +176,12 @@ fn header(ui: &mut egui::Ui, s: &Snapshot, plan: &Plan, detail: &mut bool, pulse
     if let Some(f) = frac {
         let g = Rect::from_min_size(pos2(rg.left() - 100.0, rect.center().y - 3.0), vec2(88.0, 6.0));
         draw::gauge(&p, g, f, tint);
+        if let Some(tip) = gauge_tip {
+            let gresp = ui.interact(g.expand(2.0), egui::Id::unique("line-mem-gauge"), Sense::hover());
+            if gresp.hovered() {
+                gresp.on_hover_text(tip);
+            }
+        }
         title_end = g.left() - 10.0;
     }
     let title = draw::ellipsize(&p, &title, &mono(12.0), (title_end - left).max(title_w));
@@ -222,8 +255,8 @@ fn dashed(p: &egui::Painter, r: Rect, c: Color32) {
     p.extend(Shape::dashed_line(&pts, Stroke::new(1.0, c), 3.0, 2.0));
 }
 
-fn timeline(ui: &mut egui::Ui, plan: &Plan) -> Option<String> {
-    ui.label(egui::RichText::new(plan.stats()).font(mono(11.0)).color(dim()));
+fn timeline(ui: &mut egui::Ui, plan: &Plan, full: bool) -> Option<String> {
+    ui.label(egui::RichText::new(if full { plan.wait_stats() } else { plan.stats() }).font(mono(11.0)).color(dim()));
     let h = AXIS_H + plan.rows.len() as f32 * ROW_H + 4.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     let p = ui.painter().with_clip_rect(rect);

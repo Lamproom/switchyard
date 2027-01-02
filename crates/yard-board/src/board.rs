@@ -149,6 +149,8 @@ pub struct Board {
     search: gtk::Entry,
     problems: gtk::Label,
     line: Rc<crate::lineview::LineView>,
+    top_line_slot: gtk::Box,
+    top_line_scroller: gtk::ScrolledWindow,
     stack: gtk::Stack,
     flow: gtk::FlowBox,
     /// Every machine's probes, under the Monitors chip.
@@ -260,6 +262,13 @@ impl Board {
 
         // ---- main line
         let line = crate::lineview::LineView::new();
+        let top_line_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let top_line_scroller = gtk::ScrolledWindow::new();
+        top_line_scroller.set_child(Some(&top_line_slot));
+        top_line_scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
+        top_line_scroller.set_propagate_natural_height(true);
+        top_line_scroller.set_max_content_height(260);
+        top_line_scroller.set_visible(false);
 
         // ---- grid
         let flow = gtk::FlowBox::new();
@@ -287,6 +296,7 @@ impl Board {
         grid_scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
         grid_scroller.set_propagate_natural_height(true);
         grid_scroller.set_max_content_height(560);
+        grid_scroller.set_vexpand(true);
         // The Tasks tab's chips, above its tiles: they wrap, never scroll.
         let chips = gtk::FlowBox::new();
         chips.add_css_class("chips");
@@ -322,6 +332,7 @@ impl Board {
         stack.set_vhomogeneous(false);
         stack.set_hhomogeneous(false);
         stack.set_interpolate_size(true);
+        stack.set_vexpand(true);
         stack.add_named(&grid_page, Some("grid"));
         stack.add_named(&log.root, Some("log"));
         stack.add_named(&shelf_scroller, Some("shelf"));
@@ -342,7 +353,7 @@ impl Board {
         body.append(&header);
         body.append(notice.widget());
         body.append(&problems);
-        body.append(&line.root);
+        body.append(&top_line_scroller);
         body.append(&stack);
         body.append(&recent);
         body.append(footer.widget());
@@ -384,6 +395,8 @@ impl Board {
             search,
             problems,
             line,
+            top_line_slot,
+            top_line_scroller,
             stack,
             flow,
             monitors,
@@ -476,6 +489,7 @@ impl Board {
                 b.stop_anim_timer();
                 b.let_go();
                 b.close_menu();
+                b.line.collapse_all();
             }
         });
         let w = Rc::downgrade(self);
@@ -1140,6 +1154,7 @@ impl Board {
                     }
                 }
                 self.line.update_tick(s, now);
+                self.sync_line_slot();
                 if is_overview {
                     let hints = self.overview.update(s, now);
                     *self.hints.borrow_mut() = hints;
@@ -1317,7 +1332,24 @@ impl Board {
     fn render_mainline(&self) {
         if let Some(s) = self.snap.borrow().as_ref() {
             self.line.update(s, now_corrected());
+            self.sync_line_slot();
         }
+    }
+
+    fn sync_line_slot(&self) {
+        let is_overview = *self.mode.borrow() == Mode::Overview;
+        let target = if is_overview { &self.overview.line_slot } else { &self.top_line_slot };
+        let other = if is_overview { &self.top_line_slot } else { &self.overview.line_slot };
+        let widget: &gtk::Widget = self.line.root.upcast_ref();
+        if widget.parent().as_ref() != Some(target.upcast_ref::<gtk::Widget>()) {
+            if widget.parent().as_ref() == Some(other.upcast_ref::<gtk::Widget>()) {
+                other.remove(widget);
+            }
+            target.append(widget);
+        }
+        let line_vis = self.line.root.is_visible();
+        self.overview.line_slot.set_visible(is_overview && line_vis);
+        self.top_line_scroller.set_visible(!is_overview && line_vis);
     }
 
     fn tile_for(self: &Rc<Self>, v: &TaskView) -> Rc<Tile> {
@@ -1671,6 +1703,7 @@ impl Board {
         }
         self.line.set_full(m == Mode::Overview);
         *self.mode.borrow_mut() = m;
+        self.sync_line_slot();
         self.stack.set_visible_child_name(page);
         self.drawer.stage().queue_allocate();
         self.render_footer();

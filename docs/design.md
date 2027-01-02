@@ -315,22 +315,34 @@ is exactly as above:
 - **Train: depots.** One small card per place, then one for here (always
   shown). A place has a card while it has jobs, is down, or ran anything in
   the last hour; `[mainline] show_idle_places = true` gives every place one,
-  and its track, all the time. Each card lists its running jobs (name, repo, elapsed, a
-  thin bar against the usual time) and then the jobs waiting for it ("next",
-  "#2 · 4:12"; two at most, then "+N waiting"), a load meter in its corner
-  (its jobs against `max_jobs`, or on a place their cores against `cores`,
-  whichever is more), "full" when the scheduler found no room there, and a
-  foot of ticks for the hour's runs (green ok, red failed) with "N this hour",
-  or "✕ 20m ago" when the latest one failed. A down place's card turns red,
-  its reason as the body with how long it has been down and when it is tried
-  again. A queued job one of whose places is down waits on a red dashed row
-  below the cards, with each lane's state ("hoarfrost full · rime down").
+  and its track, all the time. Each card lists up to three running jobs
+  (name, repo, elapsed, a thin bar against the usual time while within it,
+  and amber elapsed time without a clamped bar when overrunning), then
+  waiting jobs ("next", "#2 · 4:12"; two when fewer than three run, one
+  when three or more do). Clicking "+N running" or "+N waiting" expands the
+  card in place until the drawer closes (a hidden waiter past 5 minutes
+  turns the count red), and hovering lists the hidden jobs. A load meter
+  and active count sit in its corner (its jobs against `max_jobs`, or on a
+  place their cores against `cores`, whichever is more; "full" when the
+  scheduler found no room there), and when the hour has runs a foot shows
+  up to 16 ticks (green ok, red failed) with "N this hour", or "✕ 20m ago"
+  when the latest one failed. A down place's card turns red, its reason as
+  the body with how long it has been down and when it is tried again. A
+  queued job one of whose places is down waits on a red dashed row below
+  the cards, with each lane's state ("hoarfrost full · rime down").
 - **Timeline: tracks.** One track per card instead of one row per job: solid
   bars for runs, dashed for what is projected (each lane's queue after its
   first job should end), a red ✕ after a failure, red hatching while a place
-  was down, and runs that overlap on lines of their own. Jobs waiting for no
-  place get a "waiting" row, hatched red from when they were asked for. A
-  place that is down adds a red line under the header with its reason.
+  was down, and runs that overlap on up to three non-overlapping lines.
+  Bars that do not fit on those lines are counted in the track's left
+  column ("+N running", "+N run +M", or "+N more", red if any failed), with
+  hover listing them, so overlapping bars never paint over each other. Jobs
+  waiting for no place get a "waiting" row, hatched red from when they were
+  asked for. A place that is down adds a red line under the header with its
+  reason. When places are active, the main line header shows the fleet
+  running count alongside `here` memory and the projection summary, and
+  Overview's timeline header omits the repeated `clears in` and guess
+  count.
 
 Everything else (which job, its place, exit code and first error, usual
 time, cores in use) is in each job's, bar's and foot's hover, and a click
@@ -715,17 +727,17 @@ words (`status`) and log reading (`logtail`). Their colors are bar-anchor's
 
 - **Overview.** The first tab, and the one the board opens on each time
   it opens anew (`[board] open_on = "last"` keeps the tab it was left on;
-  a fresh failure still opens straight to its log). It holds the main line
-  whole, the train (or depots) and the timeline together with no switch,
-  shown while the line is idle too, then what needs you: each red task,
-  newest first (a click opens its log, which acknowledges it), each missed
-  scheduled run (a click runs it) and each schedule waiting for
-  `yard approve` (a click copies the command). Under them the next four
-  scheduled runs and the pinned tasks, each with the letter that runs it
-  from the Overview; Shift and the letter open its variants. Its tab counts
-  what needs you, with the red "!" while any of it failed. A log opened
-  from the Overview goes back to it. `yard_core::overview` decides what both
-  boards list.
+  a fresh failure still opens straight to its log). In one scrolling pane
+  it shows what needs you first: each red task, newest first (a click opens
+  its log, which acknowledges it), each missed scheduled run (a click runs
+  it) and each schedule waiting for `yard approve` (a click copies the
+  command). Below that sits the main line whole, the train (or depots) and
+  the timeline together with no switch, shown while the line is idle too.
+  Under them are the next four scheduled runs and the pinned tasks, each
+  with the letter that runs it from the Overview; Shift and the letter open
+  its variants. Its tab counts what needs you, with the red "!" while any
+  of it failed. A log opened from the Overview goes back to it.
+  `yard_core::overview` decides what both boards list.
 - **Tasks.** The second tab holds the tiles, under a row of chips: "All",
   each `[[tab]]` with tags in the order written, then each tag of a task on
   the board that no `[[tab]]` covers, by name and dashed (a passing exec's
@@ -1756,8 +1768,8 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | `$XDG_RUNTIME_DIR/switchyard/daemon.lock` | Held by the running daemon, so two started at once cannot both serve. |
 | `~/.local/state/switchyard/daemon.lock` | Held by the running daemon too, so one started with another `XDG_RUNTIME_DIR` (a sandbox, a nested session) cannot run the same schedules a second time. |
 | `$XDG_RUNTIME_DIR/switchyard/runs/` | Run specs, exit files, scratch directories, and a phase's environment until its runner takes it. Mode 0700, the files that hold definitions or environments 0600. |
-| `$XDG_RUNTIME_DIR/switchyard/runs/active.json` | The runs going on, for the next daemon. |
-| `$XDG_RUNTIME_DIR/switchyard/runs/queue.json` | The main line's queue, for the next daemon. |
+| `$XDG_RUNTIME_DIR/switchyard/runs/active.json` | The runs going on (and a run being launched, written here before its unit starts), for the next daemon. |
+| `$XDG_RUNTIME_DIR/switchyard/runs/queue.json` | The main line's queue, for the next daemon. A run leaves this file only after it is written to `active.json`, so an abrupt kill neither drops it nor runs it twice. |
 | `$XDG_RUNTIME_DIR/switchyard/runs/<run>.stop` | Asks the runner of a run on a place to stop its container and bring the outputs back. |
 | `<serve work>/runs/<stage>/src` | On a place: a run's tree, and its outputs until the sender collects them. Beside it `run`, `held` and `collected` mark how far it got. |
 | `<serve work>/runs/<stage>/also/<name>` | On a place: a run's copy of each `[remote].also` folder, kept with its tree. |

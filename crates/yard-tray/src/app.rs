@@ -4,6 +4,7 @@ use crate::draw::{self, *};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, Event as UiEvent, Id, Key, Pos2, Rect, Role, Sense, Stroke, StrokeKind, WidgetInfo,
 };
+use std::collections::HashSet;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -201,6 +202,8 @@ pub struct App {
     hints: Vec<(char, String)>,
     /// The main line shows its timeline rather than the train.
     line_detail: bool,
+    /// Depots expanded past the collapsed row cap.
+    expanded_depots: HashSet<String>,
     /// The open log came from the Overview, so leaving it goes back there.
     log_from_overview: bool,
     /// Has had the focus since it was shown.
@@ -432,6 +435,7 @@ impl App {
             order: vec![],
             hints: vec![],
             line_detail: false,
+            expanded_depots: HashSet::new(),
             log_from_overview: false,
             was_focused: false,
             focused: false,
@@ -615,6 +619,7 @@ impl App {
         }
         self.visible = false;
         self.menu = None;
+        self.expanded_depots.clear();
         self.let_go();
         self.hide_at = Some(Instant::now() + Duration::from_millis(130));
         self.last_hidden = Some(Instant::now());
@@ -1775,8 +1780,7 @@ impl App {
     fn mainline(&mut self, ui: &mut egui::Ui) {
         let Some(s) = self.snap.as_ref() else { return };
         let pulse = 0.55 + 0.45 * ((self.now() * std::f64::consts::TAU / 1.4).sin() as f32 * 0.5 + 0.5);
-        let full = self.mode == Mode::Overview;
-        if let Some(id) = crate::lineview::show(ui, s, self.now(), &mut self.line_detail, pulse, full) {
+        if let Some(id) = crate::lineview::show(ui, s, self.now(), &mut self.line_detail, &mut self.expanded_depots, pulse, false) {
             self.read_log(&id);
         }
     }
@@ -1792,8 +1796,12 @@ impl App {
     }
 
     fn overview(&mut self, ui: &mut egui::Ui, max_h: f32) {
+        let now = self.now();
         let Some(s) = self.snap.as_ref() else { return };
-        let (hints, act) = crate::overview::view(ui, s, self.now(), max_h);
+        let pulse = 0.55 + 0.45 * ((now * std::f64::consts::TAU / 1.4).sin() as f32 * 0.5 + 0.5);
+        let (hints, act) = crate::overview::view(ui, s, now, max_h, |ui| {
+            crate::lineview::show(ui, s, now, &mut self.line_detail, &mut self.expanded_depots, pulse, true)
+        });
         self.hints = hints;
         use crate::overview::Action;
         match act {
@@ -2669,10 +2677,19 @@ impl eframe::App for App {
                     }
                     // What the board last heard, while it hears nothing.
                     let dim = if self.connected { 1.0 } else { 0.45 };
-                    ui.scope(|ui| {
-                        ui.multiply_opacity(dim);
-                        self.mainline(ui);
-                    });
+                    let is_overview = self.mode == Mode::Overview;
+                    if !is_overview && self.line_visible() {
+                        ui.scope(|ui| {
+                            ui.multiply_opacity(dim);
+                            egui::ScrollArea::vertical()
+                                .id_salt("top-mainline")
+                                .max_height((max_h * 0.45).min(260.0))
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    self.mainline(ui);
+                                });
+                        });
+                    }
                     match self.mode.clone() {
                         Mode::Overview => {
                             ui.scope(|ui| {

@@ -10,8 +10,9 @@ use bar_anchor::widgets::{self, set_status, Status};
 use gtk::cairo;
 use gtk::prelude::*;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
-use yard_core::line::{Bar, Depot, Lamp, Plan, RowKind, Stranded, Track, TrackHit, TrackTarget};
+use yard_core::line::{hidden_jobs_tooltip, BadgeTone, Bar, Depot, Lamp, Plan, RowKind, Stranded, Track, TrackHit, TrackTarget};
 use yard_core::model::clock;
 
 /// The timeline's left column (a track's name) and the room right of it.
@@ -35,10 +36,13 @@ struct DepotW {
     lamp: gtk::Label,
     word: gtk::Label,
     meter: gtk::LevelBar,
-    jobs: Vec<JobW>,
-    more: gtk::Label,
+    running_jobs: Vec<JobW>,
+    more_running: Option<gtk::Label>,
+    waiting_jobs: Vec<JobW>,
+    more_waiting: Option<gtk::Label>,
     why: gtk::Label,
     why2: gtk::Label,
+    ticks_box: gtk::Box,
     foot: gtk::Label,
     /// What clicking the foot opens: the failed run's task.
     foot_id: Rc<RefCell<Option<String>>>,
@@ -58,6 +62,8 @@ pub struct Depots {
     key: RefCell<Vec<String>>,
     depots: RefCell<Vec<DepotW>>,
     plats: RefCell<Vec<PlatformW>>,
+    expanded: Rc<RefCell<HashSet<String>>>,
+    on_toggle: Rc<RefCell<Option<Box<dyn Fn()>>>>,
     on_open: OpenFn,
 }
 
@@ -95,8 +101,10 @@ fn lamp_status(l: Lamp) -> Status {
 
 /// What decides a depot's widgets: rebuilt when it changes, else only their
 /// text is updated.
-fn depot_key(d: &Depot) -> String {
-    let jobs: Vec<String> = d.jobs.iter().map(|j| format!("{}{}", j.id, if j.waiting { "?" } else { "" })).collect();
+fn depot_key(d: &Depot, expanded: bool) -> String {
+    let slice = d.slice(expanded);
+    let run_ids: Vec<&str> = slice.running.iter().map(|j| j.id.as_str()).collect();
+    let wait_ids: Vec<&str> = slice.waiting.iter().map(|j| j.id.as_str()).collect();
     let ticks: String = d
         .ticks
         .iter()
@@ -106,7 +114,17 @@ fn depot_key(d: &Depot) -> String {
             _ => 's',
         })
         .collect();
-    format!("{}|{}|{}|{}|{ticks}", d.name, d.down.is_some(), jobs.join(","), d.more > 0)
+    let has_foot = !d.ticks.is_empty() || !d.foot().0.is_empty();
+    format!(
+        "{}|{}|{expanded}|{}|{}|{}|{}|{}|{has_foot}|{ticks}",
+        d.name,
+        d.down.is_some(),
+        run_ids.join(","),
+        slice.hidden_running.len(),
+        wait_ids.join(","),
+        slice.hidden_waiting.len(),
+        d.can_collapse(),
+    )
 }
 
 impl Depots {
@@ -120,11 +138,36 @@ impl Depots {
         let platforms = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&grid);
         root.append(&platforms);
-        Depots { root, grid, platforms, key: RefCell::new(vec![]), depots: RefCell::new(vec![]), plats: RefCell::new(vec![]), on_open }
+        Depots {
+            root,
+            grid,
+            platforms,
+            key: RefCell::new(vec![]),
+            depots: RefCell::new(vec![]),
+            plats: RefCell::new(vec![]),
+            expanded: Rc::new(RefCell::new(HashSet::new())),
+            on_toggle: Rc::new(RefCell::new(None)),
+            on_open,
+        }
+    }
+
+    pub fn connect_toggle(&self, f: impl Fn() + 'static) {
+        *self.on_toggle.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn collapse_all(&self) {
+        if !self.expanded.borrow().is_empty() {
+            self.expanded.borrow_mut().clear();
+            self.key.borrow_mut().clear();
+        }
+    }
+
+    fn is_expanded(&self, name: &str) -> bool {
+        self.expanded.borrow().contains(name)
     }
 
     pub fn update(&self, p: &Plan) {
-        let depot_keys: Vec<String> = p.depots.iter().map(depot_key).collect();
+        let depot_keys: Vec<String> = p.depots.iter().map(|d| depot_key(d, self.is_expanded(&d.name))).collect();
         let plat_keys: Vec<String> = p.stranded.iter().map(|s| format!("wait {}", s.id)).collect();
         let mut combined = depot_keys.clone();
         combined.extend(plat_keys.iter().cloned());
@@ -144,7 +187,7 @@ impl Depots {
                 for (i, (d, new_k)) in p.depots.iter().zip(&depot_keys).enumerate() {
                     if old_keys[i] != *new_k {
                         self.grid.remove(&ws[i].root);
-                        let w = self.depot_widget(d);
+                        let w = self.depot_widget(d, self.is_expanded(&d.name));
                         self.grid.attach(&w.root, (i % new_cols) as i32, (i / new_cols) as i32, 1, 1);
                         ws[i] = w;
                     }
@@ -154,7 +197,7 @@ impl Depots {
                 self.rebuild(p);
                 *self.key.borrow_mut() = combined;
                 for (d, w) in p.depots.iter().zip(self.depots.borrow().iter()) {
-                    fill_depot(d, w);
+                    fill_depot(d, w, self.is_expanded(&d.name));
                 }
                 for (s, w) in p.stranded.iter().zip(self.plats.borrow().iter()) {
                     w.waiting.set_text(&s.waiting());
@@ -167,7 +210,7 @@ impl Depots {
             *self.key.borrow_mut() = combined;
         }
         for (d, w) in p.depots.iter().zip(self.depots.borrow().iter()) {
-            fill_depot(d, w);
+            fill_depot(d, w, self.is_expanded(&d.name));
         }
         for (s, w) in p.stranded.iter().zip(self.plats.borrow().iter()) {
             let waiting = s.waiting();
@@ -191,7 +234,7 @@ impl Depots {
         let cols = p.depots.len().clamp(1, COLUMNS);
         let mut ws = vec![];
         for (i, d) in p.depots.iter().enumerate() {
-            let w = self.depot_widget(d);
+            let w = self.depot_widget(d, self.is_expanded(&d.name));
             self.grid.attach(&w.root, (i % cols) as i32, (i / cols) as i32, 1, 1);
             ws.push(w);
         }
@@ -203,7 +246,58 @@ impl Depots {
         *self.plats.borrow_mut() = plats;
     }
 
-    fn depot_widget(&self, d: &Depot) -> DepotW {
+    fn toggle_label(&self, name: &str, text: &str) -> gtk::Label {
+        let l = widgets::label(text, &["depot-more"]);
+        l.set_xalign(0.0);
+        l.set_cursor_from_name(Some("pointer"));
+        l.set_accessible_role(gtk::AccessibleRole::Button);
+        let click = gtk::GestureClick::new();
+        let expanded = self.expanded.clone();
+        let on_toggle = self.on_toggle.clone();
+        let name = name.to_string();
+        click.connect_released(move |g, _, x, y| {
+            if !g.widget().is_some_and(|w| w.contains(x, y)) {
+                return;
+            }
+            {
+                let mut set = expanded.borrow_mut();
+                if !set.remove(&name) {
+                    set.insert(name.clone());
+                }
+            }
+            if let Some(f) = on_toggle.borrow().as_ref() {
+                f();
+            }
+        });
+        l.add_controller(click);
+        l
+    }
+
+    fn job_widget(&self, j: &yard_core::line::DepotJob) -> JobW {
+        let jr = gtk::Box::builder().orientation(gtk::Orientation::Vertical).accessible_role(gtk::AccessibleRole::Button).build();
+        jr.add_css_class("depot-job");
+        toggle(&jr, "waiting", j.waiting);
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let what = widgets::label("", &["job-what"]);
+        what.set_hexpand(true);
+        what.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let right = widgets::label("", &["job-right"]);
+        top.append(&what);
+        top.append(&right);
+        let from = widgets::label("", &["dim", "job-from"]);
+        from.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let bar = widgets::meter(0.0, false);
+        bar.add_css_class("caution");
+        bar.add_css_class("job-bar");
+        jr.append(&top);
+        jr.append(&from);
+        jr.append(&bar);
+        let id = j.id.clone();
+        clickable(&jr, move || Some(id.clone()), &self.on_open);
+        JobW { root: jr, what, right, from, bar }
+    }
+
+    fn depot_widget(&self, d: &Depot, expanded: bool) -> DepotW {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.add_css_class("depot");
         let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -216,51 +310,54 @@ impl Depots {
         let meter = widgets::meter(0.0, false);
         meter.add_css_class("caution");
         meter.add_css_class("depot-load");
-        meter.set_size_request(46, -1);
+        meter.set_size_request(38, -1);
         meter.set_valign(gtk::Align::Center);
         head.append(&lamp);
         head.append(&name);
         head.append(&word);
         head.append(&meter);
         root.append(&head);
-        let mut jobs = vec![];
-        for j in &d.jobs {
-            let jr = gtk::Box::builder().orientation(gtk::Orientation::Vertical).accessible_role(gtk::AccessibleRole::Button).build();
-            jr.add_css_class("depot-job");
-            toggle(&jr, "waiting", j.waiting);
-            let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            let what = widgets::label("", &["job-what"]);
-            what.set_hexpand(true);
-            what.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            let right = widgets::label("", &["job-right"]);
-            top.append(&what);
-            top.append(&right);
-            let from = widgets::label("", &["dim", "job-from"]);
-            from.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            let bar = widgets::meter(0.0, false);
-            bar.add_css_class("caution");
-            bar.add_css_class("job-bar");
-            jr.append(&top);
-            jr.append(&from);
-            jr.append(&bar);
-            let id = j.id.clone();
-            clickable(&jr, move || Some(id.clone()), &self.on_open);
-            root.append(&jr);
-            jobs.push(JobW { root: jr, what, right, from, bar });
+        let slice = d.slice(expanded);
+        let mut running_jobs = vec![];
+        for j in slice.running {
+            let jw = self.job_widget(j);
+            root.append(&jw.root);
+            running_jobs.push(jw);
         }
-        let more = widgets::label("", &["dim", "depot-more"]);
+        let more_running = (!slice.hidden_running.is_empty()).then(|| {
+            let l = self.toggle_label(&d.name, "");
+            root.append(&l);
+            l
+        });
+        let mut waiting_jobs = vec![];
+        for j in slice.waiting {
+            let jw = self.job_widget(j);
+            root.append(&jw.root);
+            waiting_jobs.push(jw);
+        }
+        let more_waiting = if !slice.hidden_waiting.is_empty() {
+            let l = self.toggle_label(&d.name, "");
+            root.append(&l);
+            Some(l)
+        } else if expanded && d.can_collapse() {
+            let l = self.toggle_label(&d.name, "show less");
+            l.set_tooltip_text(Some("click to collapse"));
+            root.append(&l);
+            Some(l)
+        } else {
+            None
+        };
         let why = widgets::label("", &["depot-why"]);
         why.set_wrap(true);
         why.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         let why2 = widgets::label("", &["dim", "depot-why2"]);
-        root.append(&more);
         root.append(&why);
         root.append(&why2);
         let fill = gtk::Box::new(gtk::Orientation::Vertical, 0);
         fill.set_vexpand(true);
         root.append(&fill);
-        let ticks = gtk::Box::new(gtk::Orientation::Horizontal, 3);
-        ticks.add_css_class("depot-ticks");
+        let ticks_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        ticks_box.add_css_class("depot-ticks");
         for k in &d.ticks {
             let t = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             t.add_css_class("tick");
@@ -270,17 +367,17 @@ impl Depots {
                 RowKind::Ok => {}
                 _ => t.add_css_class("stopped"),
             }
-            ticks.append(&t);
+            ticks_box.append(&t);
         }
         let foot = widgets::label("", &["depot-foot"]);
         foot.set_hexpand(true);
         foot.set_xalign(1.0);
-        ticks.append(&foot);
-        root.append(&ticks);
+        ticks_box.append(&foot);
+        root.append(&ticks_box);
         let foot_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let fid = foot_id.clone();
         clickable(&foot, move || fid.borrow().clone(), &self.on_open);
-        DepotW { root, lamp, word, meter, jobs, more, why, why2, foot, foot_id }
+        DepotW { root, lamp, word, meter, running_jobs, more_running, waiting_jobs, more_waiting, why, why2, ticks_box, foot, foot_id }
     }
 
     fn platform_widget(&self, s: &Stranded) -> PlatformW {
@@ -311,17 +408,34 @@ impl Depots {
     }
 }
 
-fn fill_depot(d: &Depot, w: &DepotW) {
+fn fill_job(j: &yard_core::line::DepotJob, jw: &JobW) {
+    jw.what.set_text(&j.what);
+    jw.right.set_text(&j.right);
+    jw.from.set_text(&j.from);
+    jw.from.set_visible(!j.from.is_empty());
+    toggle(&jw.root, "long", j.long);
+    toggle(&jw.root, "overrun", j.overrun);
+    toggle(&jw.right, "dim", j.waiting && !j.long);
+    jw.root.set_tooltip_text(Some(&j.detail));
+    jw.root.update_property(&[gtk::accessible::Property::Label(&j.detail)]);
+    let show_bar = !j.overrun && j.progress.is_some();
+    jw.bar.set_visible(show_bar);
+    if show_bar {
+        widgets::set_meter(&jw.bar, j.progress.unwrap_or(0.0), false);
+    }
+}
+
+fn fill_depot(d: &Depot, w: &DepotW, expanded: bool) {
     set_status(&w.lamp, lamp_status(d.lamp));
     toggle(&w.root, "busy", d.lamp == Lamp::Busy);
     toggle(&w.root, "down", d.down.is_some());
-    match d.word() {
-        Some(word) => {
-            w.word.set_text(word);
+    match d.badge() {
+        Some((text, tone)) => {
+            w.word.set_text(&text);
             w.word.set_visible(true);
-            toggle(&w.word, "stop", word == "down");
-            toggle(&w.word, "caution", word == "full");
-            toggle(&w.word, "dim", word == "checking");
+            toggle(&w.word, "stop", tone == BadgeTone::Stop);
+            toggle(&w.word, "caution", tone == BadgeTone::Caution);
+            toggle(&w.word, "dim", tone == BadgeTone::Dim);
         }
         None => w.word.set_visible(false),
     }
@@ -329,23 +443,30 @@ fn fill_depot(d: &Depot, w: &DepotW) {
     widgets::set_meter(&w.meter, d.load, false);
     let tip = match &d.down {
         Some(down) => format!("{} down: {}\n{}", d.name, down.reason, down.when()),
+        None if d.running > 0 => {
+            format!("{}: {} running, {:.0}% busy", if d.here { "here" } else { d.name.as_str() }, d.running, d.load * 100.0)
+        }
         None => format!("{}: {:.0}% busy", if d.here { "here" } else { d.name.as_str() }, d.load * 100.0),
     };
     w.root.set_tooltip_text(Some(&tip));
-    for (j, jw) in d.jobs.iter().zip(w.jobs.iter()) {
-        jw.what.set_text(&j.what);
-        jw.right.set_text(&j.right);
-        jw.from.set_text(&j.from);
-        jw.from.set_visible(!j.from.is_empty());
-        toggle(&jw.root, "long", j.long);
-        toggle(&jw.right, "dim", j.waiting && !j.long);
-        jw.root.set_tooltip_text(Some(&j.detail));
-        jw.root.update_property(&[gtk::accessible::Property::Label(&j.detail)]);
-        jw.bar.set_visible(j.progress.is_some());
-        widgets::set_meter(&jw.bar, j.progress.unwrap_or(0.0), false);
+    let slice = d.slice(expanded);
+    for (j, jw) in slice.running.iter().zip(w.running_jobs.iter()) {
+        fill_job(j, jw);
     }
-    w.more.set_visible(d.more > 0);
-    w.more.set_text(&format!("+{} waiting", d.more));
+    if let Some(l) = &w.more_running {
+        l.set_text(&format!("+{} running", slice.hidden_running.len()));
+        l.set_tooltip_text(Some(&hidden_jobs_tooltip(slice.hidden_running, "click to expand")));
+    }
+    for (j, jw) in slice.waiting.iter().zip(w.waiting_jobs.iter()) {
+        fill_job(j, jw);
+    }
+    if let Some(l) = &w.more_waiting {
+        if !slice.hidden_waiting.is_empty() {
+            l.set_text(&format!("+{} waiting", slice.hidden_waiting.len()));
+            toggle(l, "long", slice.hidden_waiting.iter().any(|j| j.long));
+            l.set_tooltip_text(Some(&hidden_jobs_tooltip(slice.hidden_waiting, "click to expand")));
+        }
+    }
     w.why.set_visible(d.down.is_some());
     w.why2.set_visible(d.down.is_some());
     if let Some(down) = &d.down {
@@ -358,6 +479,7 @@ fn fill_depot(d: &Depot, w: &DepotW) {
     toggle(&w.foot, "dim", !bad);
     w.foot.set_tooltip_text(d.failed.as_ref().map(|f| f.detail.as_str()));
     *w.foot_id.borrow_mut() = d.failed.as_ref().map(|f| f.id.clone());
+    w.ticks_box.set_visible(!d.ticks.is_empty() || !foot.is_empty());
 }
 
 fn set(cr: &cairo::Context, c: (f64, f64, f64), a: f64) {
@@ -381,7 +503,7 @@ pub fn hit_at(p: &Plan, w: f64, x: f64, y: f64) -> Option<TrackHit> {
     let (a, b) = p.span();
     let plot = plot_w(w);
     if x < LABEL_W - 2.0 {
-        return None;
+        return p.track_overflow_hit_at(y - TOP);
     }
     let t = a + (x - LABEL_W) / plot * (b - a);
     p.track_hit_at(t, y - TOP, 3.0 * (b - a) / plot)
@@ -408,6 +530,10 @@ pub fn target_y(p: &Plan, target: TrackTarget) -> Option<(f64, f64)> {
             }
             let top = TOP + wait_top + si as f64 * line_h();
             Some((top, top + line_h()))
+        }
+        TrackTarget::Overflow(ti) => {
+            let (tt, th) = *layout.get(ti)?;
+            Some((TOP + tt + 20.0, TOP + tt + th - 2.0))
         }
     }
 }
@@ -555,6 +681,19 @@ fn draw_track(
     if let Some((word, bad)) = &tr.word {
         set(cr, if *bad { ink.stop } else { ink.caution }, 1.0);
         show(cr, 16.0, top + 27.5, word);
+    }
+    if let Some((lbl, bad)) = tr.overflow_label() {
+        let color = if bad {
+            ink.stop
+        } else if hovered == Some(TrackTarget::Overflow(ti)) {
+            ink.accent
+        } else {
+            ink.dim
+        };
+        cr.set_font_size(10.0);
+        set(cr, color, 1.0);
+        show(cr, 16.0, if tr.word.is_some() { top + 40.5 } else { top + 27.5 }, &lbl);
+        cr.set_font_size(10.5);
     }
     for d in &tr.downs {
         hatch(cr, ink.stop, x(d.0), x(d.1), top + 3.0, h - 6.0, 5.0);

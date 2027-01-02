@@ -207,6 +207,12 @@ impl LineView {
 
     fn wire(self: &Rc<Self>) {
         let w = Rc::downgrade(self);
+        self.depots.connect_toggle(move || {
+            if let Some(v) = w.upgrade() {
+                v.depots.update(&v.plan.borrow());
+            }
+        });
+        let w = Rc::downgrade(self);
         self.train_btn.connect_clicked(move |_| {
             if let Some(v) = w.upgrade() {
                 v.set_detail(false);
@@ -364,6 +370,10 @@ impl LineView {
         self.set_detail(!self.detail.get());
     }
 
+    pub fn collapse_all(&self) {
+        self.depots.collapse_all();
+    }
+
     fn set_detail(&self, on: bool) {
         self.detail.set(on);
         self.show_view();
@@ -457,19 +467,40 @@ impl LineView {
         let summary = plan.summary();
         let join = |a: String| if summary.is_empty() { a } else { format!("{a} · {summary}") };
         let head = || plan.cars.first().map(|c| c.what.clone()).unwrap_or_default();
-        let (title_s, stats_s, meter_frac) = if plan.idle() {
-            (MAIN_LINE.to_string(), plan.idle_summary(), None)
+        let (title_s, stats_s, meter_frac, gauge_tip) = if plan.idle() {
+            (MAIN_LINE.to_string(), plan.idle_summary(), None, None)
         } else if m.current.is_some() {
-            let used = m.current_mem.unwrap_or(0);
-            ("Main line".to_string(), join(format!("{} of {}", human(used), human(m.cap))), Some(used as f64 / m.cap.max(1) as f64))
+            if depots {
+                let mut parts = vec![format!("{} running", plan.running())];
+                let (frac, gtip) = match m.current_mem {
+                    Some(used) => {
+                        parts.push(format!("here {}/{}", human(used), human(m.cap)));
+                        (Some(used as f64 / m.cap.max(1) as f64), Some(format!("here memory: {} of {}", human(used), human(m.cap))))
+                    }
+                    None => (None, None),
+                };
+                if !summary.is_empty() {
+                    parts.push(summary);
+                }
+                ("Main line".to_string(), parts.join(" · "), frac, gtip)
+            } else {
+                let used = m.current_mem.unwrap_or(0);
+                (
+                    "Main line".to_string(),
+                    join(format!("{} of {}", human(used), human(m.cap))),
+                    Some(used as f64 / m.cap.max(1) as f64),
+                    None,
+                )
+            }
         } else if m.waiting_memory {
             (
                 format!("Main line: {} waiting for memory", head()),
                 join(format!("needs {} free, {} available", human(m.min_free), human(m.mem_available))),
                 Some(1.0 - (m.mem_available as f64 / m.mem_total.max(1) as f64)),
+                None,
             )
         } else {
-            (format!("Main line: {} next", head()), summary, None)
+            (format!("Main line: {} next", head()), summary, None, None)
         };
         let frac_bucket = meter_frac.map(|f| (f * 200.0).round() as i64).unwrap_or(-1);
         let head_key = (title_s, stats_s, meter_frac.is_some(), frac_bucket, plan.idle());
@@ -493,6 +524,7 @@ impl LineView {
                 *prev = head_key;
             }
         }
+        self.gauge.set_tooltip_text(gauge_tip.as_deref());
         if depots {
             self.depots.update(&plan);
         } else {
@@ -512,7 +544,7 @@ impl LineView {
     }
 
     fn flush_timeline(&self, plan: &Plan) {
-        let stats = plan.stats();
+        let stats = if self.full.get() { plan.wait_stats() } else { plan.stats() };
         let notice = plan.notices.join("\n");
         let legend = if plan.tracks.is_empty() { rows_legend() } else { TRACKS_LEGEND.to_string() };
         let h =

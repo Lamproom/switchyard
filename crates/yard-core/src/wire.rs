@@ -643,9 +643,10 @@ fn build_screen_inner(snap: &Snapshot, version: u64, read_only: bool, palette: W
         .map(|d| {
             let pl = if d.here { None } else { snap.places.iter().find(|p| p.name == d.name) };
             let (foot, foot_bad) = d.foot();
-            let jobs = d
-                .jobs
+            let (run_all, wait_all) = d.jobs.split_at(d.running.min(d.jobs.len()));
+            let jobs = run_all
                 .iter()
+                .chain(wait_all.iter().take(line::DEPOT_WAITING))
                 .map(|j| {
                     let tv = task_by_id(&j.id);
                     let (mem_used, mem_peak, mem_cap, cores) =

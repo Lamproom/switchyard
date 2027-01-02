@@ -46,6 +46,7 @@ struct PinW {
 
 pub struct OverviewView {
     pub root: gtk::ScrolledWindow,
+    pub line_slot: gtk::Box,
     needs_box: gtk::Box,
     needs: gtk::Box,
     coming_box: gtk::Box,
@@ -105,9 +106,13 @@ impl OverviewView {
         quiet.set_wrap(true);
         quiet.set_xalign(0.0);
 
+        let line_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        line_slot.set_visible(false);
+
         let body = gtk::Box::new(gtk::Orientation::Vertical, 14);
         body.add_css_class("overview");
         body.append(&needs_box);
+        body.append(&line_slot);
         body.append(&lower);
         body.append(&quiet);
 
@@ -115,10 +120,11 @@ impl OverviewView {
         root.set_child(Some(&body));
         root.set_hscrollbar_policy(gtk::PolicyType::Never);
         root.set_propagate_natural_height(true);
-        root.set_max_content_height(420);
+        root.set_vexpand(true);
 
         Rc::new(OverviewView {
             root,
+            line_slot,
             needs_box,
             needs,
             coming_box,
