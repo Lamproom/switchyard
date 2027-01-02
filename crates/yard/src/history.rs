@@ -42,6 +42,10 @@ pub struct TaskHist {
     /// later run passes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<Failure>,
+    /// Active desktop failure notification ID on Linux, replaced on repeat
+    /// failure and closed when the task passes or is acknowledged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_id: Option<u32>,
     /// Scheduled runs that did not happen, until one finishes or someone
     /// acknowledges it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

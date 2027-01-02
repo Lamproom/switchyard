@@ -191,6 +191,12 @@ enum Msg {
     Hook(&'static str, Option<String>),
     /// A run's picture was added to Lineside's shelf.
     ShotAdded(u64, RunShot),
+    /// A failure notification returned its desktop notification ID.
+    Notified {
+        task: String,
+        gen: u64,
+        id: u32,
+    },
     /// A place was reached, or why not.
     PlaceChecked(String, Result<crate::remote::Probe, String>),
     /// A probe was checked: the milliseconds it took, or why it failed.
@@ -606,6 +612,9 @@ pub struct Daemon {
     history_dirty: bool,
     history_urgent: bool,
     saver: Saver,
+    notifier: Notifier,
+    notify_gen: HashMap<String, u64>,
+    next_notify_gen: u64,
     /// A `state.json` that could not be read at start.
     bad_state: Option<BadState>,
     subs: Vec<Sub>,
@@ -1132,7 +1141,7 @@ impl Daemon {
         let cfg_watch = crate::watch::start(tx.clone(), || Msg::ConfigChanged, || Msg::Wake);
         let now_i = Instant::now();
         Daemon {
-            tx,
+            tx: tx.clone(),
             sup: supervise::pick(),
             exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("yard")),
             shell: vec![],
@@ -1158,6 +1167,9 @@ impl Daemon {
             history_dirty: false,
             history_urgent: false,
             saver: Saver::new(paths::state_file()),
+            notifier: Notifier::new(tx.clone()),
+            notify_gen: HashMap::new(),
+            next_notify_gen: 0,
             bad_state,
             subs: vec![],
             followers: vec![],
@@ -1381,6 +1393,15 @@ impl Daemon {
             Msg::ShotAdded(_run, _shot) => {
                 self.history_rev += 1;
                 self.dirty = true;
+            }
+            Msg::Notified { task, gen, id } => {
+                if self.notify_gen.get(&task) == Some(&gen) && self.history.tasks.get(&task).is_some_and(|h| h.failed.is_some()) {
+                    let h = self.history.task(&task);
+                    if h.notify_id != Some(id) {
+                        h.notify_id = Some(id);
+                        self.history_urgent = true;
+                    }
+                }
             }
             Msg::Timers(states) => {
                 self.timers_busy = false;
@@ -1689,11 +1710,30 @@ impl Daemon {
         }
     }
 
+    fn notify_failure(&mut self, id: &str, title: String, body: String) {
+        self.next_notify_gen += 1;
+        let gen = self.next_notify_gen;
+        self.notify_gen.insert(id.to_string(), gen);
+        let replace = self.history.tasks.get(id).and_then(|h| h.notify_id);
+        self.notifier.send(id.to_string(), gen, title, body, replace);
+    }
+
+    fn clear_failure_notification(&mut self, id: &str, persisted: Option<u32>) {
+        let in_flight = self.notify_gen.remove(id).is_some();
+        if in_flight || persisted.is_some() {
+            self.notifier.close(id.to_string(), persisted);
+        }
+    }
+
     /// Forgets a task's failure: it passed, or someone acknowledged it. True
     /// when there was one.
     fn settle(&mut self, id: &str) -> bool {
-        let was = self.history.tasks.get_mut(id).and_then(|h| h.failed.take()).is_some();
-        self.history_urgent |= was;
+        let (was, nid) = match self.history.tasks.get_mut(id) {
+            Some(h) => (h.failed.take().is_some(), h.notify_id.take()),
+            None => (false, None),
+        };
+        self.history_urgent |= was || nid.is_some();
+        self.clear_failure_notification(id, nid);
         was
     }
 
@@ -2289,10 +2329,11 @@ impl Daemon {
         if phase != AckPhase::All {
             return Reply::ok();
         }
-        let ids: Vec<String> = self.rt.keys().filter(|k| id.is_none_or(|i| i == *k)).cloned().collect();
+        let ids: std::collections::BTreeSet<String> =
+            self.rt.keys().chain(self.history.tasks.keys()).filter(|k| id.is_none_or(|i| i == k.as_str())).cloned().collect();
         let mut changed = 0;
         for id in ids {
-            let lit = self.rt(&id).phase == Phase::Failed;
+            let lit = self.rt.get(&id).is_some_and(|r| r.phase == Phase::Failed);
             let overdue = self.history.tasks.get_mut(&id).and_then(|h| h.missed.take()).is_some();
             self.history_urgent |= overdue;
             if self.settle(&id) || lit || overdue {
@@ -3347,7 +3388,7 @@ impl Daemon {
         self.dirty = true;
         self.write_record(id, Outcome::Failed, -1, Some(message.clone()), None, None);
         if notify {
-            sys::notify(&format!("{label} failed"), &message, "critical");
+            self.notify_failure(id, format!("{label} failed"), message);
         }
         self.drop_exec(id);
     }
@@ -3434,7 +3475,7 @@ impl Daemon {
         self.mark_history_dirty();
         if def.notify != NotifyMode::Never {
             let body = if body.is_empty() { message } else { format!("{message}\n{body}") };
-            sys::notify(&format!("{} failed", def.label), &body, "critical");
+            self.notify_failure(&def.id, format!("{} failed", def.label), body);
         }
     }
 
@@ -4414,7 +4455,7 @@ impl Daemon {
                 // An old failure seen at start lights the tile; only a fresh one pops up.
                 if t - exited < 300.0 {
                     let body = [message.unwrap_or_default(), error.map(|e| e.text).unwrap_or_default()].join("\n");
-                    sys::notify(&format!("{label} failed"), body.trim(), "critical");
+                    self.notify_failure(&id, format!("{label} failed"), body.trim().to_string());
                 }
             }
         }
@@ -5713,6 +5754,54 @@ impl Daemon {
             origin: if exec { manifest::Origin::Exec } else { manifest::Origin::Overlay },
             ..TaskDef::adopted(&rec.task, &label, &paths::home(), log, rec.heavy)
         })
+    }
+}
+
+enum NotifyOp {
+    Send { task: String, gen: u64, title: String, body: String, replace: Option<u32> },
+    Close { task: String, id: Option<u32> },
+}
+
+struct Notifier {
+    tx: Sender<NotifyOp>,
+}
+
+impl Notifier {
+    fn new(daemon_tx: Sender<Msg>) -> Self {
+        let (tx, rx) = channel::<NotifyOp>();
+        std::thread::spawn(move || {
+            let mut active: HashMap<String, u32> = HashMap::new();
+            while let Ok(op) = rx.recv() {
+                match op {
+                    NotifyOp::Send { task, gen, title, body, replace } => {
+                        let target = active.get(&task).copied().or(replace);
+                        if let Some(id) = sys::notify_replace(&title, &body, "critical", target) {
+                            active.insert(task.clone(), id);
+                            let _ = daemon_tx.send(Msg::Notified { task, gen, id });
+                            let _ = daemon_tx.send(Msg::Wake);
+                        }
+                    }
+                    NotifyOp::Close { task, id } => {
+                        let live = active.remove(&task);
+                        if let Some(n) = live {
+                            sys::close_notification(n);
+                        }
+                        if let Some(m) = id.filter(|&m| live != Some(m)) {
+                            sys::close_notification(m);
+                        }
+                    }
+                }
+            }
+        });
+        Notifier { tx }
+    }
+
+    fn send(&self, task: String, gen: u64, title: String, body: String, replace: Option<u32>) {
+        let _ = self.tx.send(NotifyOp::Send { task, gen, title, body, replace });
+    }
+
+    fn close(&self, task: String, id: Option<u32>) {
+        let _ = self.tx.send(NotifyOp::Close { task, id });
     }
 }
 

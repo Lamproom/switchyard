@@ -157,6 +157,82 @@ pub fn notify(title: &str, body: &str, urgency: &str) {
     let _ = spawn_detached(c);
 }
 
+#[cfg(target_os = "linux")]
+pub fn notify_replace(title: &str, body: &str, urgency: &str, replace_id: Option<u32>) -> Option<u32> {
+    let mut c = Command::new("notify-send");
+    c.args(["-p", "-a", "Switchyard", "-u", urgency]);
+    let icon = match urgency {
+        "critical" => "dialog-error",
+        _ => "dialog-information",
+    };
+    c.args(["-i", icon]);
+    if let Some(id) = replace_id.filter(|&id| id != 0) {
+        c.args(["-r", &id.to_string()]);
+    }
+    // A title may be a line of a log, such as Go's "--- FAIL: TestX".
+    c.args(["--", title, &escape_markup(body)]);
+    let out = c.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse::<u32>().ok().filter(|&id| id != 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn notify_replace(title: &str, body: &str, urgency: &str, replace_id: Option<u32>) -> Option<u32> {
+    // macOS osascript and Windows notify-rust have no cross-process notification ID replace/close API; degrade to fire-and-forget.
+    let _ = replace_id;
+    notify(title, body, urgency);
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn close_notification(id: u32) {
+    if id == 0 {
+        return;
+    }
+    let id_str = id.to_string();
+    let res = Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.Notifications",
+            "--object-path",
+            "/org/freedesktop/Notifications",
+            "--method",
+            "org.freedesktop.Notifications.CloseNotification",
+            &id_str,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if matches!(res, Err(ref e) if e.kind() == std::io::ErrorKind::NotFound) {
+        let _ = Command::new("busctl")
+            .args([
+                "--user",
+                "call",
+                "org.freedesktop.Notifications",
+                "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications",
+                "CloseNotification",
+                "u",
+                &id_str,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn close_notification(id: u32) {
+    // Only Linux freedesktop.org notifications expose CloseNotification by ID.
+    let _ = id;
+}
+
 #[cfg(target_os = "macos")]
 pub fn notify(title: &str, body: &str, _urgency: &str) {
     // osascript needs no app bundle and no Objective-C build step.

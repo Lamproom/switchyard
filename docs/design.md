@@ -422,7 +422,9 @@ and leaves the task runnable by hand.
   apart).
 - **Noise.** `notify = "auto"` only announces successes of runs you started
   by hand; nobody is waiting on a scheduled one. Failures notify and light the
-  bar lamp as usual.
+  bar lamp as usual. On Linux, each task's active failure notification ID is
+  stored in `state.json`: repeated failures replace it in place, and passing
+  green or acknowledging (`yard ack`) closes it via `CloseNotification`.
 - **On the board.** An idle tile's line ends with the next run ("ok 2h ago ·
   next 03:00"), and `yard ls` prints the same. A scheduled task is never
   offered the stale Shelf hint.
@@ -1760,7 +1762,7 @@ state, logs and run files in `%LOCALAPPDATA%\switchyard`.
 | `~/.config/switchyard/tasks.d/*.toml` | Manifests that live outside any repo. |
 | `~/.config/switchyard/style.css` | Board style overrides, after `~/.config/bar-anchor/style.css` (every drawer's). Both reload live when saved. |
 | `<repo>/.yard.toml` | A repo's own manifest, found through `scan`. |
-| `~/.local/state/switchyard/state.json` | History: last results, durations, parameter history, frecency, shelf choices, failures nobody has acknowledged, each schedule's next run and what it missed, bookings. Written whole, at once for results and choices and within seconds for the rest. |
+| `~/.local/state/switchyard/state.json` | History: last results, durations, parameter history, frecency, shelf choices, failures nobody has acknowledged, active Linux failure notification IDs, each schedule's next run and what it missed, bookings. Written whole, at once for results and choices and within seconds for the rest. |
 | `~/.local/state/switchyard/state.json.bad` | One that could not be read, kept when the daemon started empty instead (then `.bad.2` and so on). A problem on the board until it is gone. |
 | `~/.local/state/switchyard/last-good.json` | What the config and each manifest said when it last parsed. Mode 0600. |
 | `~/.local/state/switchyard/approvals.json` | What approved repo schedules run. `approvals.started` marks that they are asked for. |

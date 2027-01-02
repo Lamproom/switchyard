@@ -193,16 +193,18 @@ run = "{beat}"
         c
     }
 
-    /// A folder holding a `notify-send` that does nothing.
+    /// A folder holding no-op `notify-send`, `gdbus`, and `busctl` stubs.
     #[cfg(unix)]
     fn quiet_bin(&self) -> PathBuf {
         let bin = self.root.join("quiet-bin");
-        let stub = bin.join("notify-send");
-        if !stub.exists() {
-            std::fs::create_dir_all(&bin).unwrap();
-            std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["notify-send", "gdbus", "busctl"] {
+            let stub = bin.join(name);
+            if !stub.exists() {
+                std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+                std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
         bin
     }
@@ -4083,4 +4085,142 @@ fn a_remote_sync_stuck_on_a_wedged_place_stops_promptly() {
     let h = a.cmd().args(["history", id, "--json"]).output().unwrap();
     let h: Value = serde_json::from_slice(&h.stdout).unwrap();
     assert_eq!(h["records"][0]["outcome"], "stopped", "{h}");
+}
+
+/// On Linux, failure notifications track their desktop ID in `state.json`,
+/// replace it in place across repeat failures and restarts, and close it via
+/// `CloseNotification` when the task passes green or is acknowledged.
+#[test]
+#[cfg(target_os = "linux")]
+fn failure_notification_replaces_on_repeat_and_closes_on_pass_or_ack() {
+    let mut sb = Sandbox::new("notify-clear");
+    let bin = sb.quiet_bin();
+    let events = sb.root.join("notify-events.log");
+    let counter = sb.root.join("notify-counter");
+    let open = sb.root.join("notify-open");
+    let ev_str = events.to_string_lossy();
+    let ctr_str = counter.to_string_lossy();
+    let open_str = open.to_string_lossy();
+
+    write_script(
+        &bin.join("notify-send"),
+        &format!(
+            r#"#!/usr/bin/env python3
+import os, sys
+events, counter, open_file = {ev_str:?}, {ctr_str:?}, {open_str:?}
+print_id = False
+replace = None
+i = 1
+while i < len(sys.argv):
+    a = sys.argv[i]
+    if a == "--":
+        break
+    if a in ("-p", "--print-id"):
+        print_id = True
+        i += 1
+    elif a in ("-r", "--replace-id"):
+        replace = int(sys.argv[i + 1])
+        i += 2
+    elif a.startswith("--replace-id="):
+        replace = int(a.split("=", 1)[1])
+        i += 1
+    elif a in ("-a", "-u", "-i"):
+        i += 2
+    else:
+        i += 1
+open_ids = set()
+if os.path.exists(open_file):
+    open_ids = {{int(x) for x in open(open_file).read().split() if x.strip()}}
+if replace is not None and replace in open_ids:
+    nid = replace
+else:
+    n = int(open(counter).read().strip()) if os.path.exists(counter) else 0
+    nid = n + 1
+    open(counter, "w").write(str(nid))
+open_ids.add(nid)
+open(open_file, "w").write("\n".join(str(x) for x in sorted(open_ids)) + "\n")
+rep_str = str(replace) if replace is not None else "none"
+with open(events, "a") as f:
+    f.write(f"send id={{nid}} replace={{rep_str}}\n")
+if print_id:
+    print(nid)
+"#
+        ),
+    );
+    write_script(
+        &bin.join("gdbus"),
+        &format!(
+            r#"#!/usr/bin/env python3
+import os, sys
+events, open_file = {ev_str:?}, {open_str:?}
+if any("CloseNotification" in a for a in sys.argv[1:]):
+    nid = int(sys.argv[-1])
+    if os.path.exists(open_file):
+        open_ids = {{int(x) for x in open(open_file).read().split() if x.strip()}}
+        open_ids.discard(nid)
+        open(open_file, "w").write("\n".join(str(x) for x in sorted(open_ids)) + "\n")
+    with open(events, "a") as f:
+        f.write(f"close id={{nid}}\n")
+"#
+        ),
+    );
+
+    let work = sb.root.join("work");
+    let work_str = work.to_string_lossy().replace('\\', "/");
+    let missing_str = sb.root.join("missing-dir").to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        sb.root.join("config/tasks.d/notify.toml"),
+        format!(
+            "[task.flaky]\ndir = \"{work_str}\"\nnotify = \"failure\"\nsteps = [\"test ! -f fail\"]\n\n\
+             [task.broken]\ndir = \"{missing_str}\"\nnotify = \"failure\"\nsteps = [\"true\"]\n"
+        ),
+    )
+    .unwrap();
+    sb.stop_daemon();
+    sb.start();
+
+    let state_path = sb.root.join("state/state.json");
+    let state_nid = |task: &str| -> Option<u64> {
+        let text = std::fs::read_to_string(&state_path).ok()?;
+        let v: Value = serde_json::from_str(&text).ok()?;
+        v["tasks"][task]["notify_id"].as_u64()
+    };
+    let ev_lines = || -> Vec<String> { std::fs::read_to_string(&events).unwrap_or_default().lines().map(|s| s.to_string()).collect() };
+
+    // 1. Initial failure allocates ID 1 and persists notify_id.
+    std::fs::write(work.join("fail"), "").unwrap();
+    sb.run("flaky");
+    until("first failure notification", 15, || ev_lines().iter().any(|l| l == "send id=1 replace=none") && state_nid("flaky") == Some(1));
+
+    // 2. Repeated failure replaces ID 1 in place.
+    sb.run("flaky");
+    until("replaced failure notification", 15, || ev_lines().iter().any(|l| l == "send id=1 replace=1"));
+    assert_eq!(state_nid("flaky"), Some(1));
+
+    // 3. Persisted notify_id survives daemon restart.
+    sb.stop_daemon();
+    sb.start();
+    assert_eq!(state_nid("flaky"), Some(1));
+
+    // 4. Passing green closes ID 1 and clears notify_id.
+    std::fs::remove_file(work.join("fail")).unwrap();
+    sb.run("flaky");
+    until("notification closed on pass", 15, || ev_lines().iter().any(|l| l == "close id=1") && state_nid("flaky").is_none());
+
+    // 5. Failing again allocates ID 2.
+    std::fs::write(work.join("fail"), "").unwrap();
+    sb.run("flaky");
+    until("second failure notification", 15, || ev_lines().iter().any(|l| l == "send id=2 replace=none") && state_nid("flaky") == Some(2));
+
+    // 6. Acknowledging the task closes ID 2 and clears notify_id.
+    sb.cmd().args(["ack", "flaky"]).output().unwrap();
+    until("notification closed on ack task", 15, || ev_lines().iter().any(|l| l == "close id=2") && state_nid("flaky").is_none());
+
+    // 7. fail_now path allocates ID 3.
+    sb.run("broken");
+    until("fail_now notification", 15, || ev_lines().iter().any(|l| l == "send id=3 replace=none") && state_nid("broken") == Some(3));
+
+    // 8. Acknowledging all tasks closes ID 3 and clears notify_id.
+    sb.cmd().args(["ack"]).output().unwrap();
+    until("notification closed on ack all", 15, || ev_lines().iter().any(|l| l == "close id=3") && state_nid("broken").is_none());
 }
