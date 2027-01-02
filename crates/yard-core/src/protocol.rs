@@ -256,6 +256,10 @@ pub enum Request {
         /// `[remote]` table: a place when it has one, else here.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<String>,
+        /// Kill the command if it runs past this span ("90s", "20m", "2h", or
+        /// "never" to opt out of `[mainline].exec_timeout`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout: Option<String>,
     },
     /// Takes an exec another machine sent, its tree already staged by the
     /// link (`yard link --attended`): a run of its own in the `served` lane.
@@ -586,9 +590,13 @@ mod tests {
         assert_eq!(s, r#"{"cmd":"ack","phase":"open","id":null}"#);
         let e = serde_json::to_string(&Event::Hide).unwrap();
         assert_eq!(e, r#"{"event":"hide"}"#);
-        // An older client's exec has no `follow`, and an older daemon's reply no `run`.
+        // An older client's exec has no `follow` or `timeout`, and an older daemon's reply no `run`.
         let x: Request = serde_json::from_str(r#"{"cmd":"exec","dir":"/","argv":["true"]}"#).unwrap();
-        assert!(matches!(x, Request::Exec { follow: false, .. }));
+        assert!(matches!(x, Request::Exec { follow: false, timeout: None, .. }));
+        assert!(!serde_json::to_string(&x).unwrap().contains("timeout"));
+        let xt: Request = serde_json::from_str(r#"{"cmd":"exec","dir":"/","argv":["true"],"timeout":"20m"}"#).unwrap();
+        assert!(matches!(xt, Request::Exec { timeout: Some(ref t), .. } if t == "20m"));
+        assert!(serde_json::to_string(&xt).unwrap().contains(r#""timeout":"20m""#));
         assert_eq!(serde_json::from_str::<Reply>(r#"{"ok":true,"task":"exec.a.b"}"#).unwrap().run, None);
         let v = RunView { run: 7, task: "t".into(), phase: Phase::Queued, message: None, log: "/l".into(), ended: None };
         let line = serde_json::to_string(&RunEvent::Run(Box::new(v.clone()))).unwrap();

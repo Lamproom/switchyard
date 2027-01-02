@@ -531,22 +531,30 @@ A server's `run` is not limited, only its build.
 
 **Stalls.** A heavy build (every exec among them) that goes
 `mainline.stall` (default 20 minutes) with no new line in its log and
-under 0.02 of a core is stalled: a test waiting on a socket, a lock or a
-child that never comes. Its tile says "stalled 25m" after its elapsed
-time, its message (and so `yard exec`'s stderr) "stalled: no output or CPU
-for 25m", and `stalled` in the snapshot says since when. The line counts
-it at the cores it uses, about none, rather than its usual ones, so it no
-longer keeps a place full; its memory still counts. After
-`mainline.stall_stop` (default 2 hours) of that it is stopped and fails
-with "stalled: no output or CPU for 2h; stopped", which the hooks hear
-of, and `yard exec` exits with the code it was killed by. Any output or
-CPU makes it a build again. The quiet is only what was seen: a reading
-that is missing (a place not heard from, a container not up yet) starts
-it over, and a look counts at most 5 seconds, so a machine that slept
-adds none. A task with its own `timeout` is held to that and only
-flagged. A place counts its served runs the same way but leaves the stop
-to the machine that sent them, which sees the same quiet through the
-place's CPU and the log it copies.
+smoothed CPU (averaged over the last 20 samples, so a single brief spike does
+not wipe quiet time) under 0.02 of a core is stalled: a test waiting on a
+socket, a lock or a child that never comes. A setup step on a place (`sync`,
+`image`, `output`) with no output and no CPU reading also counts toward
+`stall`. A heavy build that keeps burning CPU (or runs outside setup with no
+CPU reading on a reachable place) with no new log line for
+`mainline.stall_silent` (default 1 hour) is flagged stalled with "no output"
+so busy-spinning hangs are caught too. Its tile says "stalled 25m" after its
+elapsed time, its message (and so `yard exec`'s stderr) "stalled: no output
+or CPU for 25m" (or "stalled: no output for 1h", or "stalled: no output in
+sync for 25m"), and `stalled` in the snapshot says since when. The line
+counts it at the cores it uses rather than its usual ones, so it no longer
+keeps a place full; its memory still counts. After `mainline.stall_stop`
+(default 2 hours; at least `stall_silent` for a silent busy-spin) of that it
+is stopped and fails saying so, which the hooks hear of, and `yard exec`
+exits with the code it was killed by. New output resets both quiet timers,
+and sustained CPU resets the idle-CPU timer. Each look counts at most 5
+seconds, so a machine that slept adds none; a reading that is missing
+outside setup freezes the idle-CPU timer instead of resetting it (and pauses
+silent tracking while a remote place's peer is unreachable). A task with its
+own `timeout` (including `yard exec --timeout`) is held to that and only
+flagged. A place counts its served runs the same way but leaves the stop to
+the machine that sent them, which sees the same quiet through the place's
+CPU and the log it copies.
 
 Not a timeout learned from a command's usual time: the same `cargo test`
 took 6 seconds warm and 70 cold in one evening, and a batch capture runs
@@ -839,7 +847,7 @@ when Lineside's cache has one or from the PNG itself), and `s` opens it via
 
 ## Exec
 
-`yard exec [--mem 4G] [--on <place> | --here] [--once] -- <command>` puts any command on the main line
+`yard exec [--mem 4G] [--timeout 20m] [--on <place> | --here] [--once] -- <command>` puts any command on the main line
 (`yard exec --help`, `-h` or no command prints the usage and runs nothing), so
 heavy work started from a terminal or by a coding agent (a test suite, an
 engine export, a release build, a batch sim) takes turns with the board's
@@ -851,7 +859,9 @@ environment, value for value (a manifest's `env` is written with `~` and
 are not UTF-8, are left out. A program that is not there is exit 127.
 its output (stdout and stderr, from the log) streams to stdout as it comes,
 and `yard exec` exits with the command's exit code. Waits for the main line
-or for memory are said on stderr. An interrupt (SIGINT, SIGTERM, SIGHUP:
+or for memory are said on stderr. `--timeout` sets a wall-clock limit (`90s`,
+`20m`, `2h`, or `never` to opt out of `mainline.exec_timeout`, default 4h).
+An interrupt (SIGINT, SIGTERM, SIGHUP:
 Ctrl-C, or a tool's timeout) stops the run and exits 128 plus the signal; on
 Windows Ctrl-C, Ctrl-Break or a closed console stops it and exits 130. It
 exits 130 when the run was stopped from elsewhere (the board, `yard stop`),
@@ -863,10 +873,11 @@ and the caller keeps that connection open to follow it: the daemon sends a
 line when the run's state changes and one with its outcome and exit code when
 it ended. Stopping and the look into History go by the run as well, and each
 run has a log file of its own, `logs/exec/<task>.<run>.log`. The connection
-is also how the daemon knows someone still wants the run: a queued one whose
-caller is gone (killed outright, say) does not start, and leaves the queue
-after ten seconds unless the caller is back. A run that already started goes
-on without its caller.
+is also how the daemon knows someone still wants the run: a queued or running
+followed exec whose caller is gone (killed outright with SIGKILL, say) is
+dropped from the queue or stopped after ten seconds unless the caller
+reconnects. A daemon restart marks followed runs the same way so a caller
+that comes back keeps following the same run without interruption.
 
 A daemon that restarts meanwhile is waited for (ten minutes at most): the
 caller connects again and follows the same run. What is going on and what
@@ -1834,7 +1845,9 @@ quick = 300           # seconds: a job usually done this fast, with known memory
 max_jobs = 3          # most builds on the line at once
 show_idle_places = false  # true: every place keeps its card and track while idle
 stall = "20m"         # a heavy build this long with no output and no CPU is stalled: flagged, counted at no cores; "never" turns it off
+stall_silent = "1h"   # a heavy build this long with no output (even with CPU) is stalled; "never" turns it off
 stall_stop = "2h"     # stopped and failed after this long stalled; "never" only flags it
+exec_timeout = "4h"   # default wall-clock backstop for `yard exec` without `--timeout`; "never" turns it off
 
 [board]
 width = 640
@@ -2151,7 +2164,7 @@ and stream events.
 {"cmd":"follow","run":1796234567890123000}
 {"cmd":"approve","id":"storefront-nightly"}
 {"cmd":"mark","id":"kepler-deck","commit":"ad6132a","failed":null}
-{"cmd":"exec","dir":"/home/me/code/kepler","argv":["make","test"],"env":{"PATH":"..."},"mem":"4G","follow":true}
+{"cmd":"exec","dir":"/home/me/code/kepler","argv":["make","test"],"env":{"PATH":"..."},"mem":"4G","timeout":"20m","follow":true}
 {"cmd":"ack","phase":"all","id":"undertow"}
 {"cmd":"log","id":"rime.daily-report","from":48113}
 {"cmd":"summary","here":true}

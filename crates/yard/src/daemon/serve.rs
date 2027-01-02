@@ -81,7 +81,7 @@ impl Daemon {
         let copy = (1..).find(|n| !taken(&manifest::exec_id(&job.argv, &repo, *n))).unwrap_or(1);
         let stage_name = job.stage.clone();
         let run = self.take_run_id();
-        let x = manifest::Exec { dir, argv: job.argv.clone(), repo, copy, run, mem: Some(job.mem), env };
+        let x = manifest::Exec { dir, argv: job.argv.clone(), repo, copy, run, mem: Some(job.mem), env, timeout: None, no_timeout: false };
         let mut def = manifest::exec_def(x, &self.cfg.log_dir());
         def.label = format!("{} (from {})", def.label, job.from);
         def.description = format!("{} · from {}", def.description, job.from);

@@ -447,6 +447,13 @@ pub struct MainlineConfig {
     /// saying so. A task with its own `timeout` is held to that instead.
     /// "never" or "0" only ever flags it.
     pub stall_stop: String,
+    /// How long a heavy build with active CPU (or missing CPU outside setup)
+    /// may go with no new log output before it is called stalled. "never" or
+    /// "0" turns it off.
+    pub stall_silent: String,
+    /// Default wall-clock timeout backstop for `yard exec` runs that do not
+    /// pass `--timeout`. "never" or "0" turns it off.
+    pub exec_timeout: String,
 }
 
 impl Default for MainlineConfig {
@@ -462,6 +469,8 @@ impl Default for MainlineConfig {
             show_idle_places: false,
             stall: "20m".into(),
             stall_stop: "2h".into(),
+            stall_silent: "1h".into(),
+            exec_timeout: "4h".into(),
         }
     }
 }
@@ -474,6 +483,14 @@ impl MainlineConfig {
     /// `stall_stop` in seconds; None when it is off.
     pub fn stall_stop_secs(&self) -> Option<f64> {
         span_or_off(&self.stall_stop, 2.0 * 3600.0)
+    }
+    /// `stall_silent` in seconds; None when it is off.
+    pub fn stall_silent_secs(&self) -> Option<f64> {
+        span_or_off(&self.stall_silent, 3600.0)
+    }
+    /// `exec_timeout` in seconds; None when it is off.
+    pub fn exec_timeout_secs(&self) -> Option<f64> {
+        span_or_off(&self.exec_timeout, 4.0 * 3600.0)
     }
     pub fn min_free_bytes(&self) -> u64 {
         parse_size(&self.min_free).unwrap_or(8 << 30)
@@ -843,5 +860,22 @@ mod tests {
     #[test]
     fn rejects_unknown_keys() {
         assert!(toml::from_str::<Config>("scna = []").is_err());
+    }
+
+    #[test]
+    fn mainline_stall_silent_and_exec_timeout() {
+        let c: Config = toml::from_str("").unwrap();
+        assert_eq!(c.mainline.stall_silent_secs(), Some(3600.0));
+        assert_eq!(c.mainline.exec_timeout_secs(), Some(4.0 * 3600.0));
+
+        let c: Config = toml::from_str("[mainline]\nstall_silent = \"45m\"\nexec_timeout = \"90m\"\n").unwrap();
+        assert_eq!(c.mainline.stall_silent_secs(), Some(45.0 * 60.0));
+        assert_eq!(c.mainline.exec_timeout_secs(), Some(90.0 * 60.0));
+
+        for off in ["never", "0", "off"] {
+            let c: Config = toml::from_str(&format!("[mainline]\nstall_silent = \"{off}\"\nexec_timeout = \"{off}\"\n")).unwrap();
+            assert_eq!(c.mainline.stall_silent_secs(), None, "{off}");
+            assert_eq!(c.mainline.exec_timeout_secs(), None, "{off}");
+        }
     }
 }

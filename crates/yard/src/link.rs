@@ -441,8 +441,15 @@ mod tests {
         for never in [Request::Reload, Request::Shutdown, Request::Hide, Request::Inspection] {
             assert!(allowed(&never, true).is_err(), "{never:?}");
         }
-        let exec =
-            Request::Exec { dir: "/".into(), argv: vec!["true".into()], env: Default::default(), mem: None, follow: false, on: None };
+        let exec = Request::Exec {
+            dir: "/".into(),
+            argv: vec!["true".into()],
+            env: Default::default(),
+            mem: None,
+            follow: false,
+            on: None,
+            timeout: None,
+        };
         assert!(allowed(&exec, true).is_err());
         // An exec from another machine comes as a served one, attended only.
         let served = Request::ServeExec { job: Box::default() };

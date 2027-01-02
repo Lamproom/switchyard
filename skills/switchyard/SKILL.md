@@ -155,10 +155,15 @@ command never seen), and a memory kill doubles the next run's. A smaller cap
 lets more jobs share a place, so pass `--mem` only for a run you know needs
 more than its history says. Output and exit code come back as if the
 command ran in place, also when the daemon restarts meanwhile; an interrupt or
-timeout stops the run, and a caller killed outright loses its place in the
-queue. A run with no output and no CPU for 20 minutes shows as stalled, and
-after 2 hours it is stopped and fails ("stalled: no output or CPU for 2h;
-stopped"): look for a test waiting on a socket, lock or child. The arguments reach the program as they are, so a pipeline or `&&`
+timeout stops the run, and a caller killed outright (SIGKILL) loses its place
+in the queue or has its running exec stopped after a 10-second reconnect grace.
+Pass `-t, --timeout <span>` (`90s`, `20m`, `2h`, or `never` to opt out) to set
+a wall-clock limit; otherwise `[mainline].exec_timeout` (default `4h`) applies.
+A run with no output and smoothed CPU below 2% for 20 minutes (or no output
+in a remote `sync`/`image`/`output` step) shows as stalled, and a run with no
+output for 1 hour (`[mainline].stall_silent`) shows as stalled even while
+burning CPU; after 2 hours it is stopped and fails ("stalled: ...; stopped"):
+look for a test waiting on a socket, lock, child, or busy loop. The arguments reach the program as they are, so a pipeline or `&&`
 needs `-- sh -c '...'`. Exit 125 means Switchyard could not run it, 130 that
 it was stopped. Stdin is not passed through, so commands fed by a pipe or
 heredoc run directly. Inside a Switchyard task's steps (`YARD_TASK` set) run

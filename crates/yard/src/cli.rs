@@ -381,17 +381,18 @@ fn listen(req: &Request) -> Result<std::sync::mpsc::Receiver<Heard>> {
 /// Exits 125 when Switchyard could not run it.
 /// `yard exec`'s usage.
 const EXEC_USAGE: &str = "\
-usage: yard exec [--mem 4G] [--on <place> | --here] [--once] [--] <command> [args...]
+usage: yard exec [--mem 4G] [--timeout 20m] [--on <place> | --here] [--once] [--] <command> [args...]
 
 Runs <command> on the main line: queued behind other heavy work, capped in
 memory, logged in History. Its output and exit code come back here.
 
-  -m, --mem <size>   memory cap (default: learned from earlier runs)
-      --on <place>   run at that place (a [[place]] name, or `here`)
-      --here         run on this machine
-      --once         skip it when it already passed here on these same files
-                     (the git working tree, uncommitted changes included)
-  -h, --help         this help
+  -m, --mem <size>      memory cap (default: learned from earlier runs)
+  -t, --timeout <span>  kill after 90s, 20m, 2h, or `never` (default: [mainline].exec_timeout)
+      --on <place>      run at that place (a [[place]] name, or `here`)
+      --here            run on this machine
+      --once            skip it when it already passed here on these same files
+                        (the git working tree, uncommitted changes included)
+  -h, --help            this help
 
 Options go before the command; after `--` (or the first word that is not one
 of these), everything is the command.
@@ -399,6 +400,7 @@ of these), everything is the command.
 
 pub fn exec(rest: &[String]) -> Result<i32> {
     let mut mem = None;
+    let mut timeout = None;
     let mut on = None;
     let mut once = false;
     let mut argv: Vec<String> = vec![];
@@ -409,6 +411,9 @@ pub fn exec(rest: &[String]) -> Result<i32> {
                 argv.extend(it.by_ref().cloned());
             }
             "--mem" | "-m" => mem = Some(it.next().ok_or_else(|| anyhow!("--mem needs a size, like 16G"))?.clone()),
+            "--timeout" | "-t" => {
+                timeout = Some(it.next().ok_or_else(|| anyhow!("--timeout needs a span like 90s, 20m, 2h or never"))?.clone())
+            }
             "--on" => on = Some(it.next().ok_or_else(|| anyhow!("--on needs a place's name"))?.clone()),
             "--here" => on = Some(yard_core::config::HERE.to_string()),
             "--once" => once = true,
@@ -443,7 +448,7 @@ pub fn exec(rest: &[String]) -> Result<i32> {
         }
     }
     let env = caller_env(std::env::vars_os());
-    let ask = Request::Exec { dir: dir.clone(), argv: argv.clone(), env, mem, follow: true, on };
+    let ask = Request::Exec { dir: dir.clone(), argv: argv.clone(), env, mem, follow: true, on, timeout };
     if let Err(e) = ensure_daemon() {
         eprintln!("yard: {e:#}");
         return Ok(125);
@@ -572,7 +577,11 @@ fn exec_follow(ask: &Request) -> i32 {
                         yard_core::model::Outcome::Failed if end.code > 0 => {
                             // Not only the command's doing: a memory cap, a place that went away, a stall.
                             if let Some(m) = end.message.filter(|m| {
-                                m.starts_with("killed") || m.starts_with("lost ") || m.starts_with("stalled") || m.contains("memory cap")
+                                m.starts_with("killed")
+                                    || m.starts_with("lost ")
+                                    || m.starts_with("stalled")
+                                    || m.starts_with("ran past")
+                                    || m.contains("memory cap")
                             }) {
                                 eprintln!("yard: {m}");
                             }

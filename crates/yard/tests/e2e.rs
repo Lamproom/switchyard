@@ -3793,3 +3793,174 @@ run = "mkdir -p out && printf png > out/stop.png && sleep 60"
         ]
     );
 }
+
+/// A heavy build that burns CPU with zero log output is still flagged stalled
+/// by `mainline.stall_silent` and stopped after `mainline.stall_stop`.
+#[test]
+#[cfg(not(windows))]
+fn a_spinning_silent_build_is_flagged_then_stopped() {
+    let mut sb = Sandbox::new("stall-spin");
+    sb.stop_daemon();
+    let cfg = sb.root.join("config/config.toml");
+    let text = std::fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("[mainline]\n", "[mainline]\nstall = \"2s\"\nstall_silent = \"2s\"\nstall_stop = \"5s\"\n");
+    std::fs::write(&cfg, text).unwrap();
+    let work = sb.root.join("work").to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        sb.root.join("config/tasks.d/spin.toml"),
+        format!("[task.spin]\ndir = \"{work}\"\nheavy = true\nnotify = \"never\"\nsteps = [\"while :; do :; done\"]\n"),
+    )
+    .unwrap();
+    sb.start();
+    let start = Instant::now();
+    sb.run("spin");
+    until("the silent stall", 30, || sb.task("spin")["stalled"].is_number());
+    assert!(sb.task("spin")["message"].as_str().unwrap_or("").starts_with("stalled: no output for"), "{}", sb.task("spin"));
+    until("the silent stop", 30, || outcomes(&sb, "spin") == ["failed"]);
+    assert!(start.elapsed() < limit(30), "{:?}", start.elapsed());
+    let o = sb.cmd().args(["history", "spin", "--json"]).output().unwrap();
+    let h: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let message = h["records"][0]["message"].as_str().unwrap_or("").to_string();
+    assert!(message.starts_with("stalled: no output for") && message.ends_with("; stopped"), "{h}");
+}
+
+/// A running `yard exec` whose caller dies outright (SIGKILL) is stopped after
+/// the reconnect grace period instead of wedging the main line indefinitely.
+#[test]
+fn a_killed_running_exec_stops_its_run() {
+    let sb = Sandbox::new("exec-killed-running");
+    let mut child = sb.spawn_exec(&cmds::sleep(120), &[]);
+    let id = cmds::pick("exec.work.sleep-120", "exec.work.ping-121");
+    sb.wait_for(&id, &["building"], 30);
+    let start = Instant::now();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    until("killed running exec stopped", 30, || sb.task(&id) == Value::Null);
+    assert!(start.elapsed() < limit(30), "{:?}", start.elapsed());
+    let o = sb.cmd().args(["history", &id, "--json"]).output().unwrap();
+    let h: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let rec = &h["records"][0];
+    assert_eq!(rec["outcome"], "stopped", "{h}");
+    assert!(rec["message"].as_str().unwrap_or("").contains("its caller is gone"), "{h}");
+}
+
+/// `yard exec` honors `--timeout` (including `never` opt-out) and falls back
+/// to `[mainline].exec_timeout` when omitted.
+#[test]
+fn exec_respects_timeout_flag_and_mainline_default() {
+    let mut sb = Sandbox::new("exec-timeout");
+    sb.stop_daemon();
+    let cfg = sb.root.join("config/config.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap().replace("[mainline]\n", "[mainline]\nexec_timeout = \"3s\"\n");
+    std::fs::write(&cfg, text).unwrap();
+    sb.start();
+    let work = sb.root.join("work");
+
+    // Bad --timeout is rejected cleanly.
+    let bad = sb
+        .cmd()
+        .current_dir(&work)
+        .args(["exec", "--timeout", "soon", "--"])
+        .arg(cmds::SH[0])
+        .arg(cmds::SH[1])
+        .arg(cmds::OK)
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(125), "{bad:?}");
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("--timeout soon"), "{bad:?}");
+
+    // Explicit --timeout 2s overrides exec_timeout.
+    let start = Instant::now();
+    let o = sb.cmd().current_dir(&work).args(["exec", "--timeout", "2s", "--"]).args(cmds::sleep_argv(60)).output().unwrap();
+    assert_ne!(o.status.code(), Some(0), "{o:?}");
+    assert!(start.elapsed() < limit(20), "{:?}", start.elapsed());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("ran past its 2s timeout"), "{o:?}");
+
+    // Default exec_timeout = 3s fires when --timeout is omitted.
+    let start = Instant::now();
+    let o = sb.cmd().current_dir(&work).args(["exec", "--"]).args(cmds::sleep_argv(60)).output().unwrap();
+    assert_ne!(o.status.code(), Some(0), "{o:?}");
+    assert!(start.elapsed() < limit(20), "{:?}", start.elapsed());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("ran past its 3s timeout"), "{o:?}");
+
+    // --timeout never opts out of mainline.exec_timeout.
+    let o = sb.cmd().current_dir(&work).args(["exec", "--timeout", "never", "--"]).args(cmds::sleep_argv(5)).output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+}
+
+/// A remote `sync` stuck talking to a wedged peer (ignoring stdin with >64 KB
+/// of staged file metadata) aborts promptly when `yard stop` is called.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_remote_sync_stuck_on_a_wedged_place_stops_promptly() {
+    let mut b = Sandbox::new("wedged-b");
+    let mut a = Sandbox::new("wedged-a");
+    let bin = b.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let docker_state = b.root.join("docker");
+    write_script(&bin.join("fake-docker"), &FAKE_DOCKER.replace("@STATE@", &docker_state.to_string_lossy()));
+    let config = b.root.join("config/config.toml");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str(&format!(
+        "[serve]\nwork = \"{}\"\ndocker = [\"{}\"]\ncores = 4\nmem = \"1G\"\n",
+        b.root.join("served").display(),
+        bin.join("fake-docker").display()
+    ));
+    std::fs::write(&config, text).unwrap();
+    b.stop_daemon();
+    b.start();
+
+    let to_b = link_to(&a, &b, "to-b");
+    let wedged = a.root.join("wedged-link");
+    write_script(&wedged, "#!/bin/sh\nexec sleep 300\n");
+    let config = a.root.join("config/config.toml");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str(&format!(
+        "[[peer]]\nname = \"wedged\"\nssh = [\"{}\"]\nhost = \"wedged.example\"\nyard = \"{YARD}\"\nattended = [\"{}\"]\n\n\
+         [[place]]\nname = \"wedged\"\n",
+        to_b.display(),
+        wedged.display()
+    ));
+    std::fs::write(&config, text).unwrap();
+    a.stop_daemon();
+    a.start();
+    until("wedged peer linked", 30, || {
+        let o = a.cmd().args(["places", "--json"]).output().unwrap();
+        let p: Value = serde_json::from_slice(&o.stdout).unwrap_or(Value::Null);
+        p[0]["state"] == "up"
+    });
+
+    // Enough files that ServeStage exceeds the 64 KB pipe buffer.
+    let repo = a.root.join("work/bigrepo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join(".yard.toml"), "[remote]\nimage = \"Dockerfile\"\nplaces = [\"wedged\"]\n").unwrap();
+    std::fs::write(repo.join("Dockerfile"), "FROM alpine\n").unwrap();
+    for i in 0..800 {
+        std::fs::write(repo.join(format!("file_{i:04}_padding_name.txt")), "x").unwrap();
+    }
+    assert!(git(&repo, &["init"]) && git(&repo, &["add", "."]) && git(&repo, &["commit", "-m", "init"]));
+
+    let child = a
+        .cmd()
+        .current_dir(&repo)
+        .args(["exec", "--on", "wedged", "--", "true"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let id = "exec.bigrepo.true";
+    until("sync started", 30, || {
+        let t = a.task(id);
+        t["phase"] == "building" && t["step"]["name"] == "sync"
+    });
+    let start = Instant::now();
+    a.cmd().args(["stop", id]).output().unwrap();
+    until("sync stopped promptly", 15, || a.task(id) == Value::Null);
+    assert!(start.elapsed() < Duration::from_secs(10), "yard stop took {:?}", start.elapsed());
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(130), "{o:?}");
+    let h = a.cmd().args(["history", id, "--json"]).output().unwrap();
+    let h: Value = serde_json::from_slice(&h.stdout).unwrap();
+    assert_eq!(h["records"][0]["outcome"], "stopped", "{h}");
+}

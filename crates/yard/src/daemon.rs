@@ -474,11 +474,14 @@ struct TaskRt {
     cpu_hist: VecDeque<f32>,
     cpu_prev: Option<(u64, Instant)>,
     /// Seconds the build in flight has gone with no new output and no CPU,
-    /// and when it was last looked at with its log's length then.
+    /// seconds with no new output regardless of CPU, when it was last looked
+    /// at with its log's length then, and the active stall duration reported.
     quiet: f64,
+    log_quiet: f64,
     quiet_seen: Option<(Instant, u64)>,
     /// It was called stalled, and its message says so.
     stalled: bool,
+    stalled_for: f64,
     capture_offset: u64,
     /// When the current run was asked for (it may queue first).
     requested: Option<f64>,
@@ -550,7 +553,9 @@ impl TaskRt {
         self.cpu_prev = None;
         self.cpu_hist.clear();
         self.quiet = 0.0;
+        self.log_quiet = 0.0;
         self.quiet_seen = None;
+        self.stalled_for = 0.0;
         if std::mem::take(&mut self.stalled) {
             self.message = None;
         }
@@ -751,6 +756,7 @@ pub fn run() -> Result<()> {
         let listener = listener.clone();
         std::thread::spawn(move || loop {
             let Ok(stream) = listener.accept() else { continue };
+            no_inherit(&stream);
             let tx = tx.clone();
             let l = listener.clone();
             std::thread::spawn(move || handle_conn(stream, tx, &l));
@@ -777,11 +783,27 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
+/// Clears `HANDLE_FLAG_INHERIT` on a Windows client socket so child runs
+/// (`yard __build`) spawned by the daemon cannot inherit it and keep the
+/// connection open after the daemon exits or restarts.
+#[cfg(windows)]
+fn no_inherit(s: &Stream) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+    unsafe {
+        SetHandleInformation(s.as_raw_socket() as HANDLE, HANDLE_FLAG_INHERIT, 0);
+    }
+}
+
+#[cfg(not(windows))]
+fn no_inherit(_s: &Stream) {}
+
 fn handle_conn(stream: Stream, tx: Sender<Msg>, listener: &Listener) {
     static CONNS: AtomicU64 = AtomicU64::new(1);
     let conn = CONNS.fetch_add(1, Ordering::Relaxed);
     let mut follows = false;
     let Ok(read_half) = stream.try_clone() else { return };
+    no_inherit(&read_half);
     let mut reader = BufReader::new(read_half);
     if !listener.authorize(&mut reader) {
         return;
@@ -801,6 +823,7 @@ fn handle_conn(stream: Stream, tx: Sender<Msg>, listener: &Listener) {
                     _ => None,
                 };
                 let Ok(s) = stream.try_clone() else { break };
+                no_inherit(&s);
                 if tx.send(Msg::Client { req, stream: s, conn, from }).is_err() {
                     break;
                 }
@@ -810,6 +833,7 @@ fn handle_conn(stream: Stream, tx: Sender<Msg>, listener: &Listener) {
             }
             Err(e) => {
                 let Ok(mut s) = stream.try_clone() else { break };
+                no_inherit(&s);
                 write_reply(&mut s, Reply::err(format!("bad request: {e}")));
             }
         }
@@ -2018,21 +2042,39 @@ impl Daemon {
     }
 
     fn lost_caller(&mut self, run: u64) {
-        let queued = self.rt.values().any(|r| r.pending.as_ref().is_some_and(|p| p.run == Some(run) && p.followed));
-        if queued && !self.followers.iter().any(|f| f.run == run) {
+        let followed = self.rt.values().any(|r| {
+            r.phase.active()
+                && (r.pending.as_ref().is_some_and(|p| p.run == Some(run) && p.followed)
+                    || r.meta.as_ref().is_some_and(|m| m.run == run && m.followed))
+        });
+        let already_stopping = self.runs.get(&run).is_some_and(|r| r.stopping || r.timed_out);
+        if followed && !already_stopping && !self.followers.iter().any(|f| f.run == run) {
             self.lost.entry(run).or_insert_with(Instant::now);
         }
     }
 
-    /// Drops queued execs whose caller has been gone too long.
+    /// Drops queued execs and stops running execs whose caller has been gone
+    /// too long.
     fn drop_orphans(&mut self) {
         let due: Vec<u64> = self.lost.iter().filter(|(_, at)| at.elapsed() >= CALLER_GRACE).map(|(r, _)| *r).collect();
         for run in due {
             self.lost.remove(&run);
+            if self.followers.iter().any(|f| f.run == run) {
+                continue;
+            }
             let Some(id) = self.task_of(run) else { continue };
-            if matches!(self.rt(&id).phase, Phase::Queued | Phase::Waiting) {
-                eprintln!("switchyard: {id}: dropped from the queue, its caller is gone");
-                let _ = self.stop(&id);
+            let phase = self.rt(&id).phase;
+            match phase {
+                Phase::Queued | Phase::Waiting => {
+                    eprintln!("switchyard: {id}: dropped from the queue, its caller is gone");
+                    let _ = self.stop(&id);
+                }
+                Phase::Building | Phase::Running if self.runs.get(&run).is_some_and(|r| !r.stopping && !r.timed_out) => {
+                    eprintln!("switchyard: {id}: stopped, its caller is gone");
+                    self.rt(&id).why = Some("stopped: its caller is gone".into());
+                    let _ = self.stop(&id);
+                }
+                _ => {}
             }
         }
     }
@@ -3057,7 +3099,7 @@ impl Daemon {
 
     /// `yard exec`: `argv` as a heavy task of its own on the main line.
     fn exec(&mut self, req: Request, from: Option<ExecFrom>) -> Reply {
-        let Request::Exec { dir, argv, env, mem, follow: followed, on } = req else { return Reply::err("not an exec") };
+        let Request::Exec { dir, argv, env, mem, follow: followed, on, timeout } = req else { return Reply::err("not an exec") };
         let from = from.unwrap_or_else(|| ExecFrom::of(Path::new(&dir), on.as_deref() == Some(HERE)));
         if argv.is_empty() {
             return Reply::err("nothing to run");
@@ -3072,6 +3114,14 @@ impl Daemon {
                 None => return Reply::err(format!("--mem {m}: expected a size like 16G")),
             },
             None => None,
+        };
+        let (timeout, no_timeout) = match timeout.as_deref().map(str::trim) {
+            None => (None, false),
+            Some("never" | "0" | "off") => (None, true),
+            Some(s) => match manifest::parse_span(s).filter(|v| *v > 0.0) {
+                Some(secs) => (Some(secs), false),
+                None => return Reply::err(format!("--timeout {s}: expected a span like 90s, 20m, 2h or never")),
+            },
         };
         // Every caller gets a run of its own, with its own log and exit code,
         // even when the same command is already queued from another worktree,
@@ -3099,7 +3149,7 @@ impl Daemon {
         let taken = |id: &str| self.def(id).is_some() || self.rt.get(id).is_some_and(|r| r.phase.active());
         let copy = (1..).find(|n| !taken(&manifest::exec_id(&argv, &repo, *n))).unwrap_or(1);
         let run = self.take_run_id();
-        let mut def = manifest::exec_def(manifest::Exec { dir, argv, repo, copy, run, mem, env }, &self.cfg.log_dir());
+        let mut def = manifest::exec_def(manifest::Exec { dir, argv, repo, copy, run, mem, env, timeout, no_timeout }, &self.cfg.log_dir());
         def.place = place;
         let id = def.id.clone();
         self.push_task(def);
@@ -3195,12 +3245,14 @@ impl Daemon {
     }
 
     fn stopped(&mut self, def: &TaskDef, restart: Option<Pending>) {
+        let why = self.rt(&def.id).why.take();
         self.rt(&def.id).clear_live();
         self.rest(&def.id);
         self.keep_booking(&def.id);
-        self.history.task(def.stats_id()).last = Some(LastRun { outcome: Outcome::Stopped, at: now(), duration: 0.0, message: None });
+        self.history.task(def.stats_id()).last =
+            Some(LastRun { outcome: Outcome::Stopped, at: now(), duration: 0.0, message: why.clone() });
         self.mark_history_dirty();
-        self.write_record(&def.id, Outcome::Stopped, 0, None, None, None);
+        self.write_record(&def.id, Outcome::Stopped, 0, why, None, None);
         if let Some(p) = restart {
             let id = def.id.clone();
             let _ = self.request_run(&id, p);
@@ -3898,15 +3950,23 @@ impl Daemon {
         self.dirty = true;
     }
 
-    /// Kills the steps of every run past its task's `timeout`. It fails with
-    /// that as its reason; it is not a stop, so hooks and alarms hear of it.
+    /// Kills the steps of every run past its task's `timeout`, or
+    /// `mainline.exec_timeout` for execs without their own timeout or opt-out.
+    /// It fails with that as its reason; it is not a stop, so hooks and alarms
+    /// hear of it.
     fn mind_timeouts(&mut self, t: f64) {
+        let exec_default = self.cfg.mainline.exec_timeout_secs();
         let over: Vec<(u64, String, f64)> = self
             .runs
             .values()
             .filter(|r| r.phase == RunPhase::Build && !r.stopping && !r.timed_out && r.starting.is_none())
             .filter_map(|r| {
-                let limit = self.def(&r.task)?.timeout?;
+                let def = self.def(&r.task)?;
+                let limit = def.timeout.or_else(|| {
+                    let ours =
+                        def.origin == manifest::Origin::Exec && !def.no_timeout && r.place.as_deref() != Some(yard_core::config::SERVED);
+                    ours.then_some(exec_default).flatten()
+                })?;
                 (t - r.started > limit).then(|| (r.id, r.task.clone(), limit))
             })
             .collect();
@@ -3927,19 +3987,24 @@ impl Daemon {
     }
 
     /// Calls a heavy build stalled once it has gone `mainline.stall` with no
-    /// new output and no CPU, and stops it `mainline.stall_stop` in: it
-    /// fails saying so, as a timeout does. One that wakes is a build again.
+    /// new output and smoothed CPU below `STALL_CORES` (or missing CPU during
+    /// setup steps), or `mainline.stall_silent` with no new output regardless
+    /// of CPU. Stops it once `mainline.stall_stop` passes and fails saying so.
     /// A task with its own `timeout` is left to it, and a run served for
     /// another machine is that machine's to stop: it sees the same quiet.
     fn mind_stalls(&mut self) {
-        let (Some(stall), stop) = (self.cfg.mainline.stall_secs(), self.cfg.mainline.stall_stop_secs()) else {
+        let stall = self.cfg.mainline.stall_secs();
+        let silent = self.cfg.mainline.stall_silent_secs();
+        let stop = self.cfg.mainline.stall_stop_secs();
+        if stall.is_none() && silent.is_none() {
             for r in self.rt.values_mut().filter(|r| r.stalled) {
                 r.stalled = false;
+                r.stalled_for = 0.0;
                 r.message = None;
                 self.dirty = true;
             }
             return;
-        };
+        }
         let runs: Vec<(u64, String, bool)> = self
             .runs
             .values()
@@ -3949,22 +4014,35 @@ impl Daemon {
         for (run, task, ours) in runs {
             let own_limit = self.def(&task).is_some_and(|d| d.timeout.is_some());
             let r = self.rt(&task);
-            if r.quiet < stall {
+            let idle_hit = stall.is_some_and(|s| r.quiet >= s);
+            let silent_hit = silent.is_some_and(|s| r.log_quiet >= s);
+            if !idle_hit && !silent_hit {
                 if std::mem::take(&mut r.stalled) {
+                    r.stalled_for = 0.0;
                     r.message = None;
                     eprintln!("switchyard: {task}: busy again");
                     self.dirty = true;
                 }
                 continue;
             }
-            let quiet = yard_core::status::minutes(r.quiet);
-            let said = format!("stalled: no output or CPU for {quiet}");
+            let (kind, secs, stop_at) = if idle_hit {
+                let kind = match r.step.as_ref().map(|s| s.name.as_str()) {
+                    Some(name @ ("sync" | "image" | "output")) if r.cpu.is_none() => format!("no output in {name}"),
+                    _ => "no output or CPU".to_string(),
+                };
+                (kind, r.quiet, stop)
+            } else {
+                ("no output".to_string(), r.log_quiet, stop.zip(silent).map(|(st, si)| st.max(si)))
+            };
+            let quiet = yard_core::status::minutes(secs);
+            let said = format!("stalled: {kind} for {quiet}");
             let changed = r.message.as_deref() != Some(said.as_str());
             if changed && !r.stalled {
                 eprintln!("switchyard: {task}: {said}");
             }
-            let due = ours && !own_limit && stop.is_some_and(|s| r.quiet >= s);
+            let due = ours && !own_limit && stop_at.is_some_and(|s| secs >= s);
             r.stalled = true;
+            r.stalled_for = secs;
             r.message = Some(said);
             if changed {
                 self.dirty = true;
@@ -3973,7 +4051,7 @@ impl Daemon {
                 continue;
             }
             let r = self.rt(&task);
-            r.why = Some(format!("stalled: no output or CPU for {quiet}; stopped"));
+            r.why = Some(format!("stalled: {kind} for {quiet}; stopped"));
             let Some(rec) = self.runs.get_mut(&run) else { continue };
             rec.timed_out = true;
             self.runs_dirty = true;
@@ -4387,6 +4465,13 @@ impl Daemon {
             usage.mem = u.mem;
             peak = u.peak;
         }
+        let place_unreachable = place.as_deref().filter(|p| *p != yard_core::config::SERVED).is_some_and(|p| {
+            self.places
+                .iter()
+                .find(|c| c.name == p)
+                .and_then(|c| self.peers.iter().find(|q| q.cfg.name == c.peer_name()))
+                .is_some_and(|q| q.state().0 != "up")
+        });
         if usage.alive {
             if let Some(rec) = self.runs.get_mut(&id) {
                 rec.gone_since = None;
@@ -4402,18 +4487,6 @@ impl Daemon {
                 }
             }
             r.cpu = usage.cpu;
-            // Quiet: its log has not grown and it uses next to no CPU. A
-            // reading that is missing (a place not heard from, a container
-            // not up yet) is no evidence either way, and starts it over.
-            let seen = Instant::now();
-            let idle = usage.cpu.is_some_and(|c| c / 100.0 < STALL_CORES);
-            r.quiet = match (r.quiet_seen, log_len) {
-                (Some((at, len)), Some(now_len)) if idle && len == now_len => {
-                    r.quiet + seen.duration_since(at).as_secs_f64().min(STALL_STEP_SECS)
-                }
-                _ => 0.0,
-            };
-            r.quiet_seen = log_len.map(|l| (seen, l));
             if building {
                 if let Some(c) = usage.cpu {
                     r.cpu_hist.push_back(c / 100.0);
@@ -4432,6 +4505,21 @@ impl Daemon {
                     }
                 }
             }
+            let seen = Instant::now();
+            let avg_cpu = (!r.cpu_hist.is_empty()).then(|| r.cpu_hist.iter().sum::<f32>() / r.cpu_hist.len() as f32);
+            let setup_step = r.step.as_ref().is_some_and(|s| matches!(s.name.as_str(), "sync" | "image" | "output"));
+            let (dt, same_log) = match (r.quiet_seen, log_len) {
+                (Some((at, len)), Some(now_len)) if len == now_len => (seen.duration_since(at).as_secs_f64().min(STALL_STEP_SECS), true),
+                _ => (0.0, false),
+            };
+            advance_quiet(
+                &mut r.quiet,
+                &mut r.log_quiet,
+                dt,
+                same_log,
+                StallTick { cpu_sample: usage.cpu, avg_cpu, setup_step, place_unreachable },
+            );
+            r.quiet_seen = log_len.map(|l| (seen, l));
             if sample {
                 if let Some(m) = usage.mem {
                     r.mem_hist.push_back(m);
@@ -4664,7 +4752,7 @@ impl Daemon {
                     since: r.since,
                     step: r.step.clone(),
                     message: r.message.clone(),
-                    stalled: r.stalled.then_some(t - r.quiet),
+                    stalled: r.stalled.then_some(t - r.stalled_for),
                     error: r.error.clone(),
                     mem: r.mem,
                     cpu: r.cpu,
@@ -5450,12 +5538,17 @@ impl Daemon {
                 }
                 _ => None,
             };
+            let followed = meta.followed;
             r.meta = Some(meta);
             r.phase = match rec.phase {
                 RunPhase::Build => Phase::Building,
                 RunPhase::Launch => Phase::Running,
             };
             r.place = rec.place.clone();
+            if followed && !rec.stopping && !rec.timed_out {
+                // Its caller may be on its way back across the restart.
+                self.lost.insert(rec.id, Instant::now());
+            }
             // The daemon may have gone between starting it and saying so.
             self.keep_booking(&rec.task);
             if rec.heavy && rec.phase == RunPhase::Build {
@@ -5529,6 +5622,44 @@ impl Daemon {
             origin: if exec { manifest::Origin::Exec } else { manifest::Origin::Overlay },
             ..TaskDef::adopted(&rec.task, &label, &paths::home(), log, rec.heavy)
         })
+    }
+}
+
+/// Inputs for one stall-detector sample.
+struct StallTick {
+    cpu_sample: Option<f32>,
+    avg_cpu: Option<f32>,
+    setup_step: bool,
+    place_unreachable: bool,
+}
+
+/// Advances `(quiet, log_quiet)` for one poll sample:
+/// - Any log growth (or first look) resets both timers.
+/// - `log_quiet` grows whenever the log is unchanged and either the job is on
+///   a reachable host or stuck in a setup step (`sync`, `image`, `output`).
+/// - `quiet` uses the smoothed CPU average over `cpu_hist` so a single brief
+///   CPU tick does not wipe hours of idle time, advances during setup steps
+///   with missing CPU, and freezes on transient missing CPU elsewhere.
+fn advance_quiet(quiet: &mut f64, log_quiet: &mut f64, dt: f64, same_log: bool, tick: StallTick) {
+    if !same_log {
+        *quiet = 0.0;
+        *log_quiet = 0.0;
+        return;
+    }
+    if !tick.place_unreachable || tick.setup_step {
+        *log_quiet += dt;
+    }
+    match tick.cpu_sample {
+        Some(c) if tick.avg_cpu.unwrap_or(c / 100.0) < STALL_CORES => {
+            *quiet += dt;
+        }
+        Some(_) => {
+            *quiet = 0.0;
+        }
+        None if tick.setup_step => {
+            *quiet += dt;
+        }
+        None => {}
     }
 }
 
@@ -5837,5 +5968,70 @@ mod tests {
         );
         assert_eq!(parse_lineside_shot("/shots/2026/12/plain.png\n", fb), RunShot { path: "/shots/2026/12/plain.png".into(), id: None });
         assert_eq!(parse_lineside_shot("  \n", fb), RunShot { path: "/fallback/frame.png".into(), id: None });
+    }
+
+    #[test]
+    fn advance_quiet_smooths_spikes_tracks_spins_and_setup_stalls() {
+        let (mut quiet, mut log_quiet) = (3600.0, 3600.0);
+        // Single tick at 2.3% over a low smoothed average does not wipe quiet.
+        advance_quiet(
+            &mut quiet,
+            &mut log_quiet,
+            1.0,
+            true,
+            StallTick { cpu_sample: Some(2.3), avg_cpu: Some(0.006), setup_step: false, place_unreachable: false },
+        );
+        assert_eq!((quiet, log_quiet), (3601.0, 3601.0));
+
+        // Busy-spin silent run resets quiet but keeps advancing log_quiet.
+        advance_quiet(
+            &mut quiet,
+            &mut log_quiet,
+            5.0,
+            true,
+            StallTick { cpu_sample: Some(150.0), avg_cpu: Some(1.5), setup_step: false, place_unreachable: false },
+        );
+        assert_eq!((quiet, log_quiet), (0.0, 3606.0));
+
+        // Transient missing CPU outside setup freezes quiet while log_quiet advances if reachable.
+        quiet = 120.0;
+        advance_quiet(
+            &mut quiet,
+            &mut log_quiet,
+            2.0,
+            true,
+            StallTick { cpu_sample: None, avg_cpu: Some(0.0), setup_step: false, place_unreachable: false },
+        );
+        assert_eq!((quiet, log_quiet), (120.0, 3608.0));
+
+        // Unreachable peer outside setup pauses log_quiet too.
+        advance_quiet(
+            &mut quiet,
+            &mut log_quiet,
+            2.0,
+            true,
+            StallTick { cpu_sample: None, avg_cpu: Some(0.0), setup_step: false, place_unreachable: true },
+        );
+        assert_eq!((quiet, log_quiet), (120.0, 3608.0));
+
+        // Missing CPU during setup step (sync/image/output) advances both even if peer unreachable.
+        advance_quiet(
+            &mut quiet,
+            &mut log_quiet,
+            3.0,
+            true,
+            StallTick { cpu_sample: None, avg_cpu: None, setup_step: true, place_unreachable: true },
+        );
+        assert_eq!((quiet, log_quiet), (123.0, 3611.0));
+
+        // Any log growth resets both timers.
+        advance_quiet(
+            &mut quiet,
+            &mut log_quiet,
+            1.0,
+            false,
+            StallTick { cpu_sample: Some(0.0), avg_cpu: Some(0.0), setup_step: false, place_unreachable: false },
+        );
+        assert_eq!((quiet, log_quiet), (0.0, 0.0));
     }
 }

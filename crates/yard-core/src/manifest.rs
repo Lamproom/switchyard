@@ -182,6 +182,9 @@ pub struct TaskDef {
     /// no limit. A server's `run` is not limited, only its build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<f64>,
+    /// Explicitly opts out of `[mainline].exec_timeout` (`yard exec --timeout never`).
+    #[serde(default)]
+    pub no_timeout: bool,
     /// Its steps run in a container of this image, with the task's directory
     /// mounted where it is: for tools this machine lacks (Node on a NAS).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -371,6 +374,7 @@ impl TaskDef {
             schedule: None,
             catch_up: false,
             timeout: None,
+            no_timeout: false,
             image: None,
             target: None,
             shot: None,
@@ -465,6 +469,8 @@ pub struct Exec {
     pub run: u64,
     pub mem: Option<u64>,
     pub env: BTreeMap<String, String>,
+    pub timeout: Option<f64>,
+    pub no_timeout: bool,
 }
 
 /// Where exec runs keep their logs, one file per run.
@@ -481,7 +487,7 @@ pub fn exec_log_dir(log_dir: &Path) -> PathBuf {
 /// [`exec_id`] gives. Ids come free again when a run ends; the log is the
 /// run's alone, so a reader never meets another run's output in it.
 pub fn exec_def(x: Exec, log_dir: &Path) -> TaskDef {
-    let Exec { dir, argv, repo, copy, run, mem, env } = x;
+    let Exec { dir, argv, repo, copy, run, mem, env, timeout, no_timeout } = x;
     let what = exec_name(&argv);
     let repo_slug = slug(&repo);
     let what_slug = slug(&what);
@@ -495,6 +501,8 @@ pub fn exec_def(x: Exec, log_dir: &Path) -> TaskDef {
         tags: vec!["exec".into()],
         mem,
         env,
+        timeout,
+        no_timeout,
         steps: vec![Step { name: what, cmd: argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "), argv: Some(argv) }],
         // Whoever ran it is watching its output; a failing test run is not news.
         notify: NotifyMode::Never,
@@ -992,6 +1000,7 @@ fn resolve(id: &str, t: RawTask, ctx: &Ctx, problems: &mut Vec<Problem>) -> Opti
         schedule,
         catch_up: t.catch_up.unwrap_or(false),
         timeout,
+        no_timeout: false,
         image,
         target,
         shot,
@@ -1370,8 +1379,17 @@ mod tests {
         assert_eq!(exec_name(&v(&["python3", "\n\timport os\nprint(1)"])), "python3 import os");
         assert_eq!(exec_name(&v(&["perl", &"é".repeat(500)])).chars().count(), 5 + 60);
         let exec = |dir: &str, copy: u32, run: u64| {
-            let x =
-                Exec { dir: dir.into(), argv: v(&["make", "test"]), repo: "Kepler452b".into(), copy, run, mem: None, env: BTreeMap::new() };
+            let x = Exec {
+                dir: dir.into(),
+                argv: v(&["make", "test"]),
+                repo: "Kepler452b".into(),
+                copy,
+                run,
+                mem: None,
+                env: BTreeMap::new(),
+                timeout: None,
+                no_timeout: false,
+            };
             exec_def(x, Path::new("/logs"))
         };
         let d = exec("/code/kepler", 1, 7);

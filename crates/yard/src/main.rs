@@ -42,7 +42,7 @@ usage: yard <command> [args]
   ack [id]                 acknowledge failures and missed runs
   approve [id]             let a repo's schedule run unattended; without an
                            id, list the ones that wait and what they run
-  exec [--mem 16G] [--on <place> | --here] -- <command>
+  exec [--mem 16G] [--timeout 20m] [--on <place> | --here] -- <command>
                            run a command on the main line (queued, memory
                            checked, capped) with its output here and its
                            exit code; kept in History. From a repo with
