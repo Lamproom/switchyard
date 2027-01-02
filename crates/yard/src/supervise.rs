@@ -81,6 +81,29 @@ pub trait Supervisor {
     /// The run is over; drop anything kept for it. `failed`: its unit may not
     /// have ended cleanly.
     fn forget(&mut self, h: &Handle, failed: bool);
+    /// Checks whether a phase whose record was persisted before `spawn`
+    /// actually launched. Updates `h` when needed (e.g., rediscovering the PID
+    /// on the process backend) and returns true when the phase is running or
+    /// left supervisor state behind.
+    fn recover_launch(&mut self, h: &mut Handle, spec: &Path, phase: &str) -> bool;
+}
+
+/// Finds a live runner process spawned for `spec` and `phase`.
+#[cfg(any(unix, windows))]
+fn find_runner_pid(spec: &Path, phase: &str) -> Option<u32> {
+    let Ok(mut sys) = sysinfo::System::new() else { return None };
+    let kind = sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always);
+    sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, kind);
+    let me = std::process::id();
+    let flag = format!("__{phase}");
+    let spec_os = spec.as_os_str();
+    sys.processes().iter().find_map(|(pid, p)| {
+        if pid.as_u32() == me {
+            return None;
+        }
+        let cmd = p.cmd();
+        (cmd.iter().any(|a| a == flag.as_str()) && cmd.iter().any(|a| a == spec_os)).then(|| pid.as_u32())
+    })
 }
 
 /// Picks the backend: `SWITCHYARD_BACKEND` if set, else the platform's best.
@@ -216,6 +239,18 @@ pub mod systemd {
             }
             c.arg("--").arg(&s.program).args(&s.args);
             c.stdin(std::process::Stdio::null());
+            // Tie the transient systemd-run helper to this daemon so a SIGKILL
+            // cannot leave an orphan that starts the unit after adopt() ran.
+            let parent = unsafe { libc::getpid() };
+            unsafe {
+                std::os::unix::process::CommandExt::pre_exec(&mut c, move || {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                    if libc::getppid() != parent {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
             match c.output() {
                 Ok(o) if o.status.success() => {
                     self.state.insert(s.name.clone(), State::default());
@@ -293,6 +328,17 @@ pub mod systemd {
             // A good phase that left something ignoring SIGTERM ends as failed
             // too, once systemd has waited out TimeoutStopSec and killed it.
             queue_reset(h.name.clone(), Duration::from_secs(STOP_SECS + 5));
+        }
+
+        fn recover_launch(&mut self, h: &mut Handle, _spec: &Path, _phase: &str) -> bool {
+            if self.poll(h).alive {
+                return true;
+            }
+            let props = sys::unit_properties(&h.name, &["LoadState", "ActiveState", "InvocationID"]);
+            let load = props.get("LoadState").map(String::as_str).unwrap_or("");
+            let active = props.get("ActiveState").map(String::as_str).unwrap_or("");
+            let inv = props.get("InvocationID").map(String::as_str).unwrap_or("");
+            load == "loaded" || !inv.is_empty() || matches!(active, "active" | "activating" | "reloading" | "deactivating" | "failed")
         }
     }
 
@@ -734,6 +780,20 @@ pub mod process {
                 }
             });
         }
+
+        fn recover_launch(&mut self, h: &mut Handle, spec: &Path, phase: &str) -> bool {
+            if self.poll(h).alive {
+                return true;
+            }
+            if let Some(pid) = find_runner_pid(spec, phase) {
+                h.pid = Some(pid);
+                h.started = who::started(pid);
+                h.boot = who::boot();
+                self.state.entry(h.name.clone()).or_default().ours = true;
+                return true;
+            }
+            false
+        }
     }
 }
 
@@ -980,6 +1040,10 @@ pub mod job {
             if let Some(s) = self.state.remove(&h.name) {
                 unsafe { CloseHandle(s.job) };
             }
+        }
+
+        fn recover_launch(&mut self, h: &mut Handle, spec: &Path, phase: &str) -> bool {
+            self.poll(h).alive || find_runner_pid(spec, phase).is_some()
         }
     }
 }

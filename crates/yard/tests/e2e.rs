@@ -2959,6 +2959,126 @@ fn runs_an_older_daemon_left_are_picked_up() {
     assert!(String::from_utf8_lossy(&o.stdout).contains("old-one"), "{o:?}");
 }
 
+#[test]
+fn a_killed_daemon_never_runs_a_job_twice() {
+    let mut sb = Sandbox::new("kill-no-dup");
+    let runs_dir = sb.root.join("run/runs");
+    let active_path = runs_dir.join("active.json");
+    let queue_path = runs_dir.join("queue.json");
+    let work = sb.root.join("work");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+
+    // Case 1: unlaunched `launching` record in active.json (env file still
+    // present, no unit, no exit file) duplicated in queue.json runs exactly once.
+    sb.run("heavy-a");
+    sb.wait_for("heavy-a", &["building"], 30);
+    let c1 = sb.spawn_exec("echo unlaunched >> unlaunched.tok", &[]);
+    let t1 = "exec.work.echo-unlaunched";
+    sb.wait_for(t1, &["queued", "waiting"], 30);
+    sb.stop_daemon();
+    let q: Value = serde_json::from_str(&std::fs::read_to_string(&queue_path).unwrap()).unwrap();
+    let q1 = q["queue"].as_array().unwrap().iter().find(|x| x["task"] == t1).unwrap().clone();
+    let r1 = q1["pending"]["run"].as_u64().unwrap();
+    std::fs::write(runs_dir.join(format!("{r1}.build.env")), "{}").unwrap();
+    let mut active: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&active_path).unwrap()).unwrap();
+    active.push(serde_json::json!({
+        "id": r1,
+        "tries": 0,
+        "task": t1,
+        "phase": "build",
+        "handle": { "name": format!("switchyard-fake-{r1}-build") },
+        "started": now,
+        "run_cmd": null,
+        "heavy": true,
+        "build_secs": 0.0,
+        "had_steps": true,
+        "stopping": false,
+        "launching": q1["pending"],
+        "meta": { "run": r1, "requested": now, "started": now, "followed": true },
+        "def": q1["def"],
+    }));
+    std::fs::write(&active_path, serde_json::to_string(&active).unwrap()).unwrap();
+    sb.start();
+    let o1 = c1.wait_with_output().unwrap();
+    assert_eq!(o1.status.code(), Some(0), "case 1: {o1:?}");
+    let lines1 = std::fs::read_to_string(work.join("unlaunched.tok")).unwrap_or_default();
+    assert_eq!(lines1.lines().count(), 1, "unlaunched job ran {} times", lines1.lines().count());
+
+    // Case 2: `launching` record whose phase already finished (exit file
+    // present, env file gone) duplicated in queue.json is NOT run again.
+    sb.run("light-a");
+    sb.wait_for("light-a", &["building"], 30);
+    let c2 = sb.spawn_exec("echo launched >> launched.tok", &[]);
+    let t2 = "exec.work.echo-launched";
+    sb.wait_for(t2, &["queued", "waiting"], 30);
+    sb.stop_daemon();
+    let q: Value = serde_json::from_str(&std::fs::read_to_string(&queue_path).unwrap()).unwrap();
+    let q2 = q["queue"].as_array().unwrap().iter().find(|x| x["task"] == t2).unwrap().clone();
+    let r2 = q2["pending"]["run"].as_u64().unwrap();
+    let _ = std::fs::remove_file(runs_dir.join(format!("{r2}.build.env")));
+    std::fs::write(runs_dir.join(format!("{r2}.build.exit")), "0 0\n").unwrap();
+    let mut active: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&active_path).unwrap()).unwrap();
+    active.push(serde_json::json!({
+        "id": r2,
+        "tries": 0,
+        "task": t2,
+        "phase": "build",
+        "handle": { "name": format!("switchyard-fake-{r2}-build") },
+        "started": now,
+        "run_cmd": null,
+        "heavy": true,
+        "build_secs": 0.0,
+        "had_steps": true,
+        "stopping": false,
+        "launching": q2["pending"],
+        "meta": { "run": r2, "requested": now, "started": now, "followed": true },
+        "def": q2["def"],
+    }));
+    std::fs::write(&active_path, serde_json::to_string(&active).unwrap()).unwrap();
+    sb.start();
+    let o2 = c2.wait_with_output().unwrap();
+    assert_eq!(o2.status.code(), Some(0), "case 2: {o2:?}");
+    assert!(!work.join("launched.tok").exists(), "already-launched job ran a second time");
+    sb.wait_for("light-a", &["ok", "idle"], 30);
+
+    // Case 3: live SIGKILL rounds with 4 parallel short execs queued behind a
+    // blocker in a fresh single-lane sandbox (max_jobs = 1) so every child is
+    // past ensure_daemon() and queued before SIGKILL hits the launch window.
+    let mut sb = Sandbox::new("kill-no-dup-live");
+    let cfg_path = sb.root.join("config/config.toml");
+    let cfg_text = std::fs::read_to_string(&cfg_path).unwrap().replace("[mainline]\n", "[mainline]\nmax_jobs = 1\n");
+    std::fs::write(&cfg_path, cfg_text).unwrap();
+    sb.cmd().arg("reload").output().unwrap();
+    let work = sb.root.join("work");
+    let rounds = if cfg!(windows) { 3u64 } else { 6u64 };
+    for round in 0..rounds {
+        sb.run("heavy-a");
+        sb.wait_for("heavy-a", &["building"], 30);
+        let mut children = Vec::new();
+        for j in 0..4u64 {
+            let name = format!("tok_{round}_{j}");
+            let script = format!("echo {name} >> {name}");
+            let id = format!("exec.work.echo-tok-{round}-{j}");
+            children.push((name, id, sb.spawn_exec(&script, &[])));
+        }
+        for (_, id, _) in &children {
+            sb.wait_for(id, &["queued", "waiting"], 30);
+        }
+        let _ = sb.cmd().args(["stop", "heavy-a"]).output();
+        let delay = (20 + (round * 47) % 160) * slow();
+        std::thread::sleep(Duration::from_millis(delay));
+        sb.kill_daemon();
+        sb.start();
+        for (name, _, child) in children {
+            let o = child.wait_with_output().unwrap();
+            assert_eq!(o.status.code(), Some(0), "{name}: {o:?}");
+            let body = std::fs::read_to_string(work.join(&name)).unwrap_or_default();
+            assert_eq!(body.lines().count(), 1, "{name} ran {} times", body.lines().count());
+        }
+        sb.wait_for("heavy-a", &["idle", "ok", "failed"], 30);
+    }
+}
+
 /// Units of this sandbox's daemon the user manager still knows, whatever
 /// their state. Other tests' units are told apart by the task's name.
 #[cfg(target_os = "linux")]

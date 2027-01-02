@@ -419,6 +419,11 @@ struct RunRec {
     /// to ask for again should the daemon go before there is one.
     #[serde(skip)]
     starting: Option<Pending>,
+    /// Written to `active.json` right before `sup.spawn` so a daemon killed
+    /// mid-launch can tell whether the phase started (adopt it) or never
+    /// launched (requeue from this `Pending`).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    launching: Option<Pending>,
     /// The place it runs on; none for here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     place: Option<String>,
@@ -1949,8 +1954,12 @@ impl Daemon {
                     if self.queue_dirty {
                         self.save_queue();
                     }
-                    write_reply(&mut stream, r);
-                    self.follow(run, stream, conn);
+                    if write_reply(&mut stream, r) {
+                        self.schedule();
+                        self.follow(run, stream, conn);
+                    } else {
+                        self.lost_caller(run);
+                    }
                     return;
                 }
                 r
@@ -2022,8 +2031,11 @@ impl Daemon {
         let over = view.ended.is_some();
         let last = serde_json::to_string(&RunEvent::Run(Box::new(view))).unwrap_or_default();
         if write_line(&mut stream, &last) && !over {
-            self.lost.remove(&run);
+            let returned = self.lost.remove(&run).is_some();
             self.followers.push(Follower { conn, run, stream, last });
+            if returned {
+                self.schedule();
+            }
         } else if !over {
             // Its caller went away before it was answered.
             self.lost_caller(run);
@@ -2333,6 +2345,10 @@ impl Daemon {
     }
 
     fn request_run(&mut self, id: &str, p: Pending) -> Reply {
+        self.request_run_inner(id, p, true)
+    }
+
+    fn request_run_inner(&mut self, id: &str, p: Pending, schedule_now: bool) -> Reply {
         if self.watch.iter().any(|w| w.id() == id) {
             return self.control_timer(id, "start");
         }
@@ -2385,7 +2401,9 @@ impl Daemon {
             r.message = None;
             r.error = None;
             self.dirty = true;
-            self.schedule();
+            if schedule_now {
+                self.schedule();
+            }
             let phase = self.rt(id).phase;
             return match phase {
                 Phase::Building => Reply::msg(format!("building {}", def.label)),
@@ -2753,6 +2771,7 @@ impl Daemon {
             def: None,
             gone_since: None,
             starting: Some(p.clone()),
+            launching: None,
             place: p.place.clone(),
             stop_asked: None,
             timed_out: false,
@@ -2834,7 +2853,7 @@ impl Daemon {
             return false;
         }
         let Some(mut rec) = self.runs.remove(&run) else { return false };
-        rec.starting = None;
+        let pending = rec.starting.take();
         if rec.heavy {
             self.queue_dirty = true;
         }
@@ -2852,7 +2871,7 @@ impl Daemon {
             if let Some(m) = self.rt(&def.id).meta.as_mut() {
                 m.git = git;
             }
-            self.launch_unit(&def, rec);
+            self.launch_unit(&def, rec, pending);
         }
         self.dirty = true;
         true
@@ -2888,7 +2907,7 @@ impl Daemon {
         }
     }
 
-    fn launch_unit(&mut self, def: &TaskDef, mut rec: RunRec) {
+    fn launch_unit(&mut self, def: &TaskDef, mut rec: RunRec, launching: Option<Pending>) {
         let phase_name = match rec.phase {
             RunPhase::Build => "build",
             RunPhase::Launch => "launch",
@@ -2949,9 +2968,33 @@ impl Daemon {
             idle,
             nice: self.cfg.mainline.nice,
         };
+        // Persist the pre-launch record in active.json and drop the run from
+        // queue.json before spawning so a SIGKILL mid-launch neither loses the
+        // run nor launches it a second time under the same id.
+        let persisted = if let Some(p) = launching {
+            rec.handle.name = spawn.name.clone();
+            rec.handle.mem_cap = spawn.mem;
+            rec.launching = Some(p);
+            let id = rec.id;
+            self.runs.insert(id, rec);
+            self.save_runs();
+            if self.queue_dirty {
+                self.save_queue();
+            }
+            rec = self.runs.remove(&id).expect("just inserted pre-launch run");
+            true
+        } else {
+            false
+        };
         match self.sup.spawn(&spawn) {
-            Ok(h) => rec.handle = h,
+            Ok(h) => {
+                rec.handle = h;
+                rec.launching = None;
+            }
             Err(e) => {
+                if persisted {
+                    self.save_runs();
+                }
                 self.release_mainline(&def.id);
                 self.cleanup_run(rec.id);
                 self.fail_now(&def.id, e);
@@ -3154,7 +3197,7 @@ impl Daemon {
         let id = def.id.clone();
         self.push_task(def);
         self.rt.insert(id.clone(), TaskRt { since: now(), ..Default::default() });
-        let r = self.request_run(&id, Pending { run: Some(run), followed, no_repo, ..Default::default() });
+        let r = self.request_run_inner(&id, Pending { run: Some(run), followed, no_repo, ..Default::default() }, !followed);
         // A start that failed at once (no such directory, no unit) leaves nothing running.
         self.drop_exec(&id);
         Reply { task: Some(id), run: Some(run), ..r }
@@ -3217,7 +3260,7 @@ impl Daemon {
                     sys::notify(&def.label, &format!("Built in {}, launching", duration(secs)), "low");
                 }
                 self.rt(&def.id).clear_live();
-                self.launch_unit(&def, rec);
+                self.launch_unit(&def, rec, None);
             } else {
                 self.cleanup_run(rec.id);
                 self.succeed(&def, secs, true);
@@ -5467,8 +5510,9 @@ impl Daemon {
                 def: self.def(&r.task).cloned().map(|d| match d.origin {
                     // Its environment was handed over when it started; it has no
                     // second phase. One on a place may be handed back, though,
-                    // and then starts again here or on the next.
-                    manifest::Origin::Exec if r.place.is_none() => TaskDef { env: BTreeMap::new(), ..d },
+                    // and then starts again here or on the next. A pre-launch
+                    // record keeps its env in case adopt() has to requeue it.
+                    manifest::Origin::Exec if r.place.is_none() && r.launching.is_none() => TaskDef { env: BTreeMap::new(), ..d },
                     _ => d,
                 }),
                 ..r.clone()
@@ -5499,12 +5543,49 @@ impl Daemon {
     /// Picks up units that kept running while the daemon was down.
     fn adopt(&mut self) {
         let recs: Vec<serde_json::Value> = load_json(&active_file()).unwrap_or_default();
+        let mut unlaunched_ids: Vec<u64> = vec![];
+        let mut relaunch: Vec<(String, Pending)> = vec![];
         for mut rec in recs.into_iter().filter_map(|v| serde_json::from_value::<RunRec>(v).ok()) {
             if rec.handle.name.is_empty() {
                 rec.handle.name = std::mem::take(&mut rec.unit);
             }
             self.next_run = self.next_run.max(rec.id + 1);
             let (meta, def) = (rec.meta.take(), rec.def.take());
+            if let Some(pending) = rec.launching.take() {
+                let phase_name = match rec.phase {
+                    RunPhase::Build => "build",
+                    RunPhase::Launch => "launch",
+                };
+                // Always probe the supervisor first so the process backend
+                // rediscovers pid/started/boot when the runner survived.
+                let running = self.sup.recover_launch(&mut rec.handle, &spec_file(rec.id), phase_name);
+                let launched = running || exit_file(rec.id, phase_name).exists() || !env_file(rec.id, phase_name).exists();
+                if !launched {
+                    unlaunched_ids.push(rec.id);
+                    if self.def(&rec.task).is_none() {
+                        let Some(def) = def else { continue };
+                        self.push_task(def);
+                    }
+                    if rec.heavy && rec.phase == RunPhase::Build {
+                        if let (true, Some(run)) = (pending.followed, pending.run) {
+                            self.lost.insert(run, Instant::now());
+                        }
+                        if let Some(at) = pending.booked {
+                            self.unbook(&rec.task, at);
+                        }
+                        let r = self.rt(&rec.task);
+                        r.set(Phase::Queued);
+                        r.requested = meta.as_ref().map(|m| m.requested).or(Some(rec.started));
+                        r.pending = Some(pending);
+                        if !self.queue.contains(&rec.task) {
+                            self.queue.push_back(rec.task);
+                        }
+                    } else if pending.booked.is_none() {
+                        relaunch.push((rec.task, pending));
+                    }
+                    continue;
+                }
+            }
             if self.def(&rec.task).is_none() {
                 // An exec, or a manifest that is gone or does not parse just
                 // now. The run goes on either way, so its task stays too.
@@ -5596,8 +5677,18 @@ impl Daemon {
             self.queue.push_back(q.task);
         }
         self.ended.extend(file.cancelled.unwrap_or_default());
+        // Save queue.json before active.json and before deleting env files so
+        // another SIGKILL during adopt() still sees the run safely recorded.
+        self.save_queue();
         self.save_runs();
-        self.queue_dirty = true;
+        for id in unlaunched_ids {
+            self.cleanup_run(id);
+        }
+        for (id, p) in relaunch {
+            if let Some(def) = self.def_arc(&id) {
+                self.start(&def, p);
+            }
+        }
         self.dirty = true;
         let _ = self.tx.send(Msg::Wake);
     }
